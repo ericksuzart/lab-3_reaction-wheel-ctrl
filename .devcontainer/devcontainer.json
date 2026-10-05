@@ -2,12 +2,16 @@
   "name": "PlatformIO + ESP32",
   "remoteUser": "${localEnv:USER}",
   "updateRemoteUserUID": true,
+  "remoteEnv": {
+    "PATH": "/home/${localEnv:USER}/.platformio/penv/bin:${containerEnv:PATH}"
+  },
   "build": {
     "dockerfile": "Dockerfile",
-    "context": ".",
+    "context": "..",
     "args": {
       "VARIANT": "bookworm",
       "USERNAME": "${localEnv:USER}",
+      "WORKSPACE_FOLDER": "${containerWorkspaceFolder}",
       "FEDORA_COMPAT": "1",
       "TZ": "${localEnv:TZ:America/Sao_Paulo}",
       "GIT_DELTA_VERSION": "0.18.2",
@@ -16,10 +20,10 @@
   },
   "runArgs": [
     // Permite acesso a dispositivos seriais USB (FTDI/CH340 = major 188, CDC ACM = major 166)
-    // Combinado com as regras udev no Dockerfile — substitui --privileged
     "--device-cgroup-rule=c 188:* rmw",
     "--device-cgroup-rule=c 166:* rmw",
-    "--group-add=dialout"
+    "--group-add=dialout",
+    "--ipc=host"
   ],
   "customizations": {
     "vscode": {
@@ -32,9 +36,16 @@
         "mhutchie.git-graph",
         "yzhang.markdown-all-in-one",
         "dnut.rewrap-revived",
-        "llvm-vs-code-extensions.vscode-clangd"
+        "llvm-vs-code-extensions.vscode-clangd",
+        "jebbs.plantuml",
+        "Leathong.openscad-language-support"
       ],
       "settings": {
+        "python.defaultInterpreterPath": "${userHome}/.platformio/penv/bin/python",
+        "python.terminal.activateEnvironment": false,
+        "ruff.path": [
+          "${userHome}/.platformio/penv/bin/ruff"
+        ],
         "terminal.integrated.defaultProfile.linux": "zsh",
         "terminal.integrated.profiles.linux": {
           "bash": {
@@ -45,6 +56,9 @@
             "path": "zsh"
           }
         },
+        "plantuml.render": "Local",
+        "plantuml.jar": "/usr/share/plantuml/plantuml.jar",
+        "plantuml.exportFormat": "svg",
         "editor.formatOnSave": true,
         "platformio-ide.pioHomeServerHttpPort": 8008
       }
@@ -53,6 +67,8 @@
   "mounts": [
     // Acesso a hardware para o PlatformIO
     "source=/dev/,target=/dev/,type=bind,consistency=consistent",
+    // Acesso ao X11 para o projeto (GUI)
+    "source=/tmp/.X11-unix,target=/tmp/.X11-unix,type=bind,readonly",
     // Histórico do shell persistente (sobrevive a rebuilds do container)
     "source=pio-bash-history-${devcontainerId},target=/home/${localEnv:USER}/.history,type=volume",
     // Agente SSH do host (para git push/pull dentro do container)
@@ -62,6 +78,9 @@
   "containerEnv": {
     "SSH_AUTH_SOCK": "/ssh-agent.sock",
     "NODE_OPTIONS": "--max-old-space-size=4096",
+    // Acesso ao X11 para o projeto (GUI)
+    "DISPLAY": "${localEnv:DISPLAY}",
+    "LIBGL_ALWAYS_SOFTWARE": "1",
     // Caminho do workspace dentro do container (para os scripts)
     "WORKSPACE_FOLDER": "${containerWorkspaceFolder}"
   },

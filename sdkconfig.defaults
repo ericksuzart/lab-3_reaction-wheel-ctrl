@@ -1,7 +1,7 @@
 # Led de status
 CONFIG_BLINK_GPIO=2
 
-# AS5600 em modo analógico (saída OUT do sensor para nets do header H1).
+# Saídas OUT dos AS5600 ligadas às nets do header H1.
 # Pinos ADC2: exigem firmware sem Wi-Fi/Bluetooth.
 CONFIG_ENCODER1_ADC_GPIO=13
 CONFIG_ENCODER2_ADC_GPIO=15

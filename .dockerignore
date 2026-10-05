@@ -1,0 +1,6 @@
+**
+!pyproject.toml
+!pendulum_bench/
+!pendulum_bench/**
+**/__pycache__/
+**/*.pyc

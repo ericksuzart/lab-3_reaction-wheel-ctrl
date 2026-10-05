@@ -6,14 +6,22 @@ ENV DEBIAN_FRONTEND=noninteractive
 ARG USERNAME=vscode
 ARG USER_UID=1000
 ARG USER_GID=${USER_UID}
+ARG WORKSPACE_FOLDER=/workspaces/lab-3_reaction-wheel-ctrl
 
 # Pacotes do sistema
 RUN apt-get update \
  && apt-get -y install --no-install-recommends \
       clang \
       python3-venv \
+      libgl1 \
+      libgl1-mesa-dri \
+      libglx-mesa0 \
+      libxrandr2 \
+      libxinerama1 \
+      libxcursor1 \
+      libxi6 \
       udev \
-      pip \
+      python3-pip \
       gdb \
       cppcheck \
       less \
@@ -35,7 +43,21 @@ RUN apt-get update \
       wget \
       clang-format \
       clangd \
+      openscad \
+      xvfb \
+      xauth \
+      plantuml \
+      default-jre-headless \
+      graphviz \
+      fontconfig \
+      fonts-dejavu-core \
+      ca-certificates \
+      make \
  && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# Renderização local PlantUML: JVM headless, Graphviz e fontes instalados acima.
+ENV JAVA_TOOL_OPTIONS="-Djava.awt.headless=true"
+RUN java -version && dot -V && plantuml -version && plantuml -testdot
 
 # git-delta (diffs com destaque de sintaxe no CLI)
 ARG GIT_DELTA_VERSION=0.18.2
@@ -80,21 +102,17 @@ RUN mkdir -p /home/$USERNAME/.history \
  && chown -R $USERNAME:$USERNAME /home/$USERNAME/.history
 
 # Workspace
-RUN mkdir -p /workspace \
-  && chown -R $USERNAME:$USERNAME /workspace
+RUN mkdir -p "$WORKSPACE_FOLDER" \
+  && chown -R $USERNAME:$USERNAME "$WORKSPACE_FOLDER"
 
 # Variáveis de ambiente
 ENV DEVCONTAINER=true
 ENV SHELL=/bin/zsh
 ENV EDITOR=nano
 ENV VISUAL=nano
-ENV PATH=$PATH:/home/${USERNAME}/.platformio/penv/bin
+ENV PATH=/home/${USERNAME}/.platformio/penv/bin:$PATH
 
-WORKDIR /workspace
-# Expõe o PATH do PlatformIO para todos os usuários (incluindo root) via profile.d
-RUN mkdir -p /etc/profile.d \
- && echo 'export PATH="$PATH:/home/'$USERNAME'/.platformio/penv/bin"' > /etc/profile.d/platformio.sh \
- && chmod +r /etc/profile.d/platformio.sh
+WORKDIR ${WORKSPACE_FOLDER}
 
 # Troca para o usuário non-root para instalações em nível de usuário
 USER $USERNAME
@@ -115,7 +133,7 @@ RUN curl -fsSL -o /tmp/get-platformio.py \
       https://raw.githubusercontent.com/platformio/platformio-core-installer/master/get-platformio.py \
  && python3 /tmp/get-platformio.py
 
-RUN $HOME/.platformio/penv/bin/pip install flawfinder lizard bitproto pyserial ruff
+RUN python3 -m pip install ruff
 
 # Baixa a toolchain + venv do IDF. Sem isso, o PIO Home e o primeiro `pio run`
 # disputam o `_create_venv` do espidf.py (rm -rf + recriação); o que terminar
@@ -129,9 +147,6 @@ RUN mkdir -p /tmp/pio-warmup/src \
  && $HOME/.platformio/penv/bin/pio run \
  && rm -rf /tmp/pio-warmup
 
-RUN echo 'export PATH="$HOME/.platformio/penv/bin:$PATH"' \
-      | tee -a /home/$USERNAME/.bashrc /home/$USERNAME/.zshrc
-
 # Configura o zsh para usar o arquivo de histórico compartilhado no volume persistente
 RUN echo "export HISTFILE=/home/$USERNAME/.history/.bash_history" >> /home/$USERNAME/.zshrc \
  && echo "export HISTSIZE=10000" >> /home/$USERNAME/.zshrc \
@@ -140,4 +155,7 @@ RUN echo "export HISTFILE=/home/$USERNAME/.history/.bash_history" >> /home/$USER
  && echo "setopt INC_APPEND_HISTORY" >> /home/$USERNAME/.zshrc \
  && echo "setopt SHARE_HISTORY" >> /home/$USERNAME/.zshrc
 
-USER $USERNAME
+COPY --chown=${USERNAME}:${USERNAME} pyproject.toml ./
+COPY --chown=${USERNAME}:${USERNAME} pendulum_bench/ ./pendulum_bench/
+RUN python3 -m pip install -e '.[dev]' \
+ && python3 -m pip check

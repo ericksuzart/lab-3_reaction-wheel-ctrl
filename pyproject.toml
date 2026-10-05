@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pendulum-bench"
+version = "0.1.0"
+description = "Telemetria de bancada do pêndulo invertido com volante de inércia"
+requires-python = ">=3.10"
+dependencies = ["pyserial>=3.5", "dearpygui>=2.3,<3"]
+
+[project.optional-dependencies]
+dev = ["kconfiglib>=14.1"]
+
+[project.scripts]
+pendulum-bench = "pendulum_bench.__main__:main"
+
+[tool.setuptools]
+packages = ["pendulum_bench"]

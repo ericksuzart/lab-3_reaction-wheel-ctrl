@@ -6,6 +6,8 @@
 sdkconfig*
 !sdkconfig.defaults
 __pycache__/
+*.egg-info/
+.venv/
 .cache
 compile_commands.json
 
@@ -18,3 +20,4 @@ compile_commands.json
 # FreeCAD (arquivos temporários)
 *.FCBak
 *.FCStd.*
+MKS-DUALFOC/

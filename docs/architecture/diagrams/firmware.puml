@@ -1,0 +1,128 @@
+@startuml
+title Arquitetura de software do projeto
+top to bottom direction
+allowmixing
+
+skinparam backgroundColor white
+skinparam defaultFontName DejaVu Sans
+skinparam defaultFontSize 14
+skinparam shadowing false
+skinparam ArrowColor #334155
+skinparam classAttributeIconSize 0
+skinparam classBackgroundColor #DCFCE7
+skinparam classBorderColor #2563EB
+skinparam rectangleBackgroundColor #DCFCE7
+skinparam databaseBackgroundColor #DCFCE7
+
+class Controller #FEF3C7 {
+  - lqr_gains: float[3]
+  - state: float[3]
+  + update(samples)
+  + apply_settings(settings)
+  + enable()
+  + disable()
+  - estimate_state()
+  - calculate_torque(): float
+}
+
+class AS5600_driver {
+  - settings: BenchSettings
+  - last_sample: AngleSample
+  - continuous_angle_rad: double
+  - filter: LowPassFilter
+  - pending_filter: LowPassFilter
+  - foc_sample: AngleSample
+  + init(config, adc_handle, settings, is_motor, motor_samples): esp_err_t
+  + prepare_settings(settings): esp_err_t
+  + commit_settings(settings)
+  + cancel_settings()
+  + read_angle(): AngleSample
+  + getSensorAngle(): float
+  - ensure_output_mode(sample): esp_err_t
+  - read_analog(angle_rad, voltage_mv): esp_err_t
+  - read_i2c(angle_rad, sample): esp_err_t
+  - filter_angle(angle_rad, time_us): float
+}
+
+class LowPassFilter {
+  + can_configure(type, order, cutoff_hz, period_us): bool
+  + configure(type, order, cutoff_hz, period_us): bool
+  + reset()
+  + process(value): double
+  - design_iir(order, normalized_cutoff): bool
+  - design_fir(order, normalized_cutoff): bool
+}
+
+AS5600_driver *-- LowPassFilter
+
+class SerialCommandParser {
+  - line: char[384]
+  - length: size_t
+  - discarding: bool
+  + feed(byte, command): bool
+}
+
+rectangle "bench_link_task\nCPU0 | prioridade 2\nRecebe comandos;\ntransmite dados e confirmações." as telemetry
+
+package "pendulum_bench (PC)" {
+  class BenchWindow {
+    - history: deque
+    - active_settings: BenchSettings
+    - request_action: str
+    + build()
+    + build_monitor_tab()
+    + build_encoders_tab()
+    + build_diagnostics_tab()
+    + update()
+    + apply_settings()
+    + get_settings()
+    + save_settings()
+    + toggle_pause()
+    + zoom(sender, app_data, factor)
+  }
+}
+
+class NVSManager {
+  - namespace_name: const char *
+  - initialization_error: esp_err_t
+  + init(): esp_err_t
+  + load_blob(key, data, length): esp_err_t
+  + save_blob(key, data, length): esp_err_t
+}
+
+database "NVS | pendulum/settings\nCalibração e ajustes" as nvs
+telemetry --> NVSManager : SAVE: save_blob()\nretorna após commit
+NVSManager --> nvs : lê/grava blobs; não apaga
+
+telemetry ..> SerialCommandParser : valida bytes
+BenchWindow --> telemetry : settings_commands
+telemetry --> BenchWindow : telemetry_frames e\nsettings_replies
+telemetry --> AS5600_driver : settings_commands
+AS5600_driver --> telemetry : telemetry_frames e\nsettings_replies
+
+class MotorDriver #FEF3C7 {
+  - torque_constant: float
+  - current_limit_a: float
+  + init(motor_encoder, settings)
+  + set_torque(torque_nm)
+  + update()
+  + calibrate()
+  + enable()
+  + disable()
+}
+
+AS5600_driver "2" --> "1" Controller : getSensorAngle()
+Controller "1" *-- "1" MotorDriver : torque
+MotorDriver --> AS5600_driver : getSensorAngle()
+
+rectangle "acquisition_task\nCPU0 | prioridade 10\nConfigura os encoders, faz a leitura de ângulo\ne aplica o filtro (no caso analógico) ou\nretorna o valor bruto (no caso I2C)." as acquisition
+acquisition ..> AS5600_driver : read_angle()
+
+rectangle "control_task\nCPU1 | prioridade 10\nEstima estado e calcula o LQR.\nExecuta MotorDriver::update()\ne MotorDriver::set_torque()." as control #FEF3C7
+control ..> Controller : update(samples)
+
+legend bottom
+   |<#DCFCE7> Implementado |
+   |<#FEF3C7> Pendente |
+endlegend
+@enduml
