@@ -1,5 +1,10 @@
 #!/bin/sh
 set -e
 
-# Garante que os diretórios de bind-mount do host existam antes do container iniciar
+# O bind-mount de ~/.ssh exige o diretório no host.
 mkdir -p "$HOME/.ssh"
+
+# Autoriza o acesso ao X11 do host antes de iniciar o container.
+if [ -n "${DISPLAY:-}" ]; then
+    xhost +local:docker
+fi

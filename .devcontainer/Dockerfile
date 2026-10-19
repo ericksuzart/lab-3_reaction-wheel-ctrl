@@ -8,7 +8,6 @@ ARG USER_UID=1000
 ARG USER_GID=${USER_UID}
 ARG WORKSPACE_FOLDER=/workspaces/lab-3_reaction-wheel-ctrl
 
-# Pacotes do sistema
 RUN apt-get update \
  && apt-get -y install --no-install-recommends \
       clang \
@@ -59,7 +58,6 @@ RUN apt-get update \
 ENV JAVA_TOOL_OPTIONS="-Djava.awt.headless=true"
 RUN java -version && dot -V && plantuml -version && plantuml -testdot
 
-# git-delta (diffs com destaque de sintaxe no CLI)
 ARG GIT_DELTA_VERSION=0.18.2
 RUN ARCH=$(dpkg --print-architecture) \
  && wget -q "https://github.com/dandavison/delta/releases/download/${GIT_DELTA_VERSION}/git-delta_${GIT_DELTA_VERSION}_${ARCH}.deb" \
@@ -74,8 +72,7 @@ RUN service udev restart
 # Compatibilidade opcional com host Fedora
 ARG FEDORA_COMPAT=0
 
-# Cria usuário non-root com o UID/GID do host
-# Se o UID/GID já existir na imagem base, remove-o primeiro
+# Reutiliza o UID/GID do host, removendo o usuário da imagem.
 RUN if id -u $USER_UID 2>/dev/null; then \
       userdel -f $(id -un $USER_UID); \
     fi; \
@@ -95,17 +92,15 @@ RUN if [ "$FEDORA_COMPAT" = "1" ]; then \
       usermod -a -G compat_dialout $USERNAME; \
     fi
 
-# Diretório de histórico do shell persistente (respaldado por um volume Docker nomeado)
+# Histórico persistente no volume montado em ~/.history.
 RUN mkdir -p /home/$USERNAME/.history \
  && touch /home/$USERNAME/.history/.bash_history \
  && touch /home/$USERNAME/.history/.zsh_history \
  && chown -R $USERNAME:$USERNAME /home/$USERNAME/.history
 
-# Workspace
 RUN mkdir -p "$WORKSPACE_FOLDER" \
   && chown -R $USERNAME:$USERNAME "$WORKSPACE_FOLDER"
 
-# Variáveis de ambiente
 ENV DEVCONTAINER=true
 ENV SHELL=/bin/zsh
 ENV EDITOR=nano
@@ -114,7 +109,6 @@ ENV PATH=/home/${USERNAME}/.platformio/penv/bin:$PATH
 
 WORKDIR ${WORKSPACE_FOLDER}
 
-# Troca para o usuário non-root para instalações em nível de usuário
 USER $USERNAME
 
 # zsh via zsh-in-docker
@@ -125,19 +119,16 @@ RUN sh -c "$(wget -O- https://github.com/deluan/zsh-in-docker/releases/download/
       -p fzf \
       -a "source /usr/share/doc/fzf/examples/key-bindings.zsh" \
       -a "source /usr/share/doc/fzf/examples/completion.zsh" \
-      -a "export HISTFILE=/home/$USERNAME/.history/.bash_history" \
       -x
 
-# CLI do PlatformIO
 RUN curl -fsSL -o /tmp/get-platformio.py \
       https://raw.githubusercontent.com/platformio/platformio-core-installer/master/get-platformio.py \
  && python3 /tmp/get-platformio.py
 
 RUN python3 -m pip install ruff
 
-# Baixa a toolchain + venv do IDF. Sem isso, o PIO Home e o primeiro `pio run`
-# disputam o `_create_venv` do espidf.py (rm -rf + recriação); o que terminar
-# primeiro é desfeito pelo outro.
+# Inicializa a toolchain e o venv no build. Evita que PIO Home e pio run
+# disputem a criação do ambiente ESP-IDF na primeira conexão.
 RUN mkdir -p /tmp/pio-warmup/src \
  && printf '%s\n' 'extern "C" void app_main(void) {}' > /tmp/pio-warmup/src/main.cpp \
  && printf '%s\n' '[platformio]' 'default_envs = esp32dev' '' '[env:esp32dev]' \
@@ -147,12 +138,13 @@ RUN mkdir -p /tmp/pio-warmup/src \
  && $HOME/.platformio/penv/bin/pio run \
  && rm -rf /tmp/pio-warmup
 
-# Configura o zsh para usar o arquivo de histórico compartilhado no volume persistente
-RUN echo "export HISTFILE=/home/$USERNAME/.history/.bash_history" >> /home/$USERNAME/.zshrc \
+# Histórico do zsh no volume persistente. SHARE_HISTORY já salva cada comando.
+RUN echo "export HISTFILE=/home/$USERNAME/.history/.zsh_history" >> /home/$USERNAME/.zshrc \
  && echo "export HISTSIZE=10000" >> /home/$USERNAME/.zshrc \
  && echo "export SAVEHIST=10000" >> /home/$USERNAME/.zshrc \
  && echo "setopt APPEND_HISTORY" >> /home/$USERNAME/.zshrc \
- && echo "setopt INC_APPEND_HISTORY" >> /home/$USERNAME/.zshrc \
+ && echo "unsetopt INC_APPEND_HISTORY INC_APPEND_HISTORY_TIME" >> /home/$USERNAME/.zshrc \
+ && echo "setopt HIST_FCNTL_LOCK HIST_SAVE_BY_COPY" >> /home/$USERNAME/.zshrc \
  && echo "setopt SHARE_HISTORY" >> /home/$USERNAME/.zshrc
 
 COPY --chown=${USERNAME}:${USERNAME} pyproject.toml ./

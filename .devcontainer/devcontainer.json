@@ -31,6 +31,7 @@
         "platformio.platformio-ide",
         "jeff-hykin.better-cpp-syntax",
         "nordic-semiconductor.nrf-kconfig",
+        "hit9.bitproto",
         "ms-python.python",
         "charliermarsh.ruff",
         "mhutchie.git-graph",
@@ -38,13 +39,14 @@
         "dnut.rewrap-revived",
         "llvm-vs-code-extensions.vscode-clangd",
         "jebbs.plantuml",
-        "Leathong.openscad-language-support"
+        "Leathong.openscad-language-support",
+        "plex.vscode-protolint"
       ],
       "settings": {
-        "python.defaultInterpreterPath": "${userHome}/.platformio/penv/bin/python",
+        "python.defaultInterpreterPath": "/home/${localEnv:USER}/.platformio/penv/bin/python",
         "python.terminal.activateEnvironment": false,
         "ruff.path": [
-          "${userHome}/.platformio/penv/bin/ruff"
+          "/home/${localEnv:USER}/.platformio/penv/bin/ruff"
         ],
         "terminal.integrated.defaultProfile.linux": "zsh",
         "terminal.integrated.profiles.linux": {
@@ -65,7 +67,6 @@
     }
   },
   "mounts": [
-    // Acesso a hardware para o PlatformIO
     "source=/dev/,target=/dev/,type=bind,consistency=consistent",
     // Acesso ao X11 para o projeto (GUI)
     "source=/tmp/.X11-unix,target=/tmp/.X11-unix,type=bind,readonly",
@@ -78,10 +79,8 @@
   "containerEnv": {
     "SSH_AUTH_SOCK": "/ssh-agent.sock",
     "NODE_OPTIONS": "--max-old-space-size=4096",
-    // Acesso ao X11 para o projeto (GUI)
     "DISPLAY": "${localEnv:DISPLAY}",
     "LIBGL_ALWAYS_SOFTWARE": "1",
-    // Caminho do workspace dentro do container (para os scripts)
     "WORKSPACE_FOLDER": "${containerWorkspaceFolder}"
   },
   "forwardPorts": [
