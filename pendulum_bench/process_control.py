@@ -1,5 +1,3 @@
-"""Espera e encerra os processos."""
-
 import subprocess
 import time
 

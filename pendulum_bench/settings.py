@@ -1,7 +1,9 @@
-"""Ajustes e configuração do sistema."""
+"""Ajustes da bancada e comandos seriais."""
 
 import math
 from dataclasses import astuple, dataclass, fields
+
+from .protocol import COMMAND, MSG_COMMAND, SNAPSHOT, frame_message
 
 
 @dataclass(frozen=True)
@@ -23,7 +25,7 @@ class BenchSettings:
     pendulum_zero_mdeg: int = 0
     pendulum_reverse: int = 0
     telemetry_enabled: int = 1
-    telemetry_period_ms: int = 40
+    telemetry_period_ms: int = 5
     filter_type: int = 0
     filter_order: int = 1
     motor_supply_mv: int = 12000
@@ -39,16 +41,16 @@ SETTING_LIMITS = {
     "oversampling": (1, 64),
     "motor_filter_cutoff_hz": (1, 1000),
     "adc_vref_mv": (1000, 1200),
-    "motor_min_mv": (0, 3300),
-    "motor_max_mv": (1, 3300),
+    "motor_min_mv": (-500, 4000),
+    "motor_max_mv": (1, 4000),
     "motor_zero_mdeg": (0, 359999),
     "motor_reverse": (0, 1),
-    "pendulum_min_mv": (0, 3300),
-    "pendulum_max_mv": (1, 3300),
+    "pendulum_min_mv": (-500, 4000),
+    "pendulum_max_mv": (1, 4000),
     "pendulum_zero_mdeg": (0, 359999),
     "pendulum_reverse": (0, 1),
     "telemetry_enabled": (0, 1),
-    "telemetry_period_ms": (20, 10000),
+    "telemetry_period_ms": (5, 10000),
     "filter_type": (0, 1),
     "filter_order": (1, 64),
     "motor_supply_mv": (12000, 24000),
@@ -57,7 +59,7 @@ SETTING_LIMITS = {
 
 
 def fir_cutoff_is_reachable(order, normalized_cutoff):
-    """Mesmos extremos do projeto Hamming usado no firmware, sem gerar o filtro."""
+    """Verifica o corte pelos limites do FIR Hamming usado no firmware."""
     gains = []
     for design_cutoff in (0.0, 0.5):
         total, response = 0.0, 0.0
@@ -101,18 +103,18 @@ def validate_settings(settings):
                 )
 
 
-def settings_values(settings):
-    validate_settings(settings)
-    return ",".join(str(value) for value in astuple(settings))
-
-
 def settings_command(request_id, action, settings=None):
     if type(request_id) is not int or not 0 <= request_id <= 0xFFFFFFFF:
         raise ValueError("Identificador de pedido inválido")
     if action not in ("GET", "SET", "SAVE") or (action == "SET") != (settings is not None):
         raise ValueError("Comando de configuração inválido")
-    suffix = f",{settings_values(settings)}" if settings is not None else ""
-    return f"C,5,{action},{request_id}{suffix}\n".encode("ascii")
+    if settings is not None:
+        validate_settings(settings)
+    values = astuple(settings or BenchSettings())
+    payload = COMMAND.pack(
+        request_id, ("GET", "SET", "SAVE").index(action), 0 if values[0] == "ANALOG" else 1, *values[1:]
+    )
+    return frame_message(MSG_COMMAND, payload)
 
 
 @dataclass(frozen=True)
@@ -123,41 +125,21 @@ class SettingsReply:
     settings: BenchSettings | None = None
 
 
-def parse_settings(values):
-    if len(values) != len(SETTINGS_FIELDS):
+def parse_snapshot(payload):
+    if len(payload) != SNAPSHOT.size:
         return None
-    if any(len(value) > 10 or not value.isascii() or not value.isdecimal() for value in values[1:]):
+    request, action, status, mode, *values = SNAPSHOT.unpack(payload)
+    if action > 3 or status > 3 or mode > 1 or (action == 3 and status != 0):
         return None
-    settings = BenchSettings(values[0], *(int(value) for value in values[1:]))
-    try:
-        validate_settings(settings)
-    except ValueError:
-        return None
-    return settings
-
-
-def parse_settings_reply(line):
-    values = line.strip().split(",")
-    if values[:3] == ["S", "5", "CONFIG"]:
-        settings = parse_settings(values[3:])
-        return SettingsReply("STATUS", None, "OK", settings) if settings is not None else None
-    if (
-        len(values) < 5
-        or values[:2] != ["A", "5"]
-        or values[2] not in ("GET", "SET", "SAVE")
-        or values[4] not in ("OK", "BUSY", "INVALID", "ERROR")
-    ):
-        return None
-    if len(values[3]) > 10 or not values[3].isascii() or not values[3].isdecimal():
-        return None
-    request_id = int(values[3])
-    if request_id > 0xFFFFFFFF:
-        return None
-    if values[4] == "OK":
-        settings = parse_settings(values[5:])
-        if settings is None:
+    settings = BenchSettings("ANALOG" if mode == 0 else "I2C", *values)
+    if status == 0:
+        try:
+            validate_settings(settings)
+        except ValueError:
             return None
-        return SettingsReply(values[2], request_id, "OK", settings)
-    if len(values) != 5:
-        return None
-    return SettingsReply(values[2], request_id, values[4])
+    return SettingsReply(
+        ("GET", "SET", "SAVE", "STATUS")[action],
+        None if action == 3 else request,
+        ("OK", "BUSY", "INVALID", "ERROR")[status],
+        settings if status == 0 else None,
+    )

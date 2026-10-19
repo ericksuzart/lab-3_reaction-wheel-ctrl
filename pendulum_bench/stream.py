@@ -1,4 +1,4 @@
-"""Recepção serial."""
+"""Recepção da telemetria e registro em CSV."""
 
 import csv
 from contextlib import ExitStack
@@ -24,7 +24,7 @@ def put_latest(pending, item):
 
 
 def read_serial(connection, pending, stop, csv_writer=None, commands=None, messages=None):
-    """Só esta thread lê e escreve a conexão; o CSV não depende da interface."""
+    """Concentra a leitura e a escrita da serial em uma thread."""
     stats = StreamStats()
     try:
         for event in read_events(connection, stop):
@@ -64,7 +64,7 @@ def status_text(sample, stats):
 
 
 def run_session(args, pending, commands, messages, selected_port, stop):
-    """Busca e recepção ficam fora da thread que desenha e recebe cliques."""
+    """Busca a placa e recebe dados fora da thread da interface."""
     try:
         port = args.port
         while port is None and not stop.is_set():

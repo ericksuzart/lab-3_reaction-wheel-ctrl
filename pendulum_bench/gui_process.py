@@ -1,4 +1,4 @@
-"""Mantém responsivo mesmo se a GUI for bloqueada."""
+"""Executa a GUI em outro processo para manter Ctrl+C disponível."""
 
 import json
 import subprocess
@@ -18,4 +18,4 @@ def run_gui(args):
     finally:
         stop_process(process)
     if return_code != 0:
-        raise RuntimeError(f"A interface encerrou com erro ({return_code}). Confira a mensagem acima.")
+        raise RuntimeError(f"A interface encerrou com erro ({return_code}).")

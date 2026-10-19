@@ -9,6 +9,7 @@ from serial.tools import list_ports
 
 from . import TelemetrySample
 from .serial_io import open_serial, read_events
+from .protocol import DEFAULT_BAUD
 from .settings import SettingsReply
 
 
@@ -40,14 +41,12 @@ def probe_port(device: str, baud: int, timeout_s: float = PROBE_WINDOW_S, stop=N
         deadline_s = time.monotonic() + timeout_s
         stop_event = stop if stop is not None else threading.Event()
         for event in read_events(connection, stop_event, deadline_s):
-            if isinstance(event, TelemetrySample) or (
-                isinstance(event, SettingsReply) and event.action == "STATUS"
-            ):
+            if isinstance(event, TelemetrySample) or (isinstance(event, SettingsReply) and event.action == "STATUS"):
                 return True
         return False
 
 
-def scan_ports(baud: int = 115200, stop=None):
+def scan_ports(baud: int = DEFAULT_BAUD, stop=None):
     results = []
     for device, description in list_candidate_ports():
         if stop is not None and stop.is_set():

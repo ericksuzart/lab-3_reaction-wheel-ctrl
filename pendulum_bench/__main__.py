@@ -14,6 +14,7 @@ from . import CSV_COLUMNS
 from .discovery import SCAN_RETRY_S, scan_ports
 from .gui_process import run_gui
 from .serial_io import open_serial
+from .protocol import DEFAULT_BAUD
 from .stream import read_serial, status_text
 
 
@@ -75,7 +76,8 @@ def discover_port(baud: int):
             return select_port(compatible)
         print(
             "Conecte a placa com a telemetria habilitada e feche outros monitores seriais. "
-            f"Nova busca automática em {SCAN_RETRY_S:g} s.", flush=True,
+            f"Nova busca automática em {SCAN_RETRY_S:g} s.",
+            flush=True,
         )
         time.sleep(SCAN_RETRY_S)
 
@@ -83,7 +85,7 @@ def discover_port(baud: int):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", help="Usar uma porta específica; por padrão, detectar o firmware nas portas USB")
-    parser.add_argument("--baud", type=int, default=115200, help="Velocidade serial (padrão: 115200)")
+    parser.add_argument("--baud", type=int, default=DEFAULT_BAUD, help=f"Velocidade serial (padrão: {DEFAULT_BAUD})")
     parser.add_argument("--window", type=float, default=10, help="Janela inicial do gráfico em segundos (até 300)")
     parser.add_argument("--csv", type=Path, help="Gravar os quadros em um novo arquivo CSV")
     parser.add_argument("--no-plot", action="store_true", help="Acompanhar pelo terminal, sem janela gráfica")

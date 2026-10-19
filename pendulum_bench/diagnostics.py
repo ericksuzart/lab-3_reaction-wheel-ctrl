@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 
+from .protocol import DIAGNOSTIC
+
 
 STAGES = {
     "INIT": "Driver ainda não inicializado",
@@ -11,7 +13,7 @@ STAGES = {
     "CONFIG_VERIFY": "Não foi possível confirmar a configuração de OUT",
     "SETTLING": "Aguardando OUT estabilizar após a configuração",
     "ADC": "Falha na conversão ou calibração ADC",
-    "STATUS_READ": "Falha ao ler STATUS por I2C",
+    "STATUS_READ": "Falha ao ler STATUS/ANGLE por I2C",
     "MAGNET": "Campo magnético fora da faixa",
     "ANGLE_READ": "Falha ao ler ANGLE por I2C",
 }
@@ -28,28 +30,51 @@ class EncoderDiagnostic:
     magnet_status: int
 
 
-def parse_diagnostic(line):
-    values = line.strip().split(",")
-    if (len(values) != 9 or values[:2] != ["D", "1"]
-            or values[2] not in ("MOTOR", "PENDULUM")
-            or values[4] not in ("ANALOG", "I2C") or values[5] not in STAGES):
+def parse_encoder_status(payload):
+    if len(payload) != DIAGNOSTIC.size:
         return None
-    for index in (3, 6, 7, 8):
-        value = values[index]
-        if len(value) > 19 or not value.isascii() or not (value.isdecimal() or value == "-1"):
-            return None
-    result = EncoderDiagnostic(values[2], int(values[3]), values[4], values[5],
-                               int(values[6]), int(values[7]), int(values[8]))
-    if (not 0 <= result.time_us <= 0x7FFFFFFFFFFFFFFF or not -1 <= result.error <= 0x7FFFFFFF
-            or not -1 <= result.config_register <= 255 or not -1 <= result.magnet_status <= 255
-            or (result.stage == "OK") != (result.error == 0)):
+    motor, time_us, mode, stage, error, config, magnet = DIAGNOSTIC.unpack(payload)
+    if motor > 1 or mode > 1 or stage >= len(STAGES):
+        return None
+    result = EncoderDiagnostic(
+        "MOTOR" if motor else "PENDULUM",
+        time_us,
+        "I2C" if mode else "ANALOG",
+        tuple(STAGES)[stage],
+        error,
+        config,
+        magnet,
+    )
+    if (
+        time_us > 0x7FFFFFFFFFFFFFFF
+        or error < -1
+        or not -1 <= config <= 255
+        or not -1 <= magnet <= 255
+        or (result.stage == "OK") != (error == 0)
+    ):
         return None
     return result
+
+
+def magnet_warning(status):
+    """Campo fora da faixa com ímã detectado: aviso, sem descartar o ângulo."""
+    if status < 0 or not status & 0x20:
+        return ""
+    if status & 0x18 == 0x18:
+        return "Campo magnético fora da faixa"
+    if status & 0x10:
+        return "Ímã fraco"
+    if status & 0x08:
+        return "Ímã forte demais"
+    return ""
 
 
 def diagnostic_text(result):
     label = "Motor" if result.sensor == "MOTOR" else "Haste"
     description = STAGES[result.stage]
+    warning = magnet_warning(result.magnet_status)
+    if result.stage == "OK" and warning:
+        description += f" · aviso I2C: {warning.lower()}; confira distância e alinhamento"
     if result.stage == "MAGNET":
         status = result.magnet_status
         if status < 0:
@@ -72,6 +97,9 @@ def diagnostic_text(result):
 
 def diagnostic_summary(result):
     """O Monitor mostra o estado curto; registradores e ações ficam no Diagnóstico."""
+    warning = magnet_warning(result.magnet_status)
+    if result.stage == "OK" and result.read_mode == "I2C" and warning:
+        return f"Leitura com aviso · {warning.lower()}"
     if result.stage == "MAGNET" and result.magnet_status >= 0:
         if not result.magnet_status & 0x20:
             return "Ímã não detectado"
@@ -80,9 +108,14 @@ def diagnostic_summary(result):
         if result.magnet_status & 0x08:
             return "Ímã forte demais"
     return {
-        "INIT": "Aguardando leitura", "OK": "Leitura válida",
-        "CONFIG_READ": "Sem comunicação com o sensor", "CONFIG_WRITE": "Falha ao configurar a saída",
-        "CONFIG_VERIFY": "Saída ainda não confirmada", "SETTLING": "Estabilizando a saída",
-        "ADC": "Falha na leitura analógica", "STATUS_READ": "Falha ao consultar o sensor",
-        "MAGNET": "Campo magnético fora da faixa", "ANGLE_READ": "Falha ao ler o ângulo",
+        "INIT": "Aguardando leitura",
+        "OK": "Leitura válida",
+        "CONFIG_READ": "Sem comunicação com o sensor",
+        "CONFIG_WRITE": "Falha ao configurar a saída",
+        "CONFIG_VERIFY": "Saída ainda não confirmada",
+        "SETTLING": "Estabilizando a saída",
+        "ADC": "Falha na leitura analógica",
+        "STATUS_READ": "Falha ao consultar o sensor",
+        "MAGNET": "Campo magnético fora da faixa",
+        "ANGLE_READ": "Falha ao ler o ângulo",
     }[result.stage]

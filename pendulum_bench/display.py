@@ -1,4 +1,4 @@
-"""Verifica X11 em outro processo para limitar esperas dentro da biblioteca nativa."""
+"""Limita a espera por conexões X11."""
 
 import ctypes
 import os
@@ -26,7 +26,8 @@ def display_is_available():
 def check_display():
     if not sys.platform.startswith("linux"):
         return
-    guidance = ("No VS Code, execute 'Dev Containers: Rebuild Container' para aplicar o acesso gráfico."
+    guidance = ("No host, execute 'xhost +local:docker'. Se o erro persistir, confira DISPLAY e o mount "
+                "de /tmp/.X11-unix no Devcontainer."
                 if os.environ.get("DEVCONTAINER") else "Verifique DISPLAY e XAUTHORITY da sessão gráfica.")
     if not os.environ.get("DISPLAY"):
         raise RuntimeError(f"DISPLAY não definido. {guidance}")
