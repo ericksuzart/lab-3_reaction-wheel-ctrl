@@ -1,0 +1,264 @@
+#include "low_pass_filter.h"
+
+#include <cmath>
+
+namespace
+{
+constexpr double feasibility_tolerance = 1e-10;
+
+double sinc(double value)
+{
+    return value == 0.0 ? 1.0 : std::sin(M_PI * value) / (M_PI * value);
+}
+
+double fir_weight(uint32_t index, uint32_t order, double design_cutoff)
+{
+    const double centered_index = static_cast<double>(index) - order / 2.0;
+    const double window = 0.54 - 0.46 * std::cos(2.0 * M_PI * index / order);
+    // O fator 2*design_cutoff desaparece na normalização em DC. Essa forma
+    // também permite avaliar seu limite em zero, a menor banda realizável.
+    return window * sinc(2.0 * design_cutoff * centered_index);
+}
+
+double fir_gain(uint32_t order, double design_cutoff, double frequency)
+{
+    double coefficient_sum = 0.0;
+    double response = 0.0;
+    for (uint32_t index = 0; index <= order; ++index)
+    {
+        const double coefficient = fir_weight(index, order, design_cutoff);
+        const double centered_index = static_cast<double>(index) - order / 2.0;
+        coefficient_sum += coefficient;
+        response += coefficient * std::cos(2.0 * M_PI * frequency * centered_index);
+    }
+    return std::abs(response / coefficient_sum);
+}
+
+bool valid_parameters(FilterType type, uint32_t order, double cutoff_hz, uint32_t sample_period_us)
+{
+    if (!std::isfinite(cutoff_hz) || cutoff_hz <= 0.0 || sample_period_us == 0)
+        return false;
+
+    const double normalized_cutoff = cutoff_hz * sample_period_us / 1e6;
+
+    if (!std::isfinite(normalized_cutoff) || normalized_cutoff <= 0.0 || normalized_cutoff >= 0.5)
+        return false;
+
+    return (type == FilterType::IIR && order >= 1 && order <= 3) ||
+           (type == FilterType::FIR && order >= 2 && order <= LowPassFilter::maximum_fir_order);
+}
+
+bool fir_feasible(uint32_t order, double normalized_cutoff)
+{
+    // Ordens pequenas podem não alcançar o corte pedido. Ordens ímpares
+    // também têm um zero em Nyquist, limitando cortes próximos desse ponto.
+    const double minimum_gain = fir_gain(order, 0.0, normalized_cutoff);
+    const double maximum_gain = fir_gain(order, 0.5, normalized_cutoff);
+
+    return minimum_gain <= M_SQRT1_2 + feasibility_tolerance &&
+           maximum_gain >= M_SQRT1_2 - feasibility_tolerance;
+}
+
+bool iir_feasible(uint32_t order, double normalized_cutoff)
+{
+    const double k = std::tan(M_PI * normalized_cutoff);
+    if (order == 1 || order == 3)
+    {
+        const double a1 = (k - 1.0) / (k + 1.0);
+
+        if (!(a1 > -1.0 && a1 < 1.0))
+            return false;
+    }
+    if (order >= 2)
+    {
+        const double damping = order == 2 ? M_SQRT2 : 1.0;
+        const double denominator = 1.0 + damping * k + k * k;
+        const double a1 = 2.0 * (k * k - 1.0) / denominator;
+        const double a2 = (1.0 - damping * k + k * k) / denominator;
+
+        // Critério de Jury para polos estritamente dentro do círculo unitário.
+        if (!(a2 < 1.0 && a2 > -1.0 && 1.0 + a1 + a2 > 0.0 && 1.0 - a1 + a2 > 0.0))
+            return false;
+    }
+    return true;
+}
+}  // namespace
+
+bool LowPassFilter::can_configure(FilterType type,
+                                  uint32_t order,
+                                  double cutoff_hz,
+                                  uint32_t sample_period_us)
+{
+    if (!valid_parameters(type, order, cutoff_hz, sample_period_us))
+        return false;
+
+    const double normalized_cutoff = cutoff_hz * sample_period_us / 1e6;
+
+    if (type == FilterType::FIR)
+        return fir_feasible(order, normalized_cutoff);
+
+    return iir_feasible(order, normalized_cutoff);
+}
+
+bool LowPassFilter::configure(FilterType type,
+                              uint32_t order,
+                              double cutoff_hz,
+                              uint32_t sample_period_us)
+{
+    if (!valid_parameters(type, order, cutoff_hz, sample_period_us))
+        return false;
+
+    LowPassFilter candidate;
+    const double normalized_cutoff = cutoff_hz * sample_period_us / 1e6;
+    const bool designed = type == FilterType::IIR ? candidate.design_iir(order, normalized_cutoff)
+                                                  : candidate.design_fir(order, normalized_cutoff);
+    if (!designed)
+        return false;
+
+    candidate.type_ = type;
+    candidate.configured_ = true;
+    *this = candidate;
+    return true;
+}
+
+bool LowPassFilter::design_iir(uint32_t order, double normalized_cutoff)
+{
+    if (!iir_feasible(order, normalized_cutoff))
+        return false;
+
+    // Transformação bilinear com prewarping: k=tan(pi*fc/fs).
+    // Polinômios Butterworth: (s+1), (s²+sqrt(2)*s+1), (s+1)*(s²+s+1).
+    const double k = std::tan(M_PI * normalized_cutoff);
+    section_count_ = 0;
+    if (order == 1 || order == 3)
+    {
+        Section & section = sections_[section_count_++];
+        section.b0 = k / (1.0 + k);
+        section.b1 = section.b0;
+        section.a1 = (k - 1.0) / (k + 1.0);
+    }
+
+    if (order >= 2)
+    {
+        Section & section = sections_[section_count_++];
+        const double damping = order == 2 ? M_SQRT2 : 1.0;
+        const double denominator = 1.0 + damping * k + k * k;
+        section.b0 = k * k / denominator;
+        section.b1 = 2.0 * section.b0;
+        section.b2 = section.b0;
+        section.a1 = 2.0 * (k * k - 1.0) / denominator;
+        section.a2 = (1.0 - damping * k + k * k) / denominator;
+    }
+    return true;
+}
+
+bool LowPassFilter::design_fir(uint32_t order, double normalized_cutoff)
+{
+    if (!fir_feasible(order, normalized_cutoff))
+        return false;
+
+    double lower_cutoff = 0.0;
+    double upper_cutoff = 0.5;
+    // A janela desloca o ponto de meia potência. Ajustar o sinc conserva
+    // o corte solicitado; não equipara a ordem ou o atraso ao Butterworth.
+    for (uint32_t iteration = 0; iteration < 48; ++iteration)
+    {
+        const double midpoint = (lower_cutoff + upper_cutoff) / 2.0;
+        if (fir_gain(order, midpoint, normalized_cutoff) < M_SQRT1_2)
+            lower_cutoff = midpoint;
+        else
+            upper_cutoff = midpoint;
+    }
+    const double design_cutoff = (lower_cutoff + upper_cutoff) / 2.0;
+    if (std::abs(fir_gain(order, design_cutoff, normalized_cutoff) - M_SQRT1_2) > 1e-8)
+        return false;
+
+    tap_count_ = order + 1;
+    double coefficient_sum = 0.0;
+    for (uint32_t index = 0; index < tap_count_; ++index)
+    {
+        coefficients_[index] = fir_weight(index, order, design_cutoff);
+        coefficient_sum += coefficients_[index];
+    }
+    for (uint32_t index = 0; index < tap_count_; ++index) coefficients_[index] /= coefficient_sum;
+    return true;
+}
+
+void LowPassFilter::reset()
+{
+    initialized_ = false;
+    history_index_ = 0;
+    last_output_ = 0.0;
+    history_.fill(0.0);
+    for (Section & section : sections_)
+    {
+        section.state_1 = 0.0;
+        section.state_2 = 0.0;
+    }
+}
+
+void LowPassFilter::prime(double value)
+{
+    history_.fill(value);
+    for (Section & section : sections_)
+    {
+        section.state_1 = value * (1.0 - section.b0);
+        section.state_2 = value * (section.b2 - section.a2);
+    }
+    initialized_ = true;
+    last_output_ = value;
+}
+
+double LowPassFilter::process(double value)
+{
+    if (!std::isfinite(value))
+        return last_output_;
+    if (!configured_)
+    {
+        last_output_ = value;
+        return value;
+    }
+    if (!initialized_)
+    {
+        prime(value);
+        return value;
+    }
+
+    double output = value;
+    bool finite_state = true;
+    if (type_ == FilterType::IIR)
+    {
+        // Forma direta II transposta em seções de primeira/segunda ordem.
+        for (uint32_t index = 0; index < section_count_; ++index)
+        {
+            Section & section = sections_[index];
+            const double input = output;
+            output = section.b0 * input + section.state_1;
+            section.state_1 = section.b1 * input - section.a1 * output + section.state_2;
+            section.state_2 = section.b2 * input - section.a2 * output;
+            finite_state =
+              finite_state && std::isfinite(section.state_1) && std::isfinite(section.state_2);
+        }
+    }
+    else
+    {
+        history_[history_index_] = value;
+        output = 0.0;
+        uint32_t history_position = history_index_;
+        for (uint32_t index = 0; index < tap_count_; ++index)
+        {
+            output += coefficients_[index] * history_[history_position];
+            history_position = history_position == 0 ? tap_count_ - 1 : history_position - 1;
+        }
+        history_index_ = (history_index_ + 1) % tap_count_;
+    }
+
+    if (!std::isfinite(output) || !finite_state)
+    {
+        reset();
+        prime(value);
+        return value;
+    }
+    last_output_ = output;
+    return output;
+}
