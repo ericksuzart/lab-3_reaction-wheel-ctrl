@@ -41,6 +41,7 @@ class AS5600_driver {
   - ensure_output_mode(sample): esp_err_t
   - read_analog(angle_rad, voltage_mv): esp_err_t
   - read_i2c(angle_rad, sample): esp_err_t
+  - adjust_angle(angle_rad): float
   - filter_angle(angle_rad, time_us): float
 }
 
@@ -56,7 +57,7 @@ class LowPassFilter {
 AS5600_driver *-- LowPassFilter
 
 class SerialCommandParser {
-  - line: char[384]
+  - buffer: uint8_t[128]
   - length: size_t
   - discarding: bool
   + feed(byte, command): bool
@@ -77,9 +78,19 @@ package "pendulum_bench (PC)" {
     + apply_settings()
     + get_settings()
     + save_settings()
+    + start_calibration(sender, app_data, name)
+    + cancel_calibration()
     + toggle_pause()
     + zoom(sender, app_data, factor)
   }
+  class EncoderCalibration {
+    - bins: dict
+    - settings: BenchSettings
+    + add(sample)
+    + progress()
+    + calculate()
+  }
+  BenchWindow *-- EncoderCalibration : coleta e calcula limites ADC
 }
 
 class NVSManager {

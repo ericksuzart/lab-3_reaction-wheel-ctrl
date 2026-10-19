@@ -1,0 +1,42 @@
+@startuml
+
+top to bottom direction
+
+skinparam backgroundColor white
+skinparam defaultFontName DejaVu Sans
+skinparam defaultFontSize 20
+skinparam titleFontSize 28
+skinparam shadowing false
+skinparam roundCorner 18
+skinparam padding 14
+skinparam nodesep 45
+skinparam ranksep 65
+skinparam ArrowColor #475569
+skinparam ArrowThickness 2
+skinparam rectangleBorderColor #64748B
+skinparam rectangleBackgroundColor #F1F5F9
+skinparam packageBorderColor #94A3B8
+skinparam packageBackgroundColor #FFFFFF
+skinparam packageStyle rectangle
+
+rectangle "**Encoders AS5600**\nHaste e motor" as encoders
+
+package "ESP32" {
+  rectangle "**Aquisição e filtros**\nADC / I2C · IIR / FIR" as acquisition #DCFCE7
+  rectangle "**Controle**\nEstado · LQR · FOC" as control #FEF3C7
+  rectangle "**Comunicação**\nComandos e telemetria" as link #DCFCE7
+  rectangle "**Memória NVS**\nAjustes e calibração" as nvs #DCFCE7
+}
+
+rectangle "**MKS + motor**\nAcionamento da roda" as motor
+rectangle "**pendulum_bench · PC**\nGráficos · ajustes · CSV" as bench #DCFCE7
+
+encoders -right-> acquisition : ângulos
+acquisition -right-> control : amostras
+control -right-> motor : torque
+acquisition -down-> link : dados e diagnóstico
+link -up..> acquisition : ajustes
+link <-right-> bench : USB
+link <-down-> nvs : salvar / carregar
+
+@enduml
