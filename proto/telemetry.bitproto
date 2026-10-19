@@ -1,0 +1,69 @@
+// Ângulos em microrradianos: resolução de 1e-6 rad, abaixo da resolução do AS5600.
+// Transporte: 0x00 | COBS("PB", versão, tipo, mensagem, CRC16-CCITT) | 0x00.
+proto telemetry;
+
+const PROTOCOL_VERSION = 4;
+const MSG_TELEMETRY = 1;
+const MSG_DIAGNOSTIC = 2;
+const MSG_SETTINGS = 3;
+const MSG_COMMAND = 4;
+
+message I2cReading {
+    uint64 time_us = 1;
+    uint32 angle_urad = 2;
+    uint8 valid = 3;
+    int32 error = 4;
+    int16 magnet_status = 5; // -1: não lido. MD=0: erro; ML/MH: aviso, sem descartar ANGLE.
+}
+
+message EncoderReading {
+    uint64 time_us = 1;
+    uint32 angle_urad = 2;
+    uint32 raw_angle_urad = 3;
+    uint8 valid = 4;
+    int32 error = 5;
+    int16 voltage_mv = 6;
+    I2cReading reference = 7; // Leitura I2C, independente da aquisição analógica.
+}
+
+message EncoderTelemetry {
+    uint32 sequence = 1;
+    uint32 sample_sequence = 2;
+    uint64 time_us = 3;
+    uint8 read_mode = 4; // 0: analógico; 1: I2C.
+    EncoderReading pendulum = 5;
+    EncoderReading motor = 6;
+    uint32 pendulum_missed_periods = 7;
+    uint32 motor_missed_periods = 8;
+}
+
+message EncoderStatus {
+    uint8 motor = 1;
+    uint64 time_us = 2;
+    uint8 read_mode = 3;
+    uint8 stage = 4; // INIT, OK, CONFIG_READ, CONFIG_WRITE, CONFIG_VERIFY,
+                   // SETTLING, ADC, STATUS_READ, MAGNET, ANGLE_READ.
+    int32 error = 5;
+    int16 config_register = 6; // -1: não lido.
+    int16 magnet_status = 7;   // -1: não lido.
+}
+
+message AcquisitionSettings {
+    uint8 read_mode = 1;
+    // Ordem de settings_values() em src/config/bench_settings.h (registro v6).
+    // Mínimos efetivos ADC podem ser negativos após a extrapolação.
+    int32[21] values = 2;
+}
+
+message SettingsSnapshot {
+    uint32 request_id = 1;
+    uint8 action = 2; // GET=0, SET=1, SAVE=2, STATUS=3.
+    uint8 status = 3; // OK=0, BUSY=1, INVALID=2, ERROR=3.
+    AcquisitionSettings settings = 4;
+}
+
+message BenchCommand {
+    uint32 request_id = 1;
+    uint8 action = 2; // GET=0, SET=1, SAVE=2. Ajustes usados somente em SET.
+    AcquisitionSettings settings = 3;
+}
