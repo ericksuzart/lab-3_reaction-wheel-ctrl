@@ -1,19 +1,62 @@
 """Transporte COBS + CRC16 dos campos bitproto de proto/telemetry.bitproto."""
 
 from binascii import crc_hqx
-from struct import Struct
+from struct import Struct, error as StructError
 
 
 DEFAULT_BAUD = 921600
-VERSION = 4
-MSG_TELEMETRY, MSG_DIAGNOSTIC, MSG_SETTINGS, MSG_COMMAND = range(1, 5)
-# Campos bitproto alinhados em bytes.
-READING_FORMAT = "QIIBihQIBih"
-TELEMETRY = Struct("<IIQB" + READING_FORMAT * 2 + "II")
+VERSION = 8
+MSG_TELEMETRY, MSG_DIAGNOSTIC, MSG_SETTINGS, MSG_COMMAND, MSG_CONTROL, MSG_MOTOR, MSG_MOTOR_DIAGNOSTIC, MSG_MOTOR_DRIVE = range(1, 9)
+MSG_SYSTEM_DIAGNOSTIC = 9
+MSG_CURRENT_SENSE = 10
+MSG_INDUCTANCE = 11
+MSG_MOTION = 12
+MOTOR_COMMAND = Struct("<IBB8i")
+MOTION = Struct("<QB11i")
+
+
+class IntegerStruct:
+    """Inteiros little-endian alinhados em bytes; largura negativa indica sinal."""
+
+    def __init__(self, widths):
+        self.widths = widths
+        self.size = sum(abs(width) for width in widths)
+
+    def pack(self, *values):
+        if len(values) != len(self.widths):
+            raise StructError("Quantidade de campos inválida")
+        try:
+            return b"".join(value.to_bytes(abs(width), "little", signed=width < 0)
+                            for value, width in zip(values, self.widths))
+        except OverflowError as error:
+            raise StructError("Inteiro fora da faixa do protocolo") from error
+
+    def unpack(self, payload):
+        if len(payload) != self.size:
+            raise StructError("Tamanho de mensagem inválido")
+        values, offset = [], 0
+        for width in self.widths:
+            end = offset + abs(width)
+            values.append(int.from_bytes(payload[offset:end], "little", signed=width < 0))
+            offset = end
+        return tuple(values)
+
+
+# uint24 conserva 1 µrad; timestamps, erros e contadores mantêm suas faixas.
+READING_WIDTHS = (8, 3, 3, -4, -2, 8, 3, -4, -2)
+TELEMETRY = IntegerStruct((4, 4, 8, 1) + READING_WIDTHS * 2 + (4, 4))
 DIAGNOSTIC = Struct("<BQBBihh")
-SNAPSHOT = Struct("<IBBB21i")
-COMMAND = Struct("<IBB21i")
-MAX_CHUNK = 126
+SNAPSHOT = Struct("<IBBB42i62b")
+COMMAND = Struct("<IB")
+SET_COMMAND = Struct("<IBB42i62b")
+MOTOR = Struct("<QBB7i")
+MOTOR_DIAGNOSTIC = Struct("<QBB5iB4i")
+MOTOR_DRIVE = Struct("<QBB3H2iQ3iB")
+CONTROL = Struct("<Q5B8iI")
+SYSTEM_DIAGNOSTIC = Struct("<QBBB5I")
+CURRENT_SENSE = Struct("<QB4h")
+INDUCTANCE = Struct("<Q4BH4i")
+MAX_CHUNK = 254
 
 
 def frame_message(kind, message):

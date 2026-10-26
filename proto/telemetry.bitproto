@@ -2,28 +2,34 @@
 // Transporte: 0x00 | COBS("PB", versão, tipo, mensagem, CRC16-CCITT) | 0x00.
 proto telemetry;
 
-const PROTOCOL_VERSION = 4;
+const PROTOCOL_VERSION = 8;
 const MSG_TELEMETRY = 1;
 const MSG_DIAGNOSTIC = 2;
 const MSG_SETTINGS = 3;
 const MSG_COMMAND = 4;
+const MSG_CONTROL = 5;
+const MSG_MOTOR = 6;
+const MSG_MOTOR_DIAGNOSTIC = 7;
+const MSG_MOTOR_DRIVE = 8; // EN, PWM e ângulos no ciclo.
+const MSG_SYSTEM_DIAGNOSTIC = 9; // Motivo do último reset e margens de memória.
+const MSG_CURRENT_SENSE = 10; // Tensões ADC e offsets da corrente.
+const MSG_INDUCTANCE = 11; // Contexto do último pulso e motivo da rejeição.
+const MSG_MOTION = 12; // Modo manual, referências e resposta do motor.
 
 message I2cReading {
     uint64 time_us = 1;
-    uint32 angle_urad = 2;
-    uint8 valid = 3;
-    int32 error = 4;
-    int16 magnet_status = 5; // -1: não lido. MD=0: erro; ML/MH: aviso, sem descartar ANGLE.
+    uint24 angle_urad = 2; // 0..6283185: uma volta cabe em 24 bits, sem perder resolução.
+    int32 error = 3; // Validade derivada de error == 0.
+    int16 magnet_status = 4; // -1: não lido. MD=0: erro; ML/MH: aviso, sem descartar ANGLE.
 }
 
 message EncoderReading {
     uint64 time_us = 1;
-    uint32 angle_urad = 2;
-    uint32 raw_angle_urad = 3;
-    uint8 valid = 4;
-    int32 error = 5;
-    int16 voltage_mv = 6;
-    I2cReading reference = 7; // Leitura I2C, independente da aquisição analógica.
+    uint24 angle_urad = 2;
+    uint24 raw_angle_urad = 3;
+    int32 error = 4; // Validade derivada de error == 0.
+    int16 voltage_mv = 5;
+    I2cReading reference = 6; // Leitura I2C, independente da aquisição analógica.
 }
 
 message EncoderTelemetry {
@@ -42,7 +48,8 @@ message EncoderStatus {
     uint64 time_us = 2;
     uint8 read_mode = 3;
     uint8 stage = 4; // INIT, OK, CONFIG_READ, CONFIG_WRITE, CONFIG_VERIFY,
-                   // SETTLING, ADC, STATUS_READ, MAGNET, ANGLE_READ.
+                   // SETTLING, ADC, STATUS_READ, MAGNET, ANGLE_READ,
+                   // ADC_RANGE, ADC_SATURATED.
     int32 error = 5;
     int16 config_register = 6; // -1: não lido.
     int16 magnet_status = 7;   // -1: não lido.
@@ -50,20 +57,149 @@ message EncoderStatus {
 
 message AcquisitionSettings {
     uint8 read_mode = 1;
-    // Ordem de settings_values() em src/config/bench_settings.h (registro v6).
+    // Ordem de settings_values() em src/config/bench_settings.h (registro v8).
     // Mínimos efetivos ADC podem ser negativos após a extrapolação.
-    int32[21] values = 2;
+    int32[42] values = 2;
+    int8[31] motor_adc_correction_mv = 3;
+    int8[31] pendulum_adc_correction_mv = 4;
 }
 
 message SettingsSnapshot {
     uint32 request_id = 1;
-    uint8 action = 2; // GET=0, SET=1, SAVE=2, STATUS=3.
+    uint8 action = 2; // SettingsAction em serial_commands.h; STATUS=3 anuncia ajustes.
     uint8 status = 3; // OK=0, BUSY=1, INVALID=2, ERROR=3.
     AcquisitionSettings settings = 4;
 }
 
 message BenchCommand {
     uint32 request_id = 1;
-    uint8 action = 2; // GET=0, SET=1, SAVE=2. Ajustes usados somente em SET.
-    AcquisitionSettings settings = 3;
+    uint8 action = 2; // SettingsAction em serial_commands.h. SET exige BenchSettingsCommand.
+}
+
+// Tipo 4: 5 bytes para ações simples; 236 para SET; 38 para MOTOR.
+message BenchSettingsCommand {
+    BenchCommand command = 1;
+    AcquisitionSettings settings = 2;
+}
+
+message WireMotorCommand {
+    uint8 mode = 1; // 1: torque; 2: velocidade; 3: posição relativa ao início.
+    int32 torque_unm = 2;
+    int32 speed_mrad_s = 3;
+    int32 position_mrad = 4;
+    int32 torque_limit_unm = 5;
+    int32 speed_limit_mrad_s = 6;
+    int32 velocity_kp_micro = 7;
+    int32 velocity_ki_micro = 8;
+    int32 position_kp_milli = 9;
+}
+
+message BenchMotorCommand {
+    BenchCommand command = 1; // action MOTOR=13.
+    WireMotorCommand motor = 2;
+}
+
+message MotionTelemetry {
+    uint64 time_us = 1;
+    WireMotorCommand command = 2; // mode=0: manual desabilitado.
+    int32 position_mrad = 3;
+    int32 speed_mrad_s = 4;
+    int32 torque_unm = 5; // Alvo limitado; torque medido estimado por Kt·Iq.
+}
+
+message ControlTelemetry {
+    uint64 time_us = 1;
+    uint8 enabled = 2;
+    uint8 calibrating = 3;
+    uint8 calibrated = 4;
+    uint8 state_ready = 5;
+    uint8 fault = 6;
+    int32 driver_error = 7;
+    int32 pendulum_angle_urad = 8;
+    int32 pendulum_speed_urad_s = 9;
+    int32 wheel_speed_urad_s = 10;
+    int32 torque_unm = 11;
+    int32 target_current_ma = 12;
+    int32 current_d_ma = 13;
+    int32 current_q_ma = 14;
+    uint32 missed_periods = 15;
+}
+
+message WireMotorIdentification {
+    uint64 time_us = 1;
+    uint8 stage = 2;
+    uint8 progress = 3;
+    int32 error = 4;
+    int32 pole_pairs = 5;
+    int32 resistance_mohm = 6;
+    int32 inductance_d_uh = 7;
+    int32 inductance_q_uh = 8;
+    int32 kv_milli = 9;
+    int32 torque_constant_unm_a = 10;
+}
+
+message WireMotorDiagnostic {
+    uint64 time_us = 1;
+    uint8 fault = 2; // MotorFault em control_sample.h.
+    uint8 stage = 3; // Etapa antes de desabilitar a ponte.
+    int32 error = 4;
+    int32 sample_age_us = 5;
+    int32 sample_interval_us = 6;
+    int32 control_interval_us = 7;
+    int32 sample_limit_us = 8;
+    uint8 currents_valid = 9;
+    int32 phase_a_ua = 10;
+    int32 phase_b_ua = 11;
+    int32 phase_c_ua = 12;
+    int32 current_limit_ua = 13;
+}
+
+message WireMotorDriveDiagnostic {
+    uint64 time_us = 1;
+    uint8 enable_requested = 2;
+    uint8 enable_level = 3;
+    uint16 duty_a = 4;
+    uint16 duty_b = 5;
+    uint16 duty_c = 6;
+    int32 voltage_d_mv = 7;
+    int32 voltage_q_mv = 8;
+    uint64 previous_sample_time_us = 9;
+    int32 previous_angle_urad = 10;
+    int32 sample_angle_urad = 11;
+    int32 speed_urad_s = 12;
+    uint8 sample_valid = 13;
+}
+
+message WireSystemDiagnostic {
+    uint64 time_us = 1;
+    uint8 reset_reason = 2; // esp_reset_reason_t do ESP-IDF.
+    uint8 cpu_0_reset_reason = 3; // Códigos brutos da ROM, independentes do enum acima.
+    uint8 cpu_1_reset_reason = 4;
+    uint32 free_heap_bytes = 5;
+    uint32 minimum_heap_bytes = 6;
+    uint32 control_stack_free_bytes = 7;
+    uint32 acquisition_stack_free_bytes = 8;
+    uint32 bench_stack_free_bytes = 9;
+}
+
+message WireCurrentSenseDiagnostic {
+    uint64 time_us = 1;
+    uint8 currents_valid = 2;
+    int16 adc_voltage_a_mv = 3;
+    int16 adc_voltage_b_mv = 4;
+    int16 offset_a_mv = 5;
+    int16 offset_b_mv = 6;
+}
+
+message WireInductanceDiagnostic {
+    uint64 time_us = 1;
+    uint8 axis = 2; // 0: inativo; 1: d; 2: q.
+    uint8 status = 3; // InductanceStatus em control_sample.h.
+    uint8 attempts = 4;
+    uint8 batches = 5;
+    uint16 delay_us = 6;
+    int32 pulse_us = 7; // PWM confirmado até o centro da aquisição da fase usada.
+    int32 baseline_ua = 8;
+    int32 response_ua = 9;
+    int32 ratio_ppm = 10; // R * delta_I / V, em milionésimos.
 }

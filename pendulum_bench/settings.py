@@ -3,7 +3,11 @@
 import math
 from dataclasses import astuple, dataclass, fields
 
-from .protocol import COMMAND, MSG_COMMAND, SNAPSHOT, frame_message
+from .protocol import COMMAND, SET_COMMAND, MSG_COMMAND, SNAPSHOT, frame_message
+
+
+ACTIONS = ("GET", "SET", "SAVE", "STATUS", "ENABLE", "DISABLE", "CALIBRATE", "HEARTBEAT",
+           "MEASURE_RL", "MEASURE_KV", "TEST_DRIVE", "ARM", "SPIN", "MOTOR")
 
 
 @dataclass(frozen=True)
@@ -30,6 +34,29 @@ class BenchSettings:
     filter_order: int = 1
     motor_supply_mv: int = 12000
     pendulum_filter_cutoff_hz: int = 10
+    control_period_us: int = 5000
+    sample_timeout_us: int = 30000
+    sample_skew_us: int = 15000
+    pendulum_limit_mdeg: int = 15000
+    wheel_limit_mrad_s: int = 100000
+    lqr_angle_gain_micro: int = 0
+    lqr_pendulum_rate_gain_micro: int = 0
+    lqr_wheel_rate_gain_micro: int = 0
+    torque_limit_unm: int = 10000
+    torque_constant_unm_a: int = 0
+    current_limit_ma: int = 250
+    motor_voltage_limit_mv: int = 2000
+    alignment_voltage_mv: int = 500
+    current_kp_milli: int = 1000
+    current_ki_milli: int = 100000
+    command_timeout_ms: int = 1000
+    motor_pole_pairs: int = 0
+    motor_resistance_mohm: int = 0
+    motor_inductance_d_uh: int = 0
+    motor_inductance_q_uh: int = 0
+    motor_kv_milli: int = 0
+    motor_adc_correction_mv: tuple[int, ...] = (0,) * 31
+    pendulum_adc_correction_mv: tuple[int, ...] = (0,) * 31
 
 
 SETTINGS_FIELDS = tuple(field.name for field in fields(BenchSettings))
@@ -55,6 +82,27 @@ SETTING_LIMITS = {
     "filter_order": (1, 64),
     "motor_supply_mv": (12000, 24000),
     "pendulum_filter_cutoff_hz": (1, 1000),
+    "control_period_us": (1000, 100000),
+    "sample_timeout_us": (2000, 200000),
+    "sample_skew_us": (1000, 200000),
+    "pendulum_limit_mdeg": (1000, 45000),
+    "wheel_limit_mrad_s": (1000, 500000),
+    "lqr_angle_gain_micro": (-100000000, 100000000),
+    "lqr_pendulum_rate_gain_micro": (-100000000, 100000000),
+    "lqr_wheel_rate_gain_micro": (-100000000, 100000000),
+    "torque_limit_unm": (1, 1000000),
+    "torque_constant_unm_a": (0, 1000000),
+    "current_limit_ma": (10, 3000),
+    "motor_voltage_limit_mv": (100, 12000),
+    "alignment_voltage_mv": (100, 3000),
+    "current_kp_milli": (1, 100000),
+    "current_ki_milli": (0, 10000000),
+    "command_timeout_ms": (100, 10000),
+    "motor_pole_pairs": (0, 64),
+    "motor_resistance_mohm": (0, 1000000),
+    "motor_inductance_d_uh": (0, 1000000),
+    "motor_inductance_q_uh": (0, 1000000),
+    "motor_kv_milli": (0, 10000000),
 }
 
 
@@ -82,9 +130,23 @@ def validate_settings(settings):
         value = getattr(settings, name)
         if type(value) is not int or not lower <= value <= upper:
             raise ValueError(f"{name}: valor deve estar entre {lower} e {upper}")
+    if settings.motor_voltage_limit_mv > settings.motor_supply_mv / 2:
+        raise ValueError("Limite do FOC deve ser no máximo metade da tensão da fonte")
+    if settings.alignment_voltage_mv > settings.motor_voltage_limit_mv:
+        raise ValueError("Tensão de alinhamento deve respeitar o limite do FOC")
     for name in ("motor", "pendulum"):
         if getattr(settings, f"{name}_min_mv") >= getattr(settings, f"{name}_max_mv"):
             raise ValueError(f"{name}: tensão mínima deve ser menor que a máxima")
+        corrections = getattr(settings, f"{name}_adc_correction_mv")
+        if (len(corrections) != 31 or any(type(value) is not int or not -120 <= value <= 120
+                                         for value in corrections)):
+            raise ValueError(f"{name}: tabela ADC deve conter 31 correções entre −120 e 120 mV")
+        minimum_mv = getattr(settings, f"{name}_min_mv")
+        span_mv = getattr(settings, f"{name}_max_mv") - minimum_mv
+        knots = [minimum_mv + span_mv * index / 32 + correction
+                 for index, correction in enumerate((0, *corrections, 0))]
+        if any(upper <= lower for lower, upper in zip(knots, knots[1:])):
+            raise ValueError(f"{name}: tabela ADC deve ter tensões crescentes")
     if settings.filter_type == 0 and settings.filter_order > 3:
         raise ValueError("IIR: escolha uma ordem entre 1 e 3")
     if settings.filter_type == 1 and settings.filter_order < 2:
@@ -106,14 +168,16 @@ def validate_settings(settings):
 def settings_command(request_id, action, settings=None):
     if type(request_id) is not int or not 0 <= request_id <= 0xFFFFFFFF:
         raise ValueError("Identificador de pedido inválido")
-    if action not in ("GET", "SET", "SAVE") or (action == "SET") != (settings is not None):
+    if action not in ACTIONS or action in ("STATUS", "MOTOR") or (action == "SET") != (settings is not None):
         raise ValueError("Comando de configuração inválido")
-    if settings is not None:
+    action_id = ACTIONS.index(action)
+    if settings is None:
+        payload = COMMAND.pack(request_id, action_id)
+    else:
         validate_settings(settings)
-    values = astuple(settings or BenchSettings())
-    payload = COMMAND.pack(
-        request_id, ("GET", "SET", "SAVE").index(action), 0 if values[0] == "ANALOG" else 1, *values[1:]
-    )
+        values = astuple(settings)
+        payload = SET_COMMAND.pack(request_id, action_id, int(values[0] == "I2C"),
+                                   *values[1:43], *values[43], *values[44])
     return frame_message(MSG_COMMAND, payload)
 
 
@@ -129,16 +193,17 @@ def parse_snapshot(payload):
     if len(payload) != SNAPSHOT.size:
         return None
     request, action, status, mode, *values = SNAPSHOT.unpack(payload)
-    if action > 3 or status > 3 or mode > 1 or (action == 3 and status != 0):
+    if action >= len(ACTIONS) or status > 3 or mode > 1 or (action == 3 and status != 0):
         return None
-    settings = BenchSettings("ANALOG" if mode == 0 else "I2C", *values)
+    settings = BenchSettings("ANALOG" if mode == 0 else "I2C", *values[:42],
+                             tuple(values[42:73]), tuple(values[73:104]))
     if status == 0:
         try:
             validate_settings(settings)
         except ValueError:
             return None
     return SettingsReply(
-        ("GET", "SET", "SAVE", "STATUS")[action],
+        ACTIONS[action],
         None if action == 3 else request,
         ("OK", "BUSY", "INVALID", "ERROR")[status],
         settings if status == 0 else None,

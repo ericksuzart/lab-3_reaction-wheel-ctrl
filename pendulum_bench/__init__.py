@@ -84,10 +84,10 @@ def parse_telemetry(payload):
         return None
     values = TELEMETRY.unpack(payload)
     seq, sample_seq, time_us, mode = values[:4]
-    pt, pa, pr, pv, pe, pmv, pit, pia, piv, pie, ps = values[4:15]
-    mt, ma, mr, mv, me, mmv, mit, mia, miv, mie, ms = values[15:26]
-    plost, mlost = values[26:]
-    if mode not in (0, 1) or any(value not in (0, 1) for value in (pv, mv, piv, miv)) or time_us > 0x7FFFFFFFFFFFFFFF:
+    pt, pa, pr, pe, pmv, pit, pia, pie, ps = values[4:13]
+    mt, ma, mr, me, mmv, mit, mia, mie, ms = values[13:22]
+    plost, mlost = values[22:]
+    if mode not in (0, 1) or time_us > 0x7FFFFFFFFFFFFFFF:
         return None
     sample = TelemetrySample(
         seq,
@@ -96,12 +96,12 @@ def parse_telemetry(payload):
         "ANALOG" if mode == 0 else "I2C",
         pt,
         pa / 1e6,
-        bool(pv),
+        pe == 0,
         pe,
         pmv,
         mt,
         ma / 1e6,
-        bool(mv),
+        me == 0,
         me,
         mmv,
         plost,
@@ -110,11 +110,11 @@ def parse_telemetry(payload):
         mr / 1e6,
         pit,
         pia / 1e6,
-        bool(piv),
+        pie == 0,
         pie,
         mit,
         mia / 1e6,
-        bool(miv),
+        mie == 0,
         mie,
         ps,
         ms,

@@ -27,8 +27,8 @@ que a Deng FOC 3.0. Esquemático de referência:
 | 27   | M1_IN2     | Motor 1, fase B1 (PWM)         | ADC2_CH7      | DAC2                                       |
 | 14   | M1_IN3     | Motor 1, fase C1 (PWM)         | ADC2_CH6      |                                            |
 | 12   | M1_EN      | Enable do driver do Motor 1    | ADC2_CH5      | strapping (MTDI); pull-down 4.7 kOhm (RN2) |
-| 36   | M0_OUT1_CS | Corrente da fase A0            | ADC1_CH0      | somente entrada (VP)                       |
-| 39   | M0_OUT2_CS | Corrente da fase B0            | ADC1_CH3      | somente entrada (VN)                       |
+| 39   | M0_OUT1_CS | Corrente da fase A0            | ADC1_CH3      | somente entrada (VN)                       |
+| 36   | M0_OUT2_CS | Corrente da fase B0            | ADC1_CH0      | somente entrada (VP)                       |
 | 35   | M1_OUT1_CS | Corrente da fase A1            | ADC1_CH7      | somente entrada                            |
 | 34   | M1_OUT2_CS | Corrente da fase B1            | ADC1_CH6      | somente entrada                            |
 | 19   | SDA_0      | I2C porta 0 (MISO do RFM9x)    |               | pull-up 4.7 kOhm (RN1)                     |
@@ -43,8 +43,8 @@ que a Deng FOC 3.0. Esquemático de referência:
 | 2, 4 | —          | Livres (sem net na placa)      | IO2: ADC2_CH2 | IO2 é strapping                            |
 | 6–11 | —          | Flash SPI interna do ESP32     |               | não utilizáveis                            |
 
-Os sensores de corrente usam shunts de 0.01 Ohm com amplificadores **INA181A2**
-(ganho 50).
+Os sensores de corrente usam shunts de 0.01 Ohm com amplificadores **INA181A2** (ganho 50). Fases A e B crescem com a
+corrente positiva.
 
 ## Headers
 

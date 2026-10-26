@@ -1,6 +1,8 @@
 #include <driver/gpio.h>
 #include <driver/uart.h>
 #include <esp_log.h>
+#include <esp_rom_sys.h>
+#include <esp_system.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
@@ -9,7 +11,9 @@
 
 #include <atomic>
 
+#include "control/Controller.h"
 #include "encoders/AS5600_driver.h"
+#include "motor/MotorDriver.h"
 #include "sdkconfig.h"
 #include "storage/NVSManager.h"
 #include "telemetry/serial_protocol.h"
@@ -20,17 +24,25 @@ static QueueHandle_t latest_samples = nullptr;
 static QueueHandle_t telemetry_frames = nullptr;
 static QueueHandle_t settings_commands = nullptr;
 static QueueHandle_t settings_replies = nullptr;
+static QueueHandle_t control_commands = nullptr;
+static QueueHandle_t acquisition_replies = nullptr;
+static QueueHandle_t control_frames = nullptr;
+static std::atomic<int64_t> last_heartbeat_us{0};
+static std::atomic<bool> stop_requested{false};
 static BenchSettings initial_settings;
 static NVSManager nvs_manager("pendulum");
 static TaskHandle_t bench_task_handle = nullptr;
+static TaskHandle_t control_task_handle = nullptr;
+static TaskHandle_t acquisition_task_handle = nullptr;
 static std::atomic<bool> bench_tx_pending{false};
-static constexpr const char * settings_key = "settings_v6";
+static constexpr const char * settings_key = "settings_v8";
 
 struct SettingsReply
 {
     uint32_t request_id;
     BenchSettings settings;
     bool applied;
+    SettingsAction action = SettingsAction::SET;
 };
 
 static BenchSettings load_settings()
@@ -58,7 +70,9 @@ static BenchSettings load_settings()
         {
             const char * key;
             size_t length;
-        } legacy_records[] = {{"settings_v5", sizeof(BenchSettings)},
+        } legacy_records[] = {{"settings_v7", offsetof(BenchSettings, motor_adc_correction_mv)},
+                              {"settings_v6", offsetof(BenchSettings, control_period_us)},
+                              {"settings_v5", offsetof(BenchSettings, control_period_us)},
                               {"settings_v4", offsetof(BenchSettings, pendulum_filter_cutoff_hz)},
                               {"settings_v3", offsetof(BenchSettings, motor_supply_mv)},
                               {"settings_v2", offsetof(BenchSettings, filter_type)}};
@@ -70,13 +84,13 @@ static BenchSettings load_settings()
             const esp_err_t legacy_error = nvs_manager.load_blob(record.key, &stored, size);
 
             // Até v4 o corte era compartilhado. A v5 já conserva os dois cortes.
-            if (record.length < sizeof(BenchSettings))
+            if (record.length <= offsetof(BenchSettings, pendulum_filter_cutoff_hz))
                 stored.pendulum_filter_cutoff_hz = stored.motor_filter_cutoff_hz;
 
             if (legacy_error == ESP_OK && size == record.length && valid_settings(stored))
             {
                 ESP_LOGI("MAIN",
-                         "Ajustes %s carregados com cortes preservados; SAVE grava a v6",
+                         "Ajustes %s carregados; SAVE grava a v8",
                          record.key);
                 return stored;
             }
@@ -134,6 +148,8 @@ static void acquisition_task(void *)
 
     while (true)
     {
+        bool reply_pending = false;
+        SettingsReply pending_reply{};
         SettingsCommand command;
         if (xQueueReceive(settings_commands, &command, 0) == pdTRUE)
         {
@@ -156,18 +172,19 @@ static void acquisition_task(void *)
                 motor_encoder.cancel_settings();
                 pendulum_encoder.cancel_settings();
             }
-            const SettingsReply reply{command.request_id, settings, applied};
-            xQueueOverwrite(settings_replies, &reply);
+            pending_reply = {command.request_id, settings, applied};
+            reply_pending = true;
         }
 
-        bool updated = false;
         int64_t now_us = esp_timer_get_time();
         if (now_us >= next_motor_us)
         {
             advance_deadline(
               now_us, settings.motor_period_us, next_motor_us, samples.motor_missed_periods);
             samples.motor = motor_encoder.read_angle();
-            updated = true;
+            // Não reter o ângulo do motor durante a leitura do outro encoder.
+            ++samples.sequence;
+            xQueueOverwrite(latest_samples, &samples);
         }
 
         now_us = esp_timer_get_time();
@@ -179,14 +196,12 @@ static void acquisition_task(void *)
                              next_pendulum_us,
                              samples.pendulum_missed_periods);
             samples.pendulum = pendulum_encoder.read_angle();
-            updated = true;
-        }
-
-        if (updated)
-        {
             ++samples.sequence;
             xQueueOverwrite(latest_samples, &samples);
         }
+
+        if (reply_pending)
+            xQueueOverwrite(acquisition_replies, &pending_reply);
 
         now_us = esp_timer_get_time();
 
@@ -206,14 +221,242 @@ static void acquisition_task(void *)
     }
 }
 
+static void control_tick(void * argument)
+{
+    xTaskNotifyGive(static_cast<TaskHandle_t>(argument));
+}
+
+static void control_task(void *)
+{
+    BenchSettings settings = initial_settings;
+    Controller controller;
+    MotorDriver motor_driver;
+    controller.apply_settings(settings);
+    esp_err_t driver_error = motor_driver.init(settings);
+    const bool driver_initialized = driver_error == ESP_OK;
+    bool applying_settings = false;
+    bool stop_inhibit = false;
+    // Armar mantém a ponte ligada com alvo zero; o LQR só aplica torque quando habilitado.
+    bool armed = false;
+    EncoderSamples samples;
+    uint32_t missed_periods = 0;
+    int64_t next_telemetry_us = 0;
+    esp_timer_create_args_t timer_config{};
+    timer_config.callback = control_tick;
+    timer_config.arg = xTaskGetCurrentTaskHandle();
+    timer_config.dispatch_method = ESP_TIMER_TASK;
+    timer_config.name = "foc_tick";
+    timer_config.skip_unhandled_events = true;
+    esp_timer_handle_t timer = nullptr;
+    ESP_ERROR_CHECK(esp_timer_create(&timer_config, &timer));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(timer, 500));
+
+    while (true)
+    {
+        int64_t now_us = esp_timer_get_time();
+        if (stop_requested.exchange(false))
+        {
+            stop_inhibit = true;
+            controller.disable();
+            motor_driver.disable();
+            armed = false;
+        }
+        SettingsReply reply;
+        if (xQueueReceive(acquisition_replies, &reply, 0) == pdTRUE)
+        {
+            if (reply.applied)
+                settings = reply.settings;
+            else
+                motor_driver.cancel_settings();
+            // Mesmo uma tentativa rejeitada reinicia a estimação, sempre desarmada.
+            controller.apply_settings(settings);
+            motor_driver.apply_settings(settings);
+            if (driver_initialized)
+                driver_error = ESP_OK;
+            applying_settings = false;
+            xQueueSend(settings_replies, &reply, 0);
+        }
+        if (!applying_settings)
+        {
+            xQueuePeek(latest_samples, &samples, 0);
+            now_us =
+              esp_timer_get_time();  // O timestamp publicado no outro núcleo já pode ter avançado.
+            controller.update(samples, now_us);
+        }
+        SettingsCommand command;
+        if (xQueueReceive(control_commands, &command, 0) == pdTRUE)
+        {
+            bool applied = false;
+            if (command.action == SettingsAction::SET)
+            {
+                if (!applying_settings)
+                {
+                    controller.disable();
+                    motor_driver.disable();
+                    armed = false;
+                    applied = (!driver_initialized ||
+                               motor_driver.prepare_settings(command.settings) == ESP_OK) &&
+                              xQueueSend(settings_commands, &command, 0) == pdTRUE;
+                    if (!applied)
+                        motor_driver.cancel_settings();
+                    applying_settings = applied;
+                }
+            }
+            else if (command.action == SettingsAction::DISABLE ||
+                     command.action == SettingsAction::SAVE)
+            {
+                if (command.action == SettingsAction::DISABLE)
+                    stop_inhibit = false;
+                controller.disable();
+                motor_driver.disable();
+                armed = false;
+                if (driver_initialized && driver_error != ESP_OK)
+                {
+                    motor_driver.apply_settings(settings);
+                    driver_error = ESP_OK;
+                }
+                applied = true;
+            }
+            else if (!applying_settings && !stop_inhibit && driver_error == ESP_OK)
+            {
+                if (command.action == SettingsAction::ENABLE)
+                {
+                    applied =
+                      now_us - last_heartbeat_us.load() <= settings.command_timeout_ms * 1000LL &&
+                      !motor_driver.is_calibrating() && controller.enable() &&
+                      motor_driver.enable();
+                    // O LQR passou a comandar o torque; armar deixou de ser o modo.
+                    armed = false;
+                    if (!applied)
+                    {
+                        controller.disable();
+                        motor_driver.disable();
+                    }
+                }
+                else if (command.action == SettingsAction::ARM)
+                {
+                    controller.disable();
+                    applied =
+                      now_us - last_heartbeat_us.load() <= settings.command_timeout_ms * 1000LL &&
+                      !motor_driver.is_calibrating() && motor_driver.arm();
+                    armed = applied;
+                    if (!applied)
+                        motor_driver.disable();
+                }
+                else if (command.action == SettingsAction::MOTOR)
+                {
+                    controller.disable();
+                    armed = false;
+                    applied = now_us - last_heartbeat_us.load() <= settings.command_timeout_ms * 1000LL &&
+                              motor_driver.command_motion(command.motor, samples.motor, now_us);
+                    if (!applied)
+                        motor_driver.disable();
+                }
+                else
+                {
+                    controller.disable();
+                    motor_driver.disable();
+                    if (command.action == SettingsAction::CALIBRATE)
+                        applied = motor_driver.calibrate(samples.motor, now_us);
+                    else if (command.action == SettingsAction::MEASURE_RL)
+                        applied = motor_driver.measure_rl(samples.motor, now_us);
+                    else if (command.action == SettingsAction::TEST_DRIVE)
+                        applied = motor_driver.test_drive(samples.motor, now_us);
+                    else if (command.action == SettingsAction::MEASURE_KV)
+                        applied = motor_driver.measure_kv(samples.motor, now_us);
+                    else if (command.action == SettingsAction::SPIN)
+                        applied = motor_driver.spin(samples.motor, now_us);
+                }
+            }
+            if (command.action != SettingsAction::SET || !applied)
+            {
+                reply = {command.request_id, settings, applied, command.action};
+                xQueueSend(settings_replies, &reply, 0);
+            }
+        }
+        now_us = esp_timer_get_time();
+        // Armar também mantém a ponte ligada: a perda de conexão precisa desligá-la.
+        const bool active = motor_driver.is_enabled() || motor_driver.is_calibrating();
+        if (active && now_us - last_heartbeat_us.load() > settings.command_timeout_ms * 1000LL)
+        {
+            controller.trip(ControlFault::CONNECTION_TIMEOUT);
+            motor_driver.disable();
+            armed = false;
+        }
+        if (!controller.get_state().enabled && !armed &&
+            motor_driver.get_mode() == MotorMode::DISABLED && motor_driver.is_enabled())
+            motor_driver.disable();
+        // Sem LQR, o acionamento armado fica com alvo zero.
+        if (motor_driver.get_mode() == MotorMode::DISABLED)
+            motor_driver.set_torque(controller.get_state().enabled ? controller.get_state().torque_nm
+                                                                  : 0.0F);
+        if (!applying_settings && driver_error == ESP_OK)
+        {
+            driver_error = motor_driver.update(samples.motor, now_us);
+            if (driver_error != ESP_OK)
+            {
+                controller.trip(ControlFault::DRIVER);
+                armed = false;
+            }
+        }
+        if (now_us >= next_telemetry_us)
+        {
+            MotorDiagnostic diagnostic = motor_driver.get_diagnostic();
+            if (!driver_initialized)
+            {
+                diagnostic.time_us = now_us;
+                diagnostic.fault = MotorFault::NOT_READY;
+                diagnostic.error = driver_error;
+            }
+            const ControlFrame frame{now_us,
+                                     controller.get_state(),
+                                     motor_driver.is_calibrating(),
+                                     motor_driver.is_calibrated(),
+                                     driver_error,
+                                     motor_driver.get_target_current_a(),
+                                     motor_driver.get_current_d_a(),
+                                     motor_driver.get_current_q_a(),
+                                     missed_periods,
+                                     motor_driver.get_identification(),
+                                     diagnostic,
+                                     motor_driver.get_drive_diagnostic(),
+                                     motor_driver.get_motion_command(),
+                                     motor_driver.get_position_rad(),
+                                     motor_driver.get_speed_rad_s(),
+                                     motor_driver.get_torque_nm()};
+            xQueueOverwrite(control_frames, &frame);
+            next_telemetry_us = now_us + 50000;  // Estado e identificação a 20 Hz.
+        }
+        const uint32_t notifications = ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (notifications > 1)
+        {
+            missed_periods += notifications - 1;
+            if (notifications > 4 && active)
+            {
+                controller.trip(ControlFault::CONTROL_TIMING);
+                motor_driver.disable();
+                armed = false;
+            }
+        }
+    }
+}
+
 static void bench_link_task(void *)
 {
     constexpr uart_port_t uart = static_cast<uart_port_t>(CONFIG_ESP_CONSOLE_UART_NUM);
     SerialCommandParser parser;
     BenchSettings settings = initial_settings;
     bool awaiting_settings = false;
+    uint32_t pending_request_id = 0;
     int64_t next_status_us = 0;
     unsigned status_step = 0;
+    ControlFrame control_frame;
+    unsigned control_status_step = 0;
+    bool telemetry_turn = true;
+    // Buffer de uma única task; armazenamento estático preserva a margem da pilha.
+    static uint8_t incoming[serial_packet_capacity]{};
+    std::size_t received = 0;
+    std::size_t consumed = 0;
     EncoderSamples diagnostic_samples;
     SerialPacket outgoing;
     std::size_t sent = 0;
@@ -240,42 +483,60 @@ static void bench_link_task(void *)
         if (xQueueReceive(settings_replies, &reply, 0) == pdTRUE)
         {
             settings = reply.settings;
-            outgoing = encode_settings(1, reply.request_id, reply.applied ? 0 : 3, settings);
-            awaiting_settings = false;
+            if (reply.action == SettingsAction::SAVE && reply.applied)
+                reply.applied =
+                  nvs_manager.save_blob(settings_key, &settings, sizeof(settings)) == ESP_OK;
+            outgoing = encode_settings(static_cast<uint8_t>(reply.action),
+                                       reply.request_id,
+                                       reply.applied ? 0 : 3,
+                                       settings);
+            if (reply.request_id == pending_request_id)
+                awaiting_settings = false;
             status_step = 0;
         }
         else
         {
-            // Um comando por passagem; bytes seguintes permanecem no buffer RX.
-            uint8_t byte = 0;
+            // Ler em bloco evita chamar o driver UART para cada byte do heartbeat.
+            // Processar um comando por passagem, conservando o restante do bloco.
+            if (consumed == received)
+            {
+                const int count = uart_read_bytes(uart, incoming, sizeof(incoming), 0);
+                ESP_ERROR_CHECK(count < 0 ? ESP_FAIL : ESP_OK);
+                received = static_cast<std::size_t>(count);
+                consumed = 0;
+            }
             for (std::size_t index = 0; index < serial_packet_capacity; ++index)
             {
-                if (uart_read_bytes(uart, &byte, 1, 0) != 1)
+                if (consumed == received)
                     break;
 
                 SettingsCommand command;
 
-                if (!parser.feed(byte, command))
+                if (!parser.feed(incoming[consumed++], command))
                     continue;
 
                 uint8_t status = 0;
-                if (awaiting_settings)
-                    status = 1;
-                else if (command.action == SettingsAction::SAVE)
+                if (command.action == SettingsAction::HEARTBEAT)
                 {
-                    status =
-                      nvs_manager.save_blob(settings_key, &settings, sizeof(settings)) == ESP_OK
-                        ? 0
-                        : 3;
+                    last_heartbeat_us.store(esp_timer_get_time());
+                    break;  // Sem resposta: evita concorrer com pedidos da interface.
                 }
-                else if (command.action == SettingsAction::SET)
+                if (command.action == SettingsAction::DISABLE)
+                    stop_requested.store(true);
+                if (awaiting_settings && command.action != SettingsAction::DISABLE)
+                    status = 1;
+                else if (command.action != SettingsAction::GET)
                 {
-                    if (!valid_settings(command.settings))
+                    if (command.action == SettingsAction::SET && !valid_settings(command.settings))
                         status = 2;
 
-                    else if (xQueueSend(settings_commands, &command, 0) == pdTRUE)
+                    else if (xQueueSend(control_commands, &command, 0) == pdTRUE)
                     {
-                        awaiting_settings = true;
+                        if (command.action != SettingsAction::DISABLE)
+                        {
+                            awaiting_settings = true;
+                            pending_request_id = command.request_id;
+                        }
                         break;
                     }
                     else
@@ -297,22 +558,87 @@ static void bench_link_task(void *)
             // Identificação passiva funciona mesmo com o envio de ângulos desativado.
             outgoing = encode_settings(3, 0, 0, settings);
             next_status_us = now_us + 1000000;
-            status_step = xQueuePeek(latest_samples, &diagnostic_samples, 0) == pdTRUE ? 1 : 0;
+            status_step = xQueuePeek(latest_samples, &diagnostic_samples, 0) == pdTRUE ? 1 : 3;
         }
         else if (status_step != 0)
         {
-            const bool motor = status_step == 2;
-            outgoing =
-              encode_diagnostic(motor ? diagnostic_samples.motor : diagnostic_samples.pendulum,
-                                diagnostic_samples.read_mode,
-                                motor);
-            status_step = motor ? 0 : 2;
+            if (status_step == 3)
+            {
+                // Uma vez por segundo; não acrescentar leituras ao ciclo FOC.
+                const WireSystemDiagnostic diagnostic{
+                  static_cast<uint64_t>(now_us),
+                  static_cast<uint8_t>(esp_reset_reason()),
+                  static_cast<uint8_t>(esp_rom_get_reset_reason(0)),
+                  static_cast<uint8_t>(esp_rom_get_reset_reason(1)),
+                  esp_get_free_heap_size(),
+                  esp_get_minimum_free_heap_size(),
+                  control_task_handle ? uxTaskGetStackHighWaterMark(control_task_handle) : 0,
+                  acquisition_task_handle ? uxTaskGetStackHighWaterMark(acquisition_task_handle) : 0,
+                  uxTaskGetStackHighWaterMark(nullptr)};
+                outgoing = encode_system_diagnostic(diagnostic);
+                status_step = 0;
+            }
+            else
+            {
+                const bool motor = status_step == 2;
+                outgoing =
+                  encode_diagnostic(motor ? diagnostic_samples.motor : diagnostic_samples.pendulum,
+                                    diagnostic_samples.read_mode,
+                                    motor);
+                ++status_step;
+            }
+        }
+        else if (control_status_step == 1)
+        {
+            outgoing = encode_motor(control_frame.identification, control_frame.time_us);
+            control_status_step = 2;
+        }
+        else if (control_status_step == 2)
+        {
+            outgoing = encode_motor_diagnostic(control_frame.motor_diagnostic);
+            control_status_step = 3;
+        }
+        else if (control_status_step == 3)
+        {
+            outgoing = encode_motor_drive(control_frame.motor_drive_diagnostic);
+            control_status_step = 4;
+        }
+        else if (control_status_step == 4)
+        {
+            outgoing = encode_current_sense(control_frame.motor_diagnostic);
+            control_status_step = 5;
+        }
+        else if (control_status_step == 5)
+        {
+            outgoing = encode_inductance(control_frame.motor_diagnostic);
+            control_status_step = 6;
+        }
+        else if (control_status_step == 6)
+        {
+            outgoing = encode_motion(control_frame);
+            control_status_step = 0;
+            telemetry_turn = true;
         }
         else
         {
             TelemetryFrame frame;
-            if (xQueueReceive(telemetry_frames, &frame, pdMS_TO_TICKS(10)) == pdTRUE)
-                outgoing = encode_telemetry(frame);
+            // Um lote novo de diagnósticos não pode impedir o envio de ângulos
+            // quando o lote anterior demorou mais que o período do controle.
+            const bool angle_ready =
+              telemetry_turn && xQueueReceive(telemetry_frames, &frame, 0) == pdTRUE;
+            if (!angle_ready)
+            {
+                if (xQueueReceive(control_frames, &control_frame, 0) == pdTRUE)
+                {
+                    outgoing = encode_control(control_frame);
+                    control_status_step = 1;
+                    continue;
+                }
+                if (xQueueReceive(telemetry_frames, &frame, pdMS_TO_TICKS(10)) != pdTRUE)
+                    continue;
+            }
+            outgoing = encode_telemetry(frame);
+            telemetry_turn = false;
         }
     }
 }
@@ -330,10 +656,15 @@ extern "C" void app_main(void)
     latest_samples = xQueueCreate(1, sizeof(EncoderSamples));
     telemetry_frames = xQueueCreate(1, sizeof(TelemetryFrame));
     settings_commands = xQueueCreate(1, sizeof(SettingsCommand));
-    settings_replies = xQueueCreate(1, sizeof(SettingsReply));
+    settings_replies = xQueueCreate(4, sizeof(SettingsReply));
+    control_commands = xQueueCreate(4, sizeof(SettingsCommand));
+    acquisition_replies = xQueueCreate(1, sizeof(SettingsReply));
+    control_frames = xQueueCreate(1, sizeof(ControlFrame));
 
     ESP_ERROR_CHECK(latest_samples == nullptr || telemetry_frames == nullptr ||
-                        settings_commands == nullptr || settings_replies == nullptr
+                        settings_commands == nullptr || settings_replies == nullptr ||
+                        control_commands == nullptr || acquisition_replies == nullptr ||
+                        control_frames == nullptr
                       ? ESP_ERR_NO_MEM
                       : ESP_OK);
 
@@ -353,8 +684,7 @@ extern "C" void app_main(void)
                                         static_cast<gpio_num_t>(CONFIG_SDA_0_GPIO),
                                         static_cast<gpio_num_t>(CONFIG_SCL_0_GPIO)};
 
-    ESP_ERROR_CHECK(
-      motor_encoder.init(motor_config, adc_handle, initial_settings, true, latest_samples));
+    ESP_ERROR_CHECK(motor_encoder.init(motor_config, adc_handle, initial_settings, true));
     ESP_ERROR_CHECK(pendulum_encoder.init(pendulum_config, adc_handle, initial_settings, false));
 
     esp_log_level_set("i2c.master", ESP_LOG_NONE);
@@ -376,8 +706,13 @@ extern "C" void app_main(void)
                       ? ESP_OK
                       : ESP_ERR_NO_MEM);
 
+    ESP_ERROR_CHECK(
+      xTaskCreatePinnedToCore(control_task, "control", 6144, nullptr, 10, &control_task_handle, 1) == pdPASS
+        ? ESP_OK
+        : ESP_ERR_NO_MEM);
+
     ESP_ERROR_CHECK(xTaskCreatePinnedToCore(
-                      acquisition_task, "acquisition", 4096, nullptr, 10, nullptr, 0) == pdPASS
+                      acquisition_task, "acquisition", 4096, nullptr, 10, &acquisition_task_handle, 0) == pdPASS
                       ? ESP_OK
                       : ESP_ERR_NO_MEM);
 }

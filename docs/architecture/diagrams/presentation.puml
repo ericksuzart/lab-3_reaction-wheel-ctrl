@@ -23,7 +23,7 @@ rectangle "**Encoders AS5600**\nHaste e motor" as encoders
 
 package "ESP32" {
   rectangle "**Aquisição e filtros**\nADC / I2C · IIR / FIR" as acquisition #DCFCE7
-  rectangle "**Controle**\nEstado · LQR · FOC" as control #FEF3C7
+  rectangle "**Controle**\nEstado · LQR · FOC · identificação\nTorque · velocidade · posição" as control #fcfadc
   rectangle "**Comunicação**\nComandos e telemetria" as link #DCFCE7
   rectangle "**Memória NVS**\nAjustes e calibração" as nvs #DCFCE7
 }
@@ -35,7 +35,9 @@ encoders -right-> acquisition : ângulos
 acquisition -right-> control : amostras
 control -right-> motor : torque
 acquisition -down-> link : dados e diagnóstico
-link -up..> acquisition : ajustes
+control -down-> link : estado e resultados
+link -up..> control : ações e limites
+link -up..> acquisition : ajustes via controle
 link <-right-> bench : USB
 link <-down-> nvs : salvar / carregar
 

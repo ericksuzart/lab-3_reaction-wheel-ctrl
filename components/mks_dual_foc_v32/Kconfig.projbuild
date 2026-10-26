@@ -102,18 +102,18 @@ menu "MKS DUAL FOC V3.2 (pinout da placa)"
 		config M0_OUT1_CS_GPIO
 			int "M0_OUT1_CS - corrente da fase A0"
 			range 1 GPIO_RANGE_MAX
-			default 36
+			default 39
 			help
-				Net M0_OUT1_CS (pino 2 do módulo U2, GPIO36 / VP,
-				ADC1_CH0).
+				Net M0_OUT1_CS (pino 2 do módulo U2, GPIO39 / VN,
+				ADC1_CH3).
 
 		config M0_OUT2_CS_GPIO
 			int "M0_OUT2_CS - corrente da fase B0"
 			range 1 GPIO_RANGE_MAX
-			default 39
+			default 36
 			help
-				Net M0_OUT2_CS (pino 1 do módulo U2, GPIO39 / VN,
-				ADC1_CH3).
+				Net M0_OUT2_CS (pino 1 do módulo U2, GPIO36 / VP,
+				ADC1_CH0).
 
 		config M1_OUT1_CS_GPIO
 			int "M1_OUT1_CS - corrente da fase A1"

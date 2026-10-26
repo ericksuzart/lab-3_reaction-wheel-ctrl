@@ -3,8 +3,6 @@
 #include <driver/i2c_master.h>
 #include <esp_adc/adc_cali.h>
 #include <esp_adc/adc_oneshot.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/queue.h>
 
 #include "angle_sample.h"
 
@@ -27,8 +25,7 @@ class AS5600_driver
     esp_err_t init(const AS5600_config & hardware_config,
                    adc_oneshot_unit_handle_t shared_adc,
                    const BenchSettings & initial_settings,
-                   bool motor,
-                   QueueHandle_t sample_queue = nullptr);
+                   bool motor);
 
     // Preparar os dois antes de aplicar evita alterar só um encoder em caso de falha.
     esp_err_t prepare_settings(const BenchSettings & requested);
@@ -36,12 +33,9 @@ class AS5600_driver
     void cancel_settings();
     AngleSample read_angle();
 
-    // Lê a última amostra do motor na fila, sem acessar ADC/I2C.
-    float getSensorAngle();
-
    private:
     esp_err_t ensure_output_mode(AngleSample & sample);
-    esp_err_t read_analog(float & angle_rad, int & voltage_mv);
+    esp_err_t read_analog(float & angle_rad, AngleSample & sample);
     esp_err_t read_i2c(float & angle_rad, AngleSample & sample);
     float adjust_angle(float angle_rad) const;
     // Desembrulha o ângulo antes de filtrar.
@@ -56,7 +50,6 @@ class AS5600_driver
     i2c_master_bus_handle_t i2c_bus = nullptr;
     i2c_master_dev_handle_t i2c_device = nullptr;
 
-    QueueHandle_t motor_samples = nullptr;
     BenchSettings settings;
     bool is_motor = false;
     adc_cali_handle_t pending_calibration = nullptr;
@@ -65,7 +58,6 @@ class AS5600_driver
     LowPassFilter pending_filter;
 
     AngleSample last_sample;
-    AngleSample foc_sample;
 
     double continuous_angle_rad = 0.0;
     float previous_angle_rad = 0.0F;

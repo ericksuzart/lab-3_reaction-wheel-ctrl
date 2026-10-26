@@ -5,9 +5,15 @@ import time
 import serial
 
 from . import parse_telemetry
-from .diagnostics import parse_encoder_status
-from .protocol import FrameDecoder, MSG_DIAGNOSTIC, MSG_SETTINGS, MSG_TELEMETRY
+from .control import parse_control, parse_motor, parse_motor_diagnostic, parse_motor_drive, parse_current_sense, parse_inductance
+from .diagnostics import parse_encoder_status, parse_system_diagnostic
+from .protocol import (
+    FrameDecoder, MSG_DIAGNOSTIC, MSG_SETTINGS, MSG_TELEMETRY, MSG_CONTROL, MSG_MOTOR,
+    MSG_MOTOR_DIAGNOSTIC, MSG_MOTOR_DRIVE, MSG_SYSTEM_DIAGNOSTIC, MSG_CURRENT_SENSE, MSG_INDUCTANCE,
+)
 from .settings import parse_snapshot
+from .motion import parse_motion
+from .protocol import MSG_MOTION
 
 
 def open_serial(port: str, baud: int):
@@ -19,13 +25,22 @@ def open_serial(port: str, baud: int):
     return connection
 
 
-def read_events(connection, stop, deadline_s=None):
+def read_events(connection, stop, deadline_s=None, raw_log=None):
     decoder = FrameDecoder()
-    parsers = {MSG_TELEMETRY: parse_telemetry, MSG_SETTINGS: parse_snapshot, MSG_DIAGNOSTIC: parse_encoder_status}
+    parsers = {MSG_TELEMETRY: parse_telemetry, MSG_SETTINGS: parse_snapshot, MSG_DIAGNOSTIC: parse_encoder_status,
+               MSG_CONTROL: parse_control, MSG_MOTOR: parse_motor,
+               MSG_MOTOR_DIAGNOSTIC: parse_motor_diagnostic, MSG_MOTOR_DRIVE: parse_motor_drive,
+               MSG_SYSTEM_DIAGNOSTIC: parse_system_diagnostic, MSG_CURRENT_SENSE: parse_current_sense, MSG_INDUCTANCE: parse_inductance}
+    parsers[MSG_MOTION] = parse_motion
     while not stop.is_set() and (deadline_s is None or time.monotonic() < deadline_s):
         # Atende comandos antes de esperar bytes novos (timeout de 10 ms).
         yield None
-        for kind, payload in decoder.feed(connection.read(min(connection.in_waiting or 1, 4096))):
+        data = connection.read(min(connection.in_waiting or 1, 4096))
+        if raw_log is not None:
+            # Preservar também panic/backtrace, boot e bytes que não formam quadros.
+            raw_log.write(data)
+            raw_log.flush()
+        for kind, payload in decoder.feed(data):
             parser = parsers.get(kind)
             event = parser(payload) if parser is not None else None
             if event is not None:

@@ -2,7 +2,46 @@
 
 from dataclasses import dataclass
 
-from .protocol import DIAGNOSTIC
+from .protocol import DIAGNOSTIC, SYSTEM_DIAGNOSTIC
+
+
+RESET_REASONS = (
+    "desconhecido", "energização", "pino de reset", "reinício por software",
+    "falha de software (panic)", "watchdog de interrupção", "watchdog de task",
+    "outro watchdog", "saída de sono profundo", "queda de tensão (brownout)",
+    "SDIO", "USB", "JTAG", "erro de eFuse", "falha de alimentação", "CPU travada",
+)
+
+
+@dataclass(frozen=True)
+class SystemDiagnostic:
+    time_us: int
+    reset_reason: int
+    cpu_0_reset_reason: int
+    cpu_1_reset_reason: int
+    free_heap_bytes: int
+    minimum_heap_bytes: int
+    control_stack_free_bytes: int
+    acquisition_stack_free_bytes: int
+    bench_stack_free_bytes: int
+
+
+def parse_system_diagnostic(payload):
+    if len(payload) != SYSTEM_DIAGNOSTIC.size:
+        return None
+    result = SystemDiagnostic(*SYSTEM_DIAGNOSTIC.unpack(payload))
+    return result if result.time_us <= 0x7FFFFFFFFFFFFFFF else None
+
+
+def system_diagnostic_text(result):
+    reason = (RESET_REASONS[result.reset_reason] if result.reset_reason < len(RESET_REASONS)
+              else f"código {result.reset_reason}")
+    return (
+        f"Último reset: {reason} · ROM CPU0/CPU1 {result.cpu_0_reset_reason}/{result.cpu_1_reset_reason}\n"
+        f"Heap livre/mínimo {result.free_heap_bytes}/{result.minimum_heap_bytes} bytes · "
+        f"menor folga de stack: controle {result.control_stack_free_bytes}, "
+        f"aquisição {result.acquisition_stack_free_bytes}, serial {result.bench_stack_free_bytes} bytes"
+    )
 
 
 STAGES = {
@@ -16,6 +55,8 @@ STAGES = {
     "STATUS_READ": "Falha ao ler STATUS/ANGLE por I2C",
     "MAGNET": "Campo magnético fora da faixa",
     "ANGLE_READ": "Falha ao ler ANGLE por I2C",
+    "ADC_RANGE": "Tensão OUT fora da faixa calibrada; confira mínimo e máximo do encoder",
+    "ADC_SATURATED": "ADC saturado; confira a tensão OUT e a entrada analógica",
 }
 
 
@@ -86,7 +127,7 @@ def diagnostic_text(result):
         elif status & 0x08:
             description = "Ímã forte demais; confira a distância"
     expected = "REDUCED" if result.sensor == "MOTOR" else "FULL"
-    output = "OUT não confirmado"
+    output = "OUT não usado na leitura I2C" if result.read_mode == "I2C" else "OUT não confirmado"
     if result.config_register >= 0:
         mode = {0: "FULL", 1: "REDUCED", 2: "PWM", 3: "reservado"}[(result.config_register >> 4) & 3]
         output = f"OUT {mode} (esperado {expected}), CONF_L=0x{result.config_register:02x}"

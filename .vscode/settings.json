@@ -16,5 +16,8 @@
             "source.organizeImports.ruff": "explicit"
         }
     },
-    "platformio-ide.autoRebuildAutocompleteIndex": true
+    "platformio-ide.autoRebuildAutocompleteIndex": true,
+    "plantuml.exportOutDir": "docs/architecture/rendered",
+    "plantuml.exportSubFolder": false,
+    "plantuml.exportIncludeFolderHeirarchy": false
 }

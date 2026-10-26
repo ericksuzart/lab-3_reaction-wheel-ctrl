@@ -5,10 +5,14 @@
 
 #include "generated/telemetry_bp.h"
 
-// Telemetria com referência I2C e STATUS: 109 bytes; o quadro cabe no FIFO de 128 bytes.
-static constexpr std::size_t serial_packet_capacity = 128;
-static_assert(BYTES_LENGTH_ENCODER_TELEMETRY + 9 <= serial_packet_capacity &&
-              BYTES_LENGTH_SETTINGS_SNAPSHOT <= BYTES_LENGTH_ENCODER_TELEMETRY,
+// O maior payload tem menos de 254 bytes; COBS precisa de um único byte de código.
+static constexpr std::size_t serial_packet_capacity = 256;
+static constexpr std::size_t serial_payload_capacity = BYTES_LENGTH_SETTINGS_SNAPSHOT;
+static_assert(serial_payload_capacity + 9 <= serial_packet_capacity &&
+                BYTES_LENGTH_ENCODER_TELEMETRY <= serial_payload_capacity &&
+                BYTES_LENGTH_WIRE_MOTOR_DIAGNOSTIC <= serial_payload_capacity &&
+                BYTES_LENGTH_WIRE_MOTOR_DRIVE_DIAGNOSTIC <= serial_payload_capacity &&
+                serial_payload_capacity + 6 < 254,
               "Atualizar os buffers ao ampliar o protocolo");
 
 struct SerialPacket
@@ -34,11 +38,11 @@ inline uint16_t serial_crc(const uint8_t * data, std::size_t length)
 inline SerialPacket frame_message(uint8_t type, const uint8_t * message, std::size_t length)
 {
     SerialPacket packet;
-    if (length > BYTES_LENGTH_ENCODER_TELEMETRY)
+    if (length > serial_payload_capacity)
     {
         return packet;
     }
-    uint8_t payload[BYTES_LENGTH_ENCODER_TELEMETRY + 6] = {'P', 'B', PROTOCOL_VERSION, type};
+    uint8_t payload[serial_payload_capacity + 6] = {'P', 'B', PROTOCOL_VERSION, type};
     for (std::size_t index = 0; index < length; ++index)
     {
         payload[4 + index] = message[index];

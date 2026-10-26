@@ -12,9 +12,23 @@ foreach(gpio_config IN ITEMS
     endif()
 endforeach()
 
+# O Dockerfile fornece bitproto. Regera os codecs quando o esquema muda.
+if(NOT CMAKE_SCRIPT_MODE_FILE)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/../proto/telemetry.bitproto"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/generate_protocol.py")
+    execute_process(
+        COMMAND "${PYTHON}" "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/generate_protocol.py"
+        RESULT_VARIABLE protocol_result)
+    if(NOT protocol_result EQUAL 0)
+        message(FATAL_ERROR "Falha ao gerar o protocolo. Recompile dentro do Devcontainer.")
+    endif()
+endif()
+
 idf_component_register(
     SRCS "main.cpp" "encoders/AS5600_driver.cpp" "filters/low_pass_filter.cpp" "storage/NVSManager.cpp"
+         "control/Controller.cpp" "motor/MotorDriver.cpp"
          "telemetry/serial_protocol.cpp" "telemetry/generated/telemetry_bp.c"
     INCLUDE_DIRS "."
-    PRIV_REQUIRES mks_dual_foc_v32 esp_adc esp_driver_i2c esp_driver_gpio esp_driver_uart esp_timer nvs_flash
+    PRIV_REQUIRES mks_dual_foc_v32 esp_adc esp_driver_i2c esp_driver_gpio esp_driver_uart esp_driver_ledc esp_timer nvs_flash
 )

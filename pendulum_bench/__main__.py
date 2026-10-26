@@ -88,6 +88,9 @@ def main(argv=None):
     parser.add_argument("--baud", type=int, default=DEFAULT_BAUD, help=f"Velocidade serial (padrão: {DEFAULT_BAUD})")
     parser.add_argument("--window", type=float, default=10, help="Janela inicial do gráfico em segundos (até 300)")
     parser.add_argument("--csv", type=Path, help="Gravar os quadros em um novo arquivo CSV")
+    parser.add_argument(
+        "--raw-log", type=Path, help="Gravar toda a serial recebida, incluindo boot e mensagens de falha"
+    )
     parser.add_argument("--no-plot", action="store_true", help="Acompanhar pelo terminal, sem janela gráfica")
     parser.add_argument(
         "--list-ports", action="store_true", help="Verificar as portas USB e listar quais têm o firmware"
@@ -113,8 +116,10 @@ def main(argv=None):
                 output = stack.enter_context(args.csv.open("x", newline="", encoding="utf-8", buffering=1))
                 csv_writer = csv.writer(output)
                 csv_writer.writerow(CSV_COLUMNS)
+            raw_log = stack.enter_context(args.raw_log.open("xb")) if args.raw_log else None
             connection = stack.enter_context(open_serial(port, args.baud))
-            worker = threading.Thread(target=read_serial, args=(connection, pending, stop, csv_writer), daemon=True)
+            worker = threading.Thread(target=read_serial, args=(connection, pending, stop, csv_writer),
+                                      kwargs={"raw_log": raw_log}, daemon=True)
             worker.start()
             try:
                 watch_text(pending)

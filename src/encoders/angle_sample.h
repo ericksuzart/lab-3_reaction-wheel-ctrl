@@ -9,7 +9,9 @@
 struct AngleSample
 {
     float angle_rad = 0.0F;
-    float raw_angle_rad = 0.0F;  // Após calibração, zero e sentido; antes do IIR/FIR.
+    // Ângulo da interface selecionada, após calibração/zero/sentido e antes do IIR/FIR.
+    // Identificação e FOC usam este campo; i2c_angle_rad é referência de telemetria.
+    float raw_angle_rad = 0.0F;
     int64_t time_us = 0;
     bool valid = false;
     esp_err_t error = ESP_ERR_INVALID_STATE;

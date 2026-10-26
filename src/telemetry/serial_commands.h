@@ -4,13 +4,25 @@
 #include <array>
 
 #include "config/bench_settings.h"
+#include "config/motor_command.h"
 #include "serial_framing.h"
 
 enum class SettingsAction
 {
     GET,
     SET,
-    SAVE
+    SAVE,
+    STATUS,
+    ENABLE,
+    DISABLE,
+    CALIBRATE,
+    HEARTBEAT,
+    MEASURE_RL,
+    MEASURE_KV,
+    TEST_DRIVE,
+    ARM,
+    SPIN,
+    MOTOR
 };
 
 struct SettingsCommand
@@ -18,6 +30,7 @@ struct SettingsCommand
     SettingsAction action = SettingsAction::GET;
     uint32_t request_id = 0;
     BenchSettings settings;
+    MotorCommand motor{};
 };
 
 class SerialCommandParser
@@ -41,22 +54,52 @@ class SerialCommandParser
         const std::size_t size = discarding ? 0 : unframe_message(buffer, length, payload);
         length = 0;
         discarding = false;
-        if (size != BYTES_LENGTH_BENCH_COMMAND || payload[3] != MSG_COMMAND)
+        if ((size != BYTES_LENGTH_BENCH_COMMAND && size != BYTES_LENGTH_BENCH_SETTINGS_COMMAND &&
+             size != BYTES_LENGTH_BENCH_MOTOR_COMMAND) ||
+            payload[3] != MSG_COMMAND)
         {
             return false;
         }
-        BenchCommand message{};
-        DecodeBenchCommand(&message, payload + 4);
-        if (message.action > static_cast<uint8_t>(SettingsAction::SAVE))
+        BenchCommand header{};
+        DecodeBenchCommand(&header, payload + 4);
+        const auto action = static_cast<SettingsAction>(header.action);
+        const bool set = action == SettingsAction::SET;
+        const bool motor = action == SettingsAction::MOTOR;
+        if (action > SettingsAction::MOTOR || action == SettingsAction::STATUS ||
+            size != (set ? BYTES_LENGTH_BENCH_SETTINGS_COMMAND :
+                     motor ? BYTES_LENGTH_BENCH_MOTOR_COMMAND : BYTES_LENGTH_BENCH_COMMAND))
         {
             return false;
         }
-        std::array<int32_t, 21> values{};
+        command = {};
+        command.action = action;
+        command.request_id = header.request_id;
+        if (motor)
+        {
+            BenchMotorCommand message{};
+            DecodeBenchMotorCommand(&message, payload + 4);
+            const auto & value = message.motor;
+            command.motor = {static_cast<MotorMode>(value.mode), value.torque_unm,
+                value.speed_mrad_s, value.position_mrad, value.torque_limit_unm,
+                value.speed_limit_mrad_s, value.velocity_kp_micro, value.velocity_ki_micro,
+                value.position_kp_milli};
+            return true;
+        }
+        if (!set)
+            return true;
+        BenchSettingsCommand message{};
+        DecodeBenchSettingsCommand(&message, payload + 4);
+        std::array<int32_t, 42> values{};
         std::copy(
           std::begin(message.settings.values), std::end(message.settings.values), values.begin());
-        command = {static_cast<SettingsAction>(message.action),
-                   message.request_id,
-                   settings_from_values(static_cast<ReadMode>(message.settings.read_mode), values)};
+        command.settings =
+          settings_from_values(static_cast<ReadMode>(message.settings.read_mode), values);
+        std::copy(std::begin(message.settings.motor_adc_correction_mv),
+                  std::end(message.settings.motor_adc_correction_mv),
+                  command.settings.motor_adc_correction_mv.begin());
+        std::copy(std::begin(message.settings.pendulum_adc_correction_mv),
+                  std::end(message.settings.pendulum_adc_correction_mv),
+                  command.settings.pendulum_adc_correction_mv.begin());
         // SET recebe INVALID na task; GET/SAVE não dependem dos ajustes.
         return true;
     }

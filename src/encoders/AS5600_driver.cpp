@@ -21,8 +21,7 @@ AS5600_driver::~AS5600_driver()
 esp_err_t AS5600_driver::init(const AS5600_config & hardware_config,
                               adc_oneshot_unit_handle_t shared_adc,
                               const BenchSettings & initial_settings,
-                              bool motor,
-                              QueueHandle_t sample_queue)
+                              bool motor)
 {
     if (hardware_config.adc_gpio == 0 || hardware_config.sda_gpio == GPIO_NUM_0 ||
         hardware_config.scl_gpio == GPIO_NUM_0 || adc_handle != nullptr || shared_adc == nullptr ||
@@ -40,7 +39,6 @@ esp_err_t AS5600_driver::init(const AS5600_config & hardware_config,
         return error != ESP_OK ? error : ESP_ERR_INVALID_ARG;
 
     adc_handle = shared_adc;
-    motor_samples = sample_queue;
     const adc_oneshot_chan_cfg_t channel_config = {ADC_ATTEN_DB_12, ADC_BITWIDTH_12};
     error = adc_oneshot_config_channel(adc_handle, adc_channel, &channel_config);
 
@@ -163,13 +161,15 @@ AngleSample AS5600_driver::read_angle()
 
     if (adc_handle != nullptr && i2c_device != nullptr)
     {
-        sample.error = ensure_output_mode(sample);
+        // ANGLE/STATUS não dependem de OUT. No modo I2C não reconfigurar o DAC
+        // nem criar uma amostra SETTLING por uma saída que não está sendo usada.
+        sample.error = settings.read_mode == ReadMode::ANALOG ? ensure_output_mode(sample) : ESP_OK;
         if (sample.error == ESP_OK)
         {
             output_ready = true;
-            sample.stage = "ADC";
+            sample.stage = settings.read_mode == ReadMode::ANALOG ? "ADC" : "STATUS_READ";
             sample.error = settings.read_mode == ReadMode::ANALOG
-                             ? read_analog(angle_rad, sample.voltage_mv)
+                             ? read_analog(angle_rad, sample)
                              : read_i2c(angle_rad, sample);
         }
     }
@@ -260,7 +260,7 @@ esp_err_t AS5600_driver::ensure_output_mode(AngleSample & sample)
     return ESP_ERR_NOT_FINISHED;
 }
 
-esp_err_t AS5600_driver::read_analog(float & angle_rad, int & voltage_mv)
+esp_err_t AS5600_driver::read_analog(float & angle_rad, AngleSample & sample)
 {
     const int analog_min_mv =
       static_cast<int>(is_motor ? settings.motor_min_mv : settings.pendulum_min_mv);
@@ -278,7 +278,10 @@ esp_err_t AS5600_driver::read_analog(float & angle_rad, int & voltage_mv)
             return error;
 
         if (raw == 4095)
+        {
+            sample.stage = "ADC_SATURATED";
             return ESP_ERR_INVALID_RESPONSE;  // Saturação não é um ângulo confiável.
+        }
 
         int measured_mv = 0;
         error = adc_cali_raw_to_voltage(calibration_handle, raw, &measured_mv);
@@ -286,23 +289,47 @@ esp_err_t AS5600_driver::read_analog(float & angle_rad, int & voltage_mv)
         if (error != ESP_OK)
             return error;
 
+        sample.voltage_mv = measured_mv;
         voltage_sum_mv += measured_mv;
         const double fraction =
           static_cast<double>(measured_mv - analog_min_mv) / (analog_max_mv - analog_min_mv);
 
         // Tolera o ruído nos extremos sem converter tensão fora da faixa em outra volta.
         if (fraction < -0.02 || fraction > 1.02)
+        {
+            sample.stage = "ADC_RANGE";
             return ESP_ERR_INVALID_RESPONSE;
+        }
 
-        const float reading_rad =
-          wrap_angle(std::fmax(0.0, std::fmin(1.0, fraction)) * full_turn_rad);
+        // A tabela inverte a curva tensão/ângulo medida contra I2C. Aplicar
+        // antes da média circular mantém a mesma conversão em aquisição e controle.
+        const auto & corrections = is_motor ? settings.motor_adc_correction_mv
+                                            : settings.pendulum_adc_correction_mv;
+        double lower_mv = analog_min_mv;
+        double calibrated_fraction = fraction;
+        for (std::size_t segment = 0; segment <= corrections.size(); ++segment)
+        {
+            const double upper_mv = analog_min_mv +
+              (analog_max_mv - analog_min_mv) * static_cast<double>(segment + 1) / 32.0 +
+              (segment < corrections.size() ? corrections[segment] : 0);
+            if (measured_mv <= upper_mv || segment == corrections.size())
+            {
+                calibrated_fraction = (segment + (measured_mv - lower_mv) /
+                                                     (upper_mv - lower_mv)) / 32.0;
+                break;
+            }
+            lower_mv = upper_mv;
+        }
+        const float reading_rad = wrap_angle(
+          std::fmax(0.0, std::fmin(1.0, calibrated_fraction)) * full_turn_rad);
 
         if (index == 0)
             reference_rad = reading_rad;
 
         delta_sum_rad += angle_difference(reading_rad, reference_rad);
     }
-    voltage_mv = voltage_sum_mv / static_cast<int>(settings.oversampling);
+    sample.voltage_mv = (voltage_sum_mv + static_cast<int>(settings.oversampling / 2)) /
+                        static_cast<int>(settings.oversampling);
     // Média circular: leituras em 359° e 1° ficam próximas de 0°, não de 180°.
     angle_rad = wrap_angle(reference_rad + delta_sum_rad / settings.oversampling);
     return ESP_OK;
@@ -361,16 +388,4 @@ float AS5600_driver::filter_angle(float angle_rad, int64_t time_us)
 
     previous_angle_rad = angle_rad;
     return wrap_angle(filter.process(continuous_angle_rad));
-}
-
-float AS5600_driver::getSensorAngle()
-{
-    EncoderSamples samples;
-    if (motor_samples != nullptr && xQueuePeek(motor_samples, &samples, 0) == pdTRUE &&
-        samples.motor.valid)
-    {
-        foc_sample = samples.motor;
-    }
-
-    return foc_sample.angle_rad;
 }
