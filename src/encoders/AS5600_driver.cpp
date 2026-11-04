@@ -136,6 +136,7 @@ void AS5600_driver::commit_settings(const BenchSettings & requested)
     filter.reset();
     last_sample = {};
     filter_initialized = false;
+    next_config_check_us = 0;
 }
 
 void AS5600_driver::cancel_settings()
@@ -161,9 +162,9 @@ AngleSample AS5600_driver::read_angle()
 
     if (adc_handle != nullptr && i2c_device != nullptr)
     {
-        // ANGLE/STATUS não dependem de OUT. No modo I2C não reconfigurar o DAC
-        // nem criar uma amostra SETTLING por uma saída que não está sendo usada.
-        sample.error = settings.read_mode == ReadMode::ANALOG ? ensure_output_mode(sample) : ESP_OK;
+        // Ambos os caminhos precisam de conversões contínuas. No modo I2C,
+        // preservar OUT e conferir a configuração a cada 100 ms.
+        sample.error = ensure_configuration(sample);
         if (sample.error == ESP_OK)
         {
             output_ready = true;
@@ -215,29 +216,42 @@ AngleSample AS5600_driver::read_angle()
     return sample;
 }
 
-esp_err_t AS5600_driver::ensure_output_mode(AngleSample & sample)
+esp_err_t AS5600_driver::ensure_configuration(AngleSample & sample)
 {
-    // CONF_L: alterar só OUTS[5:4], preservando os outros bits e a OTP.
-    // Verificar antes da leitura também recupera um reset isolado do sensor.
-    constexpr uint8_t config_register = 0x08;
+    const int64_t now_us = esp_timer_get_time();
+    if (settings.read_mode == ReadMode::I2C && now_us < next_config_check_us)
+        return ESP_OK;
+    // CONF_H/L: NOM (PM=00), watchdog desligado. O watchdog pode entrar em
+    // LPM3 após repouso e manter o ângulo por 100 ms, embora a UART siga rápida.
+    // Não escrever ZPOS/MPOS/MANG, filtros internos ou OTP.
+    constexpr uint8_t config_register = 0x07;
+    constexpr uint8_t watchdog_mask = 0x20;
     constexpr uint8_t output_mask = 0x30;
-    const uint8_t expected = is_motor ? 0x10 : 0x00;  // REDUCED no motor; FULL na haste.
-    uint8_t config_value = 0;
+    constexpr uint8_t power_mask = 0x03;
+    const uint8_t controlled_low_bits = settings.read_mode == ReadMode::ANALOG
+                                         ? output_mask | power_mask : power_mask;
+    const uint8_t expected_low = settings.read_mode == ReadMode::ANALOG && is_motor ? 0x10 : 0;
+    uint8_t config_value[2]{};
     sample.stage = "CONFIG_READ";
     esp_err_t error = i2c_master_transmit_receive(
-      i2c_device, &config_register, 1, &config_value, 1, settings.i2c_timeout_ms);
+      i2c_device, &config_register, 1, config_value, sizeof(config_value), settings.i2c_timeout_ms);
 
     if (error != ESP_OK)
         return error;
 
-    sample.config_register = config_value;
+    sample.config_register = config_value[1];
 
-    if ((config_value & output_mask) == expected)
+    if ((config_value[0] & watchdog_mask) == 0 &&
+        (config_value[1] & controlled_low_bits) == expected_low)
+    {
+        next_config_check_us = now_us + 100000;
         return ESP_OK;
+    }
 
     filter_initialized = false;
     const uint8_t command[] = {config_register,
-                               static_cast<uint8_t>((config_value & ~output_mask) | expected)};
+                               static_cast<uint8_t>(config_value[0] & ~watchdog_mask),
+                               static_cast<uint8_t>((config_value[1] & ~controlled_low_bits) | expected_low)};
     sample.stage = "CONFIG_WRITE";
     error = i2c_master_transmit(i2c_device, command, sizeof(command), settings.i2c_timeout_ms);
 
@@ -246,16 +260,18 @@ esp_err_t AS5600_driver::ensure_output_mode(AngleSample & sample)
 
     sample.stage = "CONFIG_VERIFY";
     error = i2c_master_transmit_receive(
-      i2c_device, &config_register, 1, &config_value, 1, settings.i2c_timeout_ms);
+      i2c_device, &config_register, 1, config_value, sizeof(config_value), settings.i2c_timeout_ms);
 
     if (error != ESP_OK)
         return error;
 
-    sample.config_register = config_value;
+    sample.config_register = config_value[1];
     // A próxima amostra espera a saída DAC estabilizar após a escrita.
-    if ((config_value & output_mask) != expected)
+    if ((config_value[0] & watchdog_mask) != 0 ||
+        (config_value[1] & controlled_low_bits) != expected_low)
         return ESP_ERR_INVALID_RESPONSE;
 
+    next_config_check_us = now_us + 100000;
     sample.stage = "SETTLING";
     return ESP_ERR_NOT_FINISHED;
 }
@@ -269,7 +285,8 @@ esp_err_t AS5600_driver::read_analog(float & angle_rad, AngleSample & sample)
     double reference_rad = 0.0;
     double delta_sum_rad = 0.0;
     int voltage_sum_mv = 0;
-    for (uint32_t index = 0; index < settings.oversampling; ++index)
+    uint32_t retries = 0;
+    for (uint32_t index = 0; index < settings.oversampling;)
     {
         int raw = 0;
         esp_err_t error = adc_oneshot_read(adc_handle, adc_channel, &raw);
@@ -280,6 +297,8 @@ esp_err_t AS5600_driver::read_analog(float & angle_rad, AngleSample & sample)
         if (raw == 4095)
         {
             sample.stage = "ADC_SATURATED";
+            if (retries++ < 2)
+                continue;
             return ESP_ERR_INVALID_RESPONSE;  // Saturação não é um ângulo confiável.
         }
 
@@ -290,7 +309,6 @@ esp_err_t AS5600_driver::read_analog(float & angle_rad, AngleSample & sample)
             return error;
 
         sample.voltage_mv = measured_mv;
-        voltage_sum_mv += measured_mv;
         const double fraction =
           static_cast<double>(measured_mv - analog_min_mv) / (analog_max_mv - analog_min_mv);
 
@@ -298,8 +316,14 @@ esp_err_t AS5600_driver::read_analog(float & angle_rad, AngleSample & sample)
         if (fraction < -0.02 || fraction > 1.02)
         {
             sample.stage = "ADC_RANGE";
+            // Um pico isolado no retorno de 0/360° não representa outra volta.
+            // Repetir no máximo duas conversões por amostra, sem ampliar a faixa
+            // nem usar I2C ou posição antiga. Exigir todas as conversões válidas.
+            if (retries++ < 2)
+                continue;
             return ESP_ERR_INVALID_RESPONSE;
         }
+        voltage_sum_mv += measured_mv;
 
         // A tabela inverte a curva tensão/ângulo medida contra I2C. Aplicar
         // antes da média circular mantém a mesma conversão em aquisição e controle.
@@ -327,6 +351,7 @@ esp_err_t AS5600_driver::read_analog(float & angle_rad, AngleSample & sample)
             reference_rad = reading_rad;
 
         delta_sum_rad += angle_difference(reading_rad, reference_rad);
+        ++index;
     }
     sample.voltage_mv = (voltage_sum_mv + static_cast<int>(settings.oversampling / 2)) /
                         static_cast<int>(settings.oversampling);

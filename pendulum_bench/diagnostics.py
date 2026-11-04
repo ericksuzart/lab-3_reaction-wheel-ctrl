@@ -159,4 +159,6 @@ def diagnostic_summary(result):
         "STATUS_READ": "Falha ao consultar o sensor",
         "MAGNET": "Campo magnético fora da faixa",
         "ANGLE_READ": "Falha ao ler o ângulo",
+        "ADC_RANGE": "Tensão fora da faixa calibrada",
+        "ADC_SATURATED": "ADC saturado",
     }[result.stage]

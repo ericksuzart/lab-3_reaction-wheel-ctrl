@@ -34,7 +34,7 @@ class AS5600_driver
     AngleSample read_angle();
 
    private:
-    esp_err_t ensure_output_mode(AngleSample & sample);
+    esp_err_t ensure_configuration(AngleSample & sample);
     esp_err_t read_analog(float & angle_rad, AngleSample & sample);
     esp_err_t read_i2c(float & angle_rad, AngleSample & sample);
     float adjust_angle(float angle_rad) const;
@@ -62,4 +62,5 @@ class AS5600_driver
     double continuous_angle_rad = 0.0;
     float previous_angle_rad = 0.0F;
     bool filter_initialized = false;
+    int64_t next_config_check_us = 0;
 };
