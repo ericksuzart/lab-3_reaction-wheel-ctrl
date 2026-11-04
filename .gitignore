@@ -22,3 +22,5 @@ compile_commands.json
 *.FCStd.*
 MKS-DUALFOC/
 src/telemetry/generated/
+out/
+3d/

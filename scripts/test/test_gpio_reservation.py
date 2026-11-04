@@ -63,12 +63,8 @@ class GpioReservationTests(unittest.TestCase):
                        if any(Path(node.filename).resolve() == board_kconfig
                               for node in symbol.nodes)}
         self.assertTrue(board_names)
-        current_polarities = {"M0_CURRENT_A_INVERTED", "M0_CURRENT_B_INVERTED"}
-        self.assertEqual({name for name in board_names
-                          if not name.endswith("_GPIO") and name != "GPIO_RANGE_MAX"},
-                         current_polarities)
-        self.assertEqual(self.configuration.syms["M0_CURRENT_A_INVERTED"].str_value, "n")
-        self.assertEqual(self.configuration.syms["M0_CURRENT_B_INVERTED"].str_value, "n")
+        self.assertEqual({name for name in board_names if not name.endswith("_GPIO")},
+                         {"GPIO_RANGE_MAX"})
 
     def test_build_accepts_defaults_and_rejects_each_gpio_zero(self):
         gpio_values = {symbol.name: symbol.str_value for symbol in self.gpio_symbols}
