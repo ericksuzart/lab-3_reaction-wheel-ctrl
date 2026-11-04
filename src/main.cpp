@@ -31,13 +31,20 @@ static std::atomic<int64_t> last_heartbeat_us{0};
 static std::atomic<bool> stop_requested{false};
 static BenchSettings initial_settings;
 static MotorAlignment initial_alignment;
+static BalanceCalibration initial_balance[2];
+static std::atomic<uint32_t> balance_save_completed{0};
+static std::atomic<esp_err_t> balance_save_error{ESP_OK};
 static NVSManager nvs_manager("pendulum");
 static TaskHandle_t bench_task_handle = nullptr;
 static TaskHandle_t control_task_handle = nullptr;
 static TaskHandle_t acquisition_task_handle = nullptr;
 static std::atomic<bool> bench_tx_pending{false};
-static constexpr const char * settings_key = "settings_v9";
+static constexpr const char * settings_key = "settings_v10";
 static constexpr const char * alignment_key = "motor_align_v1";
+static const char * balance_key(ReadMode mode)
+{
+    return mode == ReadMode::ANALOG ? "balance_adc_v1" : "balance_i2c_v1";
+}
 
 struct SettingsReply
 {
@@ -46,6 +53,8 @@ struct SettingsReply
     bool applied;
     SettingsAction action = SettingsAction::SET;
     MotorAlignment alignment{};
+    BalanceCalibration balance{};
+    uint32_t balance_generation = 0;
 };
 
 static BenchSettings load_settings()
@@ -73,7 +82,8 @@ static BenchSettings load_settings()
         {
             const char * key;
             size_t length;
-        } legacy_records[] = {{"settings_v8", offsetof(BenchSettings, motor_rate_cutoff_hz)},
+        } legacy_records[] = {{"settings_v9", offsetof(BenchSettings, balance_adaptation_enabled)},
+                              {"settings_v8", offsetof(BenchSettings, motor_rate_cutoff_hz)},
                               {"settings_v7", offsetof(BenchSettings, motor_adc_correction_mv)},
                               {"settings_v6", offsetof(BenchSettings, control_period_us)},
                               {"settings_v5", offsetof(BenchSettings, control_period_us)},
@@ -100,7 +110,7 @@ static BenchSettings load_settings()
             if (legacy_error == ESP_OK && size == record.length && valid_settings(stored))
             {
                 ESP_LOGI("MAIN",
-                         "Ajustes %s carregados; SAVE grava a v9",
+                         "Ajustes %s carregados; SAVE grava a v10",
                          record.key);
                 return stored;
             }
@@ -242,6 +252,13 @@ static void control_task(void *)
     Controller controller;
     MotorDriver motor_driver;
     controller.apply_settings(settings);
+    BalanceCalibration saved_balance[2] = {initial_balance[0], initial_balance[1]};
+    controller.restore_balance(saved_balance[static_cast<unsigned>(settings.read_mode)]);
+    BalanceCalibration submitted_balance;
+    unsigned submitted_balance_mode = 0;
+    uint32_t balance_generation = 0, balance_pending_generation = 0;
+    esp_err_t last_balance_save_error = ESP_OK;
+    bool balance_save_requested = false;
     esp_err_t driver_error = motor_driver.init(settings);
     const bool driver_initialized = driver_error == ESP_OK;
     if (driver_initialized)
@@ -267,6 +284,20 @@ static void control_task(void *)
     {
         int64_t now_us = esp_timer_get_time();
         const bool lqr_was_enabled = controller.get_state().enabled;
+        const bool motor_was_active = motor_driver.is_enabled() || motor_driver.is_calibrating();
+        if (balance_pending_generation != 0 &&
+            balance_save_completed.load(std::memory_order_acquire) == balance_pending_generation)
+        {
+            last_balance_save_error = balance_save_error.load(std::memory_order_relaxed);
+            if (last_balance_save_error == ESP_OK)
+            {
+                saved_balance[submitted_balance_mode] = submitted_balance;
+                balance_save_requested = false;
+                if (submitted_balance_mode == static_cast<unsigned>(settings.read_mode))
+                    controller.restore_balance(submitted_balance);
+            }
+            balance_pending_generation = 0;
+        }
         if (stop_requested.exchange(false))
         {
             stop_inhibit = true;
@@ -283,6 +314,7 @@ static void control_task(void *)
                 motor_driver.cancel_settings();
             // Mesmo uma tentativa rejeitada reinicia a estimação, sempre desarmada.
             controller.apply_settings(settings);
+            controller.restore_balance(saved_balance[static_cast<unsigned>(settings.read_mode)]);
             motor_driver.apply_settings(settings);
             if (driver_initialized)
                 driver_error = ESP_OK;
@@ -330,7 +362,8 @@ static void control_task(void *)
                 }
                 applied = true;
             }
-            else if (!applying_settings && !stop_inhibit && driver_error == ESP_OK)
+            else if (!applying_settings && !stop_inhibit && driver_error == ESP_OK &&
+                     !balance_save_requested && balance_pending_generation == 0)
             {
                 if (command.action == SettingsAction::ENABLE)
                 {
@@ -388,8 +421,19 @@ static void control_task(void *)
                     next_telemetry_us = 0;  // Publicar a causa atual da recusa.
                 reply = {command.request_id, settings, applied, command.action};
                 if (command.action == SettingsAction::SAVE)
+                {
                     reply.alignment = motor_driver.get_alignment();
-                xQueueSend(settings_replies, &reply, 0);
+                    reply.balance = controller.get_balance_calibration();
+                    if (reply.balance.version == 1)
+                        reply.balance_generation = balance_generation + 1;
+                }
+                if (xQueueSend(settings_replies, &reply, 0) == pdTRUE && reply.balance_generation != 0)
+                {
+                    balance_pending_generation = ++balance_generation;
+                    submitted_balance = reply.balance;
+                    submitted_balance_mode = static_cast<unsigned>(settings.read_mode);
+                    balance_save_requested = false;
+                }
             }
         }
         now_us = esp_timer_get_time();
@@ -419,6 +463,31 @@ static void control_task(void *)
         }
         if (lqr_was_enabled && !controller.get_state().enabled)
             next_telemetry_us = 0;  // Publicar a primeira causa da parada imediatamente.
+        const auto learned_balance = controller.get_balance_calibration();
+        const auto & stored_balance = saved_balance[static_cast<unsigned>(settings.read_mode)];
+        const bool balance_dirty = learned_balance.version == 1 &&
+          (stored_balance.version != 1 || learned_balance.sensor_signature != stored_balance.sensor_signature ||
+           learned_balance.reference_mdeg != stored_balance.reference_mdeg);
+        if (motor_was_active && !motor_driver.is_enabled() && !motor_driver.is_calibrating() &&
+            balance_dirty && balance_pending_generation == 0)
+            balance_save_requested = true;
+        if (balance_save_requested && balance_pending_generation == 0 &&
+            !motor_driver.is_enabled() && !motor_driver.is_calibrating() &&
+            motor_driver.get_drive_diagnostic().enable_level == 0)
+        {
+            // A gravação ocorre na task serial, somente com a ponte desligada.
+            // Não persistir outros ajustes da sessão ao salvar a referência.
+            SettingsReply save{0, settings, true, SettingsAction::SAVE_BALANCE};
+            save.balance = learned_balance;
+            save.balance_generation = balance_generation + 1;
+            if (xQueueSend(settings_replies, &save, 0) == pdTRUE)
+            {
+                balance_pending_generation = ++balance_generation;
+                submitted_balance = learned_balance;
+                submitted_balance_mode = static_cast<unsigned>(settings.read_mode);
+                balance_save_requested = false;
+            }
+        }
         if (now_us >= next_telemetry_us)
         {
             MotorDiagnostic diagnostic = motor_driver.get_diagnostic();
@@ -443,7 +512,11 @@ static void control_task(void *)
                                      motor_driver.get_motion_command(),
                                      motor_driver.get_position_rad(),
                                      motor_driver.get_speed_rad_s(),
-                                     motor_driver.get_torque_nm()};
+                                     motor_driver.get_torque_nm(),
+                                     static_cast<uint8_t>(balance_pending_generation != 0 ? 3 :
+                                       balance_dirty ? (last_balance_save_error != ESP_OK ? 4 : 2) :
+                                       learned_balance.version == 1 ? 1 : 0),
+                                     last_balance_save_error};
             xQueueOverwrite(control_frames, &frame);
             next_telemetry_us = now_us + 50000;  // Estado e identificação a 20 Hz.
         }
@@ -503,14 +576,30 @@ static void bench_link_task(void *)
         SettingsReply reply;
         if (xQueueReceive(settings_replies, &reply, 0) == pdTRUE)
         {
+            if (reply.action == SettingsAction::SAVE_BALANCE)
+            {
+                const auto error = nvs_manager.save_blob(balance_key(reply.settings.read_mode),
+                                                         &reply.balance, sizeof(reply.balance));
+                balance_save_error.store(error, std::memory_order_relaxed);
+                balance_save_completed.store(reply.balance_generation, std::memory_order_release);
+                continue;
+            }
             settings = reply.settings;
             if (reply.action == SettingsAction::SAVE && reply.applied)
             {
-                // A assinatura rejeita alinhamentos incompatíveis após uma gravação interrompida.
+                // Gravar primeiro o alinhamento. Sua assinatura impede usá-lo
+                // com ajustes incompatíveis se faltar energia entre os commits.
                 esp_err_t error = nvs_manager.save_blob(alignment_key, &reply.alignment, sizeof(reply.alignment));
+                if (error == ESP_OK && reply.balance.version == 1)
+                    error = nvs_manager.save_blob(balance_key(settings.read_mode), &reply.balance, sizeof(reply.balance));
                 if (error == ESP_OK)
                     error = nvs_manager.save_blob(settings_key, &settings, sizeof(settings));
                 reply.applied = error == ESP_OK;
+                if (reply.balance_generation != 0)
+                {
+                    balance_save_error.store(error, std::memory_order_relaxed);
+                    balance_save_completed.store(reply.balance_generation, std::memory_order_release);
+                }
             }
             outgoing = encode_settings(static_cast<uint8_t>(reply.action),
                                        reply.request_id,
@@ -642,6 +731,11 @@ static void bench_link_task(void *)
         else if (control_status_step == 6)
         {
             outgoing = encode_motion(control_frame);
+            control_status_step = 7;
+        }
+        else if (control_status_step == 7)
+        {
+            outgoing = encode_balance(control_frame);
             control_status_step = 0;
             telemetry_turn = true;
         }
@@ -679,6 +773,13 @@ extern "C" void app_main(void)
       gpio_set_direction(static_cast<gpio_num_t>(CONFIG_M1_EN_GPIO), GPIO_MODE_OUTPUT));
 
     initial_settings = load_settings();
+    for (const auto mode : {ReadMode::ANALOG, ReadMode::I2C})
+    {
+        auto & calibration = initial_balance[static_cast<unsigned>(mode)];
+        size_t size = sizeof(calibration);
+        if (nvs_manager.load_blob(balance_key(mode), &calibration, size) != ESP_OK || size != sizeof(calibration))
+            calibration = {};
+    }
     size_t alignment_size = sizeof(initial_alignment);
     if (nvs_manager.load_blob(alignment_key, &initial_alignment, alignment_size) != ESP_OK ||
         alignment_size != sizeof(initial_alignment))
@@ -730,6 +831,8 @@ extern "C" void app_main(void)
     ESP_ERROR_CHECK(uart_driver_install(uart, 2048, 0, 0, nullptr, 0));
     ESP_ERROR_CHECK(uart_set_baudrate(uart, BAUD_RATE));
 
+    // Quadros maiores e commits NVS compartilham esta task. Os 4 KiB anteriores
+    // esgotaram a pilha na placa; manter margem também durante a gravação.
     ESP_ERROR_CHECK(xTaskCreatePinnedToCore(
                       bench_link_task, "bench_link", 8192, nullptr, 2, &bench_task_handle, 0) ==
                         pdPASS

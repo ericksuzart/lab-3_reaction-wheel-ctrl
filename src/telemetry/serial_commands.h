@@ -22,7 +22,8 @@ enum class SettingsAction
     TEST_DRIVE,
     ARM,
     SPIN,
-    MOTOR
+    MOTOR,
+    SAVE_BALANCE  // Interno: não é aceito pelo parser de comandos da bancada.
 };
 
 struct SettingsCommand
@@ -89,7 +90,7 @@ class SerialCommandParser
             return true;
         BenchSettingsCommand message{};
         DecodeBenchSettingsCommand(&message, payload + 4);
-        std::array<int32_t, 44> values{};
+        std::array<int32_t, 48> values{};
         std::copy(
           std::begin(message.settings.values), std::end(message.settings.values), values.begin());
         command.settings =

@@ -59,12 +59,20 @@ class BenchSettings:
     pendulum_adc_correction_mv: tuple[int, ...] = (0,) * 31
     motor_rate_cutoff_hz: int = 20
     pendulum_rate_cutoff_hz: int = 10
+    balance_adaptation_enabled: int = 0
+    balance_adaptation_time_ms: int = 5000
+    balance_max_offset_mdeg: int = 2000
+    balance_max_rate_mdeg_s: int = 100
 
 
 SETTINGS_FIELDS = tuple(field.name for field in fields(BenchSettings))
 WIRE_SETTINGS_FIELDS = tuple(name for name in SETTINGS_FIELDS if name != "read_mode"
                              and not name.endswith("_adc_correction_mv"))
 SETTING_LIMITS = {
+    "balance_adaptation_enabled": (0, 1),
+    "balance_adaptation_time_ms": (5000, 120000),
+    "balance_max_offset_mdeg": (100, 5000),
+    "balance_max_rate_mdeg_s": (1, 200),
     "motor_rate_cutoff_hz": (1, 1000),
     "pendulum_rate_cutoff_hz": (1, 1000),
     "motor_period_us": (1000, 1000000),

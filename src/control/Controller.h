@@ -1,6 +1,7 @@
 #pragma once
 
 #include "encoders/angle_sample.h"
+#include "balance_calibration.h"
 
 enum class ControlFault : uint8_t
 {
@@ -25,6 +26,12 @@ struct ControlState
     bool ready = false;
     bool enabled = false;
     ControlFault fault = ControlFault::NONE;
+    float balance_reference_rad = 0.0F;
+    float balance_validated_reference_rad = 0.0F;
+    float balance_wheel_mean_rad_s = 0.0F;
+    float balance_wheel_rms_rad_s = 0.0F;
+    // 0: desligado; 1: medindo base; 2: ajustando; 3: validado; 4: limite; 5: pausado.
+    uint8_t balance_phase = 0;
 };
 
 class Controller
@@ -35,6 +42,8 @@ class Controller
     bool enable();
     void disable();
     void trip(ControlFault fault);
+    bool restore_balance(const BalanceCalibration & calibration);
+    BalanceCalibration get_balance_calibration() const { return balance_calibration; }
     const ControlState & get_state() const { return state; }
 
    private:
@@ -46,6 +55,11 @@ class Controller
                         uint32_t period_us,
                         uint32_t cutoff_hz);
     ControlFault check_limits() const;
+    void update_balance(int64_t now_us, double requested_nm, double limit_nm);
+    uint32_t balance_sensor_signature() const;
+    float absolute_wheel_speed() const;
+    void clear_balance_window();
+    void reset_balance_learning();
 
     BenchSettings settings;
     ControlState state;
@@ -54,4 +68,15 @@ class Controller
     bool pendulum_ready = false;
     bool motor_ready = false;
     int64_t next_control_us = 0;
+    BalanceCalibration balance_calibration;
+    int64_t last_balance_us = 0;
+    float balance_wheel_square = 0;
+    float balance_body_rate_rad_s = 0;
+    float balance_torque_nm = 0;
+    double balance_window_s = 0;
+    double balance_window_sum = 0;
+    double balance_window_square = 0;
+    double balance_reference_sum = 0;
+    double balance_reference_time_sum = 0;
+    float balance_previous_rms_rad_s = -1;
 };

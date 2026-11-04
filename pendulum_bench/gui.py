@@ -28,6 +28,10 @@ FILTER_LABELS = {"IIR · Butterworth": 0, "FIR · Hamming": 1}
 CURVE_LABELS = {"raw_curve": "Antes do filtro", "curve": "Após o filtro", "i2c_curve": "I2C"}
 COMMAND_TIMEOUT_S = 3.0
 SETTING_LABELS = {
+    "balance_adaptation_enabled": "Ajustar equilíbrio para reduzir a rotação da roda",
+    "balance_adaptation_time_ms": "Tempo de compensação do giro (s)",
+    "balance_max_offset_mdeg": "Deslocamento máximo do equilíbrio (°)",
+    "balance_max_rate_mdeg_s": "Velocidade máxima do ajuste (°/s)",
     "motor_period_us": "Intervalo do motor (ms)",
     "pendulum_period_us": "Intervalo da haste (ms)",
     "i2c_hz": "Velocidade I2C (kHz)",
@@ -77,6 +81,7 @@ SETTING_LABELS = {
 SETTING_SCALES = {name: 1000 for name in SETTINGS_FIELDS if name.endswith(("_us", "_mv", "_mdeg")) or name == "i2c_hz"}
 
 SETTING_SCALES.update({'control_period_us': 1000, 'sample_timeout_us': 1000, 'sample_skew_us': 1000, 'pendulum_limit_mdeg': 1000, 'wheel_limit_mrad_s': 1000, 'lqr_angle_gain_micro': 1000000, 'lqr_pendulum_rate_gain_micro': 1000000, 'lqr_wheel_rate_gain_micro': 1000000, 'torque_limit_unm': 1000000, 'torque_constant_unm_a': 1000000, 'current_limit_ma': 1000, 'motor_voltage_limit_mv': 1000, 'alignment_voltage_mv': 1000, 'current_kp_milli': 1000, 'current_ki_milli': 1000, 'command_timeout_ms': 1})
+SETTING_SCALES.update(balance_adaptation_time_ms=1000, balance_max_rate_mdeg_s=1000)
 SETTING_SCALES.update({"motor_resistance_mohm": 1000, "motor_inductance_d_uh": 1000, "motor_inductance_q_uh": 1000, "motor_kv_milli": 1000})
 # A aba Motor reúne os limites compartilhados; o LQR conserva seus ganhos e limites da haste.
 DRIVER_SETTINGS = ('sample_timeout_us', 'current_limit_ma', 'motor_voltage_limit_mv',
@@ -164,6 +169,7 @@ class BenchWindow:
         self.center_capture_start_us = None
         self.lqr_calibrating = False
         self.lqr_enable_confirmed = False
+        self.balance_status = None
 
     def build(self):
         # A fonte inclui acentos e símbolos usados nos rótulos em português.
@@ -316,7 +322,7 @@ class BenchWindow:
                 callback=self.change_filter_type,
             )
             return
-        if name.endswith("_reverse") or name == "telemetry_enabled":
+        if name.endswith("_reverse") or name in ("telemetry_enabled", "balance_adaptation_enabled"):
             dpg.add_checkbox(label=label, tag=tag, default_value=bool(default))
             return
         lower, upper = SETTING_LIMITS[name]
@@ -663,6 +669,13 @@ class BenchWindow:
             dpg.add_text("Habilitar LQR mantém o equilíbrio continuamente, sem limite de duração. "
                          "A validação de 25 s pertence somente à calibração.", wrap=1050)
             dpg.add_separator()
+            with dpg.collapsing_header(label="Equilíbrio adaptativo", default_open=True):
+                for name in ("balance_adaptation_enabled", "balance_adaptation_time_ms",
+                             "balance_max_offset_mdeg", "balance_max_rate_mdeg_s"):
+                    self.build_setting(name)
+                dpg.add_text("Ajusta a referência para reduzir o giro sustentado da roda, preservando o zero geométrico. "
+                             "A referência validada é salva ao parar o motor.", wrap=1050)
+                dpg.add_text("Aguardando estado do equilíbrio.", tag="balance_status", wrap=1050)
             with dpg.collapsing_header(label="Calibração automática do LQR", default_open=True):
                 dpg.add_text("Inicie com a haste apoiada no batente e a roda livre.", wrap=1050)
                 dpg.add_text("Quando indicado, leve a haste perto da vertical e solte: uma vez para identificar "
@@ -1182,7 +1195,7 @@ class BenchWindow:
             value = getattr(settings, name)
             if name == "filter_type":
                 value = next(label for label, kind in FILTER_LABELS.items() if kind == value)
-            elif name.endswith("_reverse") or name == "telemetry_enabled":
+            elif name.endswith("_reverse") or name in ("telemetry_enabled", "balance_adaptation_enabled"):
                 value = bool(value)
             elif name in SETTING_SCALES:
                 value /= SETTING_SCALES[name]
@@ -1249,6 +1262,8 @@ class BenchWindow:
         )
 
     def arm_block_reason(self):
+        if self.balance_status is not None and self.balance_status.save_state == 3:
+            return "Aguarde a gravação da referência de equilíbrio na NVS."
         if self.control_status is None:
             return "Aguarde a placa informar o estado do alinhamento."
         if self.control_status.calibrating:
@@ -1314,7 +1329,8 @@ class BenchWindow:
             dpg.configure_item(tag, enabled=self.connected and center_collecting)
         driver_fault = ((self.control_status is not None and self.control_status.driver_error != 0)
                         or (self.motor_diagnostic is not None and self.motor_diagnostic.fault != 0))
-        available = idle and self.active_settings is not None and not active_test and not driver_fault
+        available = (idle and self.active_settings is not None and not active_test and not driver_fault
+                     and (self.balance_status is None or self.balance_status.save_state != 3))
         command = None
         reason = "Conecte a placa." if not self.connected else None
         if self.connected:
@@ -1630,6 +1646,7 @@ class BenchWindow:
                 self.show_ports(value)
             elif kind == "connected":
                 self.connected = True
+                self.balance_status = None
                 self.lqr_enable_confirmed = False
                 self.lqr_calibrating = False
                 self.motion_status = None
@@ -1714,6 +1731,18 @@ class BenchWindow:
                 state_text = self.control_status_text()
                 if state_text is not None:
                     dpg.set_value("control_status", state_text)
+                self.configure_settings_buttons()
+            elif kind == "balance":
+                self.balance_status = value
+                phases = ("desligado", "medindo rotação inicial", "ajustando", "validado", "limite do ajuste", "pausado")
+                saves = ("sem referência validada", "salvo na NVS", "salvará ao parar", "gravando na NVS", "falha ao salvar")
+                text = (f"Referência {math.degrees(value.reference_urad / 1e6):+.3f}° · {phases[value.phase]}\n"
+                        f"Melhor referência confirmada: {math.degrees(value.validated_reference_urad / 1e6):+.3f}°\n"
+                        f"Roda: média {value.wheel_mean_urad_s / 1e6:+.2f} rad/s · "
+                        f"RMS {value.wheel_rms_urad_s / 1e6:.2f} rad/s · {saves[value.save_state]}")
+                if value.save_state == 4:
+                    text += f" (erro 0x{value.save_error:x}); use Salvar na placa com o motor parado."
+                dpg.set_value("balance_status", text)
                 self.configure_settings_buttons()
             elif kind == "control":
                 was_enabled = self.control_status is not None and self.control_status.enabled

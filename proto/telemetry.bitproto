@@ -2,7 +2,7 @@
 // Transporte: 0x00 | COBS("PB", versão, tipo, mensagem, CRC16-CCITT) | 0x00.
 proto telemetry;
 
-const PROTOCOL_VERSION = 9;
+const PROTOCOL_VERSION = 10;
 const MSG_TELEMETRY = 1;
 const MSG_DIAGNOSTIC = 2;
 const MSG_SETTINGS = 3;
@@ -15,6 +15,7 @@ const MSG_SYSTEM_DIAGNOSTIC = 9; // Motivo do último reset e margens de memóri
 const MSG_CURRENT_SENSE = 10; // Tensões ADC e offsets da corrente.
 const MSG_INDUCTANCE = 11; // Contexto do último pulso e motivo da rejeição.
 const MSG_MOTION = 12; // Modo manual, referências e resposta do motor.
+const MSG_BALANCE = 13; // Referência adaptativa, momento e persistência.
 
 message I2cReading {
     uint64 time_us = 1;
@@ -57,9 +58,9 @@ message EncoderStatus {
 
 message AcquisitionSettings {
     uint8 read_mode = 1;
-    // Ordem de settings_values() em src/config/bench_settings.h (registro v9).
+    // Ordem de settings_values() em src/config/bench_settings.h (registro v10).
     // Mínimos efetivos ADC podem ser negativos após a extrapolação.
-    int32[44] values = 2;
+    int32[48] values = 2;
     int8[31] motor_adc_correction_mv = 3;
     int8[31] pendulum_adc_correction_mv = 4;
 }
@@ -76,10 +77,21 @@ message BenchCommand {
     uint8 action = 2; // SettingsAction em serial_commands.h. SET exige BenchSettingsCommand.
 }
 
-// Tipo 4: 5 bytes para ações simples; 244 para SET; 38 para MOTOR.
+// Tipo 4: 5 bytes para ações simples; 260 para SET; 38 para MOTOR.
 message BenchSettingsCommand {
     BenchCommand command = 1;
     AcquisitionSettings settings = 2;
+}
+
+message BalanceTelemetry {
+    uint64 time_us = 1;
+    int32 reference_urad = 2;
+    int32 validated_reference_urad = 3;
+    int32 wheel_mean_urad_s = 4;
+    int32 wheel_rms_urad_s = 5;
+    uint8 phase = 6; // 0: off; 1: base; 2: ajustando; 3: validado; 4: limite; 5: pausado.
+    uint8 save_state = 7; // 0: sem valor; 1: salvo; 2: pendente; 3: gravando; 4: falha.
+    int32 save_error = 8;
 }
 
 message WireMotorCommand {

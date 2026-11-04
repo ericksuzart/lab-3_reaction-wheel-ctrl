@@ -7,7 +7,7 @@ from dataclasses import astuple, replace
 from queue import Empty, Full
 
 from . import CSV_COLUMNS, StreamStats, TelemetrySample
-from .control import ControlStatus, MotorResult, MotorDiagnostic, MotorDriveDiagnostic, CurrentSenseDiagnostic, InductanceDiagnostic
+from .control import ControlStatus, MotorResult, MotorDiagnostic, MotorDriveDiagnostic, CurrentSenseDiagnostic, InductanceDiagnostic, BalanceStatus
 from .diagnostics import EncoderDiagnostic, SystemDiagnostic
 from .discovery import SCAN_RETRY_S, scan_ports
 from .serial_io import open_serial, read_events
@@ -70,7 +70,10 @@ def read_serial(connection, pending, stop, csv_writer=None, commands=None, messa
                         raise OSError("O comando serial não foi enviado por completo")
             if calibration is not None and calibration.active:
                 calibration.update(event, time.monotonic())
-            if isinstance(event, MotionStatus):
+            if isinstance(event, BalanceStatus):
+                if messages is not None:
+                    messages.put(("balance", event))
+            elif isinstance(event, MotionStatus):
                 if messages is not None:
                     messages.put(("motion", event))
             elif isinstance(event, InductanceDiagnostic):

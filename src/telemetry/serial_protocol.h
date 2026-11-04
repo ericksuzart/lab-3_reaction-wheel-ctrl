@@ -12,6 +12,7 @@ SerialPacket encode_settings(uint8_t action,
 
 SerialPacket encode_control(const ControlFrame & frame);
 SerialPacket encode_motion(const ControlFrame & frame);
+SerialPacket encode_balance(const ControlFrame & frame);
 SerialPacket encode_motor(const MotorIdentification & identification, int64_t time_us);
 
 SerialPacket encode_motor_diagnostic(const MotorDiagnostic & diagnostic);

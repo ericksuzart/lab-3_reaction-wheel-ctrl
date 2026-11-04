@@ -125,4 +125,6 @@ struct ControlFrame
     float motor_position_rad = 0;
     float motor_speed_rad_s = 0;
     float motor_torque_nm = 0;
+    uint8_t balance_save_state = 0;
+    esp_err_t balance_save_error = ESP_OK;
 };

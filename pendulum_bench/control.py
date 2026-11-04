@@ -2,7 +2,28 @@
 
 from dataclasses import dataclass
 
-from .protocol import CONTROL, MOTOR, MOTOR_DIAGNOSTIC, MOTOR_DRIVE, CURRENT_SENSE, INDUCTANCE
+from .protocol import CONTROL, MOTOR, MOTOR_DIAGNOSTIC, MOTOR_DRIVE, CURRENT_SENSE, INDUCTANCE, BALANCE
+
+
+@dataclass(frozen=True)
+class BalanceStatus:
+    time_us: int
+    reference_urad: int
+    validated_reference_urad: int
+    wheel_mean_urad_s: int
+    wheel_rms_urad_s: int
+    phase: int
+    save_state: int
+    save_error: int
+
+
+def parse_balance(payload):
+    if len(payload) != BALANCE.size:
+        return None
+    value = BalanceStatus(*BALANCE.unpack(payload))
+    if value.phase > 5 or value.save_state > 4 or abs(value.reference_urad) > 100000 or value.wheel_rms_urad_s < 0:
+        return None
+    return value
 
 
 FAULT_LABELS = (

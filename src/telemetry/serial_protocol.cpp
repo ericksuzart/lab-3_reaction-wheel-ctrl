@@ -242,3 +242,19 @@ SerialPacket encode_inductance(const MotorDiagnostic & diagnostic)
     EncodeWireInductanceDiagnostic(&message, payload);
     return frame_message(MSG_INDUCTANCE, payload, sizeof(payload));
 }
+
+SerialPacket encode_balance(const ControlFrame & frame)
+{
+    BalanceTelemetry message{};
+    message.time_us = frame.time_us;
+    message.reference_urad = wire_signed(frame.state.balance_reference_rad, 1000000);
+    message.validated_reference_urad = wire_signed(frame.state.balance_validated_reference_rad, 1000000);
+    message.wheel_mean_urad_s = wire_signed(frame.state.balance_wheel_mean_rad_s, 1000000);
+    message.wheel_rms_urad_s = wire_signed(frame.state.balance_wheel_rms_rad_s, 1000000);
+    message.phase = frame.state.balance_phase;
+    message.save_state = frame.balance_save_state;
+    message.save_error = frame.balance_save_error;
+    uint8_t payload[BYTES_LENGTH_BALANCE_TELEMETRY]{};
+    EncodeBalanceTelemetry(&message, payload);
+    return frame_message(MSG_BALANCE, payload, sizeof(payload));
+}
