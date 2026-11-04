@@ -2,7 +2,7 @@
 // Transporte: 0x00 | COBS("PB", versão, tipo, mensagem, CRC16-CCITT) | 0x00.
 proto telemetry;
 
-const PROTOCOL_VERSION = 8;
+const PROTOCOL_VERSION = 9;
 const MSG_TELEMETRY = 1;
 const MSG_DIAGNOSTIC = 2;
 const MSG_SETTINGS = 3;
@@ -57,9 +57,9 @@ message EncoderStatus {
 
 message AcquisitionSettings {
     uint8 read_mode = 1;
-    // Ordem de settings_values() em src/config/bench_settings.h (registro v8).
+    // Ordem de settings_values() em src/config/bench_settings.h (registro v9).
     // Mínimos efetivos ADC podem ser negativos após a extrapolação.
-    int32[42] values = 2;
+    int32[44] values = 2;
     int8[31] motor_adc_correction_mv = 3;
     int8[31] pendulum_adc_correction_mv = 4;
 }
@@ -76,7 +76,7 @@ message BenchCommand {
     uint8 action = 2; // SettingsAction em serial_commands.h. SET exige BenchSettingsCommand.
 }
 
-// Tipo 4: 5 bytes para ações simples; 236 para SET; 38 para MOTOR.
+// Tipo 4: 5 bytes para ações simples; 244 para SET; 38 para MOTOR.
 message BenchSettingsCommand {
     BenchCommand command = 1;
     AcquisitionSettings settings = 2;

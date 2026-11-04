@@ -43,7 +43,8 @@ class Controller
                         AngleSample & previous,
                         bool & ready,
                         float & speed_rad_s,
-                        uint32_t period_us);
+                        uint32_t period_us,
+                        uint32_t cutoff_hz);
     ControlFault check_limits() const;
 
     BenchSettings settings;

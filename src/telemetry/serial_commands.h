@@ -89,7 +89,7 @@ class SerialCommandParser
             return true;
         BenchSettingsCommand message{};
         DecodeBenchSettingsCommand(&message, payload + 4);
-        std::array<int32_t, 42> values{};
+        std::array<int32_t, 44> values{};
         std::copy(
           std::begin(message.settings.values), std::end(message.settings.values), values.begin());
         command.settings =

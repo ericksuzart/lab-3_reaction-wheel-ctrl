@@ -572,7 +572,7 @@ void MotorDriver::update_motion(const AngleSample & sample)
     // Derivar o ângulo sem filtro amplifica ruído ADC e quantização. Filtrar a
     // velocidade, sem atrasar a posição acumulada nem as proteções de amostra/giro.
     const float time_constant_s = 1.0F / (2.0F * static_cast<float>(M_PI) *
-                                        static_cast<float>(settings.motor_filter_cutoff_hz));
+                                        static_cast<float>(settings.motor_rate_cutoff_hz));
     const float weight = dt_s / (time_constant_s + dt_s);
     motion_speed_rad_s += weight * (difference / dt_s - motion_speed_rad_s);
     const float speed_limit = static_cast<float>(motion.speed_limit_mrad_s) / 1000.0F;

@@ -38,7 +38,8 @@ bool Controller::estimate_speed(const AngleSample & sample,
                                 AngleSample & previous,
                                 bool & ready,
                                 float & speed_rad_s,
-                                uint32_t period_us)
+                                uint32_t period_us,
+                                uint32_t cutoff_hz)
 {
     if (sample.time_us == previous.time_us)
         return true;  // FOC pode repetir a amostra; não derivar novamente.
@@ -50,11 +51,23 @@ bool Controller::estimate_speed(const AngleSample & sample,
     const int64_t elapsed_us = sample.time_us - previous.time_us;
     if (elapsed_us <= 0 || elapsed_us > period_us * 3 / 2)
         return false;
-    speed_rad_s = static_cast<float>(angle_difference(sample.angle_rad, previous.angle_rad) *
-                                     1000000.0 / static_cast<double>(elapsed_us));
+    const float derivative_rad_s = static_cast<float>(
+      angle_difference(sample.angle_rad, previous.angle_rad) * 1000000.0 /
+      static_cast<double>(elapsed_us));
+    if (!std::isfinite(derivative_rad_s) || std::abs(derivative_rad_s) > 2000)
+        return false;
+    // Um passo do AS5600 a cada 5 ms corresponde a 0,307 rad/s. Filtrar a
+    // derivada reduz esse degrau sem atrasar o ângulo nem repetir a integração.
+    // Passa-baixas de primeira ordem, com dt real e o corte do encoder.
+    const float dt_s = static_cast<float>(elapsed_us) / 1000000.0F;
+    const float time_constant_s = 1.0F / (2.0F * static_cast<float>(M_PI) *
+                                       static_cast<float>(cutoff_hz));
+    const float weight = dt_s / (time_constant_s + dt_s);
+    speed_rad_s = ready ? speed_rad_s + weight * (derivative_rad_s - speed_rad_s)
+                       : derivative_rad_s;
     previous = sample;
     ready = true;
-    return std::isfinite(speed_rad_s) && std::abs(speed_rad_s) <= 2000;
+    return true;
 }
 
 ControlFault Controller::check_limits() const
@@ -74,12 +87,14 @@ void Controller::update(const EncoderSamples & samples, int64_t now_us)
                                                         previous_pendulum,
                                                         pendulum_ready,
                                                         state.pendulum_speed_rad_s,
-                                                        settings.pendulum_period_us) ||
+                                                        settings.pendulum_period_us,
+                                                        settings.pendulum_rate_cutoff_hz) ||
                                         !estimate_speed(samples.motor,
                                                         previous_motor,
                                                         motor_ready,
                                                         state.wheel_speed_rad_s,
-                                                        settings.motor_period_us)))
+                                                        settings.motor_period_us,
+                                                        settings.motor_rate_cutoff_hz)))
         fault = ControlFault::SAMPLE_TIMING;
 
     if (fault != ControlFault::NONE)
@@ -118,9 +133,17 @@ bool Controller::enable()
 {
     if (!valid_settings(settings) || !state.ready || settings.torque_constant_unm_a <= 0 ||
         (settings.lqr_angle_gain_micro == 0 && settings.lqr_pendulum_rate_gain_micro == 0 &&
-         settings.lqr_wheel_rate_gain_micro == 0) ||
-        check_limits() != ControlFault::NONE)
+         settings.lqr_wheel_rate_gain_micro == 0))
         return false;
+    const ControlFault fault = check_limits();
+    if (fault != ControlFault::NONE)
+    {
+        // Uma tentativa de habilitar informa o limite atual. Fora dela,
+        // conservar a primeira causa da parada, mesmo após a haste cair.
+        state.fault = fault;
+        disable();
+        return false;
+    }
     state.fault = ControlFault::NONE;
     state.enabled = true;
     state.torque_nm = 0.0F;
@@ -136,6 +159,7 @@ void Controller::disable()
 
 void Controller::trip(ControlFault fault)
 {
+    if (state.enabled || state.fault == ControlFault::NONE)
+        state.fault = fault;
     disable();
-    state.fault = fault;  // Somente uma nova habilitação limpa a falha.
 }

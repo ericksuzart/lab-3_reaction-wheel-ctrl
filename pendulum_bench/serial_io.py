@@ -5,15 +5,18 @@ import time
 import serial
 
 from . import parse_telemetry
-from .control import parse_control, parse_motor, parse_motor_diagnostic, parse_motor_drive, parse_current_sense, parse_inductance
+from .control import (
+    parse_control, parse_current_sense, parse_inductance, parse_motor,
+    parse_motor_diagnostic, parse_motor_drive,
+)
 from .diagnostics import parse_encoder_status, parse_system_diagnostic
+from .motion import parse_motion
 from .protocol import (
     FrameDecoder, MSG_DIAGNOSTIC, MSG_SETTINGS, MSG_TELEMETRY, MSG_CONTROL, MSG_MOTOR,
-    MSG_MOTOR_DIAGNOSTIC, MSG_MOTOR_DRIVE, MSG_SYSTEM_DIAGNOSTIC, MSG_CURRENT_SENSE, MSG_INDUCTANCE,
+    MSG_MOTOR_DIAGNOSTIC, MSG_MOTOR_DRIVE, MSG_SYSTEM_DIAGNOSTIC, MSG_CURRENT_SENSE,
+    MSG_INDUCTANCE, MSG_MOTION,
 )
 from .settings import parse_snapshot
-from .motion import parse_motion
-from .protocol import MSG_MOTION
 
 
 def open_serial(port: str, baud: int):
@@ -27,11 +30,19 @@ def open_serial(port: str, baud: int):
 
 def read_events(connection, stop, deadline_s=None, raw_log=None):
     decoder = FrameDecoder()
-    parsers = {MSG_TELEMETRY: parse_telemetry, MSG_SETTINGS: parse_snapshot, MSG_DIAGNOSTIC: parse_encoder_status,
-               MSG_CONTROL: parse_control, MSG_MOTOR: parse_motor,
-               MSG_MOTOR_DIAGNOSTIC: parse_motor_diagnostic, MSG_MOTOR_DRIVE: parse_motor_drive,
-               MSG_SYSTEM_DIAGNOSTIC: parse_system_diagnostic, MSG_CURRENT_SENSE: parse_current_sense, MSG_INDUCTANCE: parse_inductance}
-    parsers[MSG_MOTION] = parse_motion
+    parsers = {
+        MSG_TELEMETRY: parse_telemetry,
+        MSG_SETTINGS: parse_snapshot,
+        MSG_DIAGNOSTIC: parse_encoder_status,
+        MSG_CONTROL: parse_control,
+        MSG_MOTOR: parse_motor,
+        MSG_MOTOR_DIAGNOSTIC: parse_motor_diagnostic,
+        MSG_MOTOR_DRIVE: parse_motor_drive,
+        MSG_SYSTEM_DIAGNOSTIC: parse_system_diagnostic,
+        MSG_CURRENT_SENSE: parse_current_sense,
+        MSG_INDUCTANCE: parse_inductance,
+        MSG_MOTION: parse_motion,
+    }
     while not stop.is_set() and (deadline_s is None or time.monotonic() < deadline_s):
         # Atende comandos antes de esperar bytes novos (timeout de 10 ms).
         yield None

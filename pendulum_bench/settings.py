@@ -1,7 +1,7 @@
 """Ajustes da bancada e comandos seriais."""
 
 import math
-from dataclasses import astuple, dataclass, fields
+from dataclasses import dataclass, fields
 
 from .protocol import COMMAND, SET_COMMAND, MSG_COMMAND, SNAPSHOT, frame_message
 
@@ -57,10 +57,16 @@ class BenchSettings:
     motor_kv_milli: int = 0
     motor_adc_correction_mv: tuple[int, ...] = (0,) * 31
     pendulum_adc_correction_mv: tuple[int, ...] = (0,) * 31
+    motor_rate_cutoff_hz: int = 20
+    pendulum_rate_cutoff_hz: int = 10
 
 
 SETTINGS_FIELDS = tuple(field.name for field in fields(BenchSettings))
+WIRE_SETTINGS_FIELDS = tuple(name for name in SETTINGS_FIELDS if name != "read_mode"
+                             and not name.endswith("_adc_correction_mv"))
 SETTING_LIMITS = {
+    "motor_rate_cutoff_hz": (1, 1000),
+    "pendulum_rate_cutoff_hz": (1, 1000),
     "motor_period_us": (1000, 1000000),
     "pendulum_period_us": (1000, 1000000),
     "i2c_hz": (10000, 400000),
@@ -175,9 +181,9 @@ def settings_command(request_id, action, settings=None):
         payload = COMMAND.pack(request_id, action_id)
     else:
         validate_settings(settings)
-        values = astuple(settings)
-        payload = SET_COMMAND.pack(request_id, action_id, int(values[0] == "I2C"),
-                                   *values[1:43], *values[43], *values[44])
+        payload = SET_COMMAND.pack(request_id, action_id, int(settings.read_mode == "I2C"),
+                                   *(getattr(settings, name) for name in WIRE_SETTINGS_FIELDS),
+                                   *settings.motor_adc_correction_mv, *settings.pendulum_adc_correction_mv)
     return frame_message(MSG_COMMAND, payload)
 
 
@@ -189,14 +195,21 @@ class SettingsReply:
     settings: BenchSettings | None = None
 
 
+def settings_from_values(mode, values):
+    """Ordem única dos ajustes numéricos e das duas tabelas no protocolo."""
+    count = len(WIRE_SETTINGS_FIELDS)
+    return BenchSettings(mode, **dict(zip(WIRE_SETTINGS_FIELDS, values[:count])),
+                         motor_adc_correction_mv=tuple(values[count:count + 31]),
+                         pendulum_adc_correction_mv=tuple(values[count + 31:count + 62]))
+
+
 def parse_snapshot(payload):
     if len(payload) != SNAPSHOT.size:
         return None
     request, action, status, mode, *values = SNAPSHOT.unpack(payload)
     if action >= len(ACTIONS) or status > 3 or mode > 1 or (action == 3 and status != 0):
         return None
-    settings = BenchSettings("ANALOG" if mode == 0 else "I2C", *values[:42],
-                             tuple(values[42:73]), tuple(values[73:104]))
+    settings = settings_from_values("ANALOG" if mode == 0 else "I2C", values)
     if status == 0:
         try:
             validate_settings(settings)

@@ -7,7 +7,7 @@ import math
 class EncoderCalibration:
     """Usa médias em setores de 10° para não dar peso extra a uma posição parada."""
 
-    def __init__(self, name, settings):
+    def __init__(self, name, settings, near_center=False):
         self.name = name
         self.settings = settings
         self.bins = {}
@@ -18,6 +18,11 @@ class EncoderCalibration:
         self.travel_rad = 0.0
         self.minimum_travel_rad = 0.0
         self.maximum_travel_rad = 0.0
+        self.near_center = near_center
+        self.validation = None
+        self.direction_counts = {}
+        if near_center and name != "pendulum":
+            raise ValueError("A calibração local é exclusiva da haste")
 
     def add(self, sample):
         name = self.name
@@ -51,9 +56,14 @@ class EncoderCalibration:
         fraction = ((angle_rad + speed_rad_s * offset_us / 1e6) % math.tau) / math.tau
         if not 0.03 <= fraction <= 0.97:
             return
-        index = int(fraction * 36)
+        if self.near_center and abs(math.remainder(angle_rad - zero_rad, math.tau)) > math.radians(18):
+            return
+        index = int(fraction * (360 if self.near_center else 36))
         total_fraction, total_mv, count = self.bins.get(index, (0.0, 0.0, 0))
         self.bins[index] = total_fraction + fraction, total_mv + voltage_mv, count + 1
+        if self.near_center and abs(speed_rad_s) > .001:
+            key = (1 if speed_rad_s > 0 else -1, index)
+            self.direction_counts[key] = self.direction_counts.get(key, 0) + 1
         self.samples += 1
         self.warning |= bool(getattr(sample, f"{name}_i2c_magnet_status") & 0x18)
 
@@ -63,6 +73,18 @@ class EncoderCalibration:
 
     def progress(self):
         points = sorted(self.points())
+        if self.near_center:
+            zero_fraction = self.settings.pendulum_zero_mdeg / 360000
+            offsets = [math.remainder((fraction - zero_fraction) * math.tau, math.tau)
+                       for fraction, _ in points]
+            lower, upper = min(offsets, default=0), max(offsets, default=0)
+            forward = {index for (direction, index), count in self.direction_counts.items()
+                       if direction == 1 and count >= 5}
+            backward = {index for (direction, index), count in self.direction_counts.items()
+                        if direction == -1 and count >= 5}
+            return (len(points), math.degrees(upper - lower), len(points) >= 24
+                    and len(forward & backward) >= 20
+                    and lower <= math.radians(-14) and upper >= math.radians(14))
         coverage = max((x for x, _ in points), default=0) - min((x for x, _ in points), default=0)
         needed = 0.8 if self.name == "motor" else 0.45
         positions = 24 if self.name == "motor" else 16
@@ -79,6 +101,8 @@ class EncoderCalibration:
     def calculate(self):
         if not self.progress()[2]:
             raise ValueError("Ainda faltam posições para determinar mínimo e máximo")
+        if self.near_center:
+            return self._calculate_center()
         points = sorted(self.points())
         mean_fraction = math.fsum(x for x, _ in points) / len(points)
         mean_mv = math.fsum(y for _, y in points) / len(points)
@@ -134,3 +158,46 @@ class EncoderCalibration:
             raise ValueError("Resíduo ADC/I2C excessivo; repita a coleta com giro lento")
         self.correction_mv = tuple(corrections)
         return minimum_mv, maximum_mv, residual_rad
+
+    def _calculate_center(self):
+        """Refina os nós observados; conserva extremos, zero e demais regiões."""
+        points = sorted(self.points())
+        minimum_mv, maximum_mv = self.settings.pendulum_min_mv, self.settings.pendulum_max_mv
+        span_mv = maximum_mv - minimum_mv
+        corrections = list(self.settings.pendulum_adc_correction_mv)
+        updated = 0
+        for index in range(1, 32):
+            fraction = index / 32
+            if not points[0][0] + 2 / 360 <= fraction <= points[-1][0] - 2 / 360:
+                continue
+            nearby = sorted(points, key=lambda point: abs(point[0] - fraction))[:7]
+            center = math.fsum(x for x, _ in nearby) / len(nearby)
+            voltage = math.fsum(y for _, y in nearby) / len(nearby)
+            slope = math.fsum((x - center) * (y - voltage) for x, y in nearby) / math.fsum(
+                (x - center) ** 2 for x, _ in nearby)
+            corrections[index - 1] = round(voltage + slope * (fraction - center)
+                                           - minimum_mv - span_mv * fraction)
+            updated += 1
+        if updated < 2 or any(abs(value) > 120 for value in corrections):
+            raise ValueError("Cobertura local insuficiente; percorra cerca de ±16° do centro")
+
+        def residuals(table):
+            knots = [minimum_mv + span_mv * index / 32 + correction
+                     for index, correction in enumerate((0, *table, 0))]
+            if any(b <= a for a, b in zip(knots, knots[1:])):
+                raise ValueError("Curva ADC sem tensões crescentes; repita a coleta local")
+            errors = []
+            for fraction, voltage in points:
+                index = max(0, min(31, bisect_right(knots, voltage) - 1))
+                measured = (index + (voltage - knots[index]) / (knots[index + 1] - knots[index])) / 32
+                errors.append((measured - fraction) * math.tau)
+            return math.sqrt(math.fsum(error * error for error in errors) / len(errors)), max(map(abs, errors))
+
+        before, _ = residuals(self.settings.pendulum_adc_correction_mv)
+        after, peak = residuals(corrections)
+        if after > math.radians(.2) or peak > math.radians(.5) or after > before + math.radians(.03):
+            raise ValueError("Resíduo local ADC/I2C excessivo; repita o movimento lentamente")
+        self.correction_mv = tuple(corrections)
+        self.validation = {"before_rmse_deg": math.degrees(before), "after_rmse_deg": math.degrees(after),
+                           "updated_knots": updated, "positions": len(points)}
+        return minimum_mv, maximum_mv, after

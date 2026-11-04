@@ -5,7 +5,7 @@ from struct import Struct, error as StructError
 
 
 DEFAULT_BAUD = 921600
-VERSION = 8
+VERSION = 9
 MSG_TELEMETRY, MSG_DIAGNOSTIC, MSG_SETTINGS, MSG_COMMAND, MSG_CONTROL, MSG_MOTOR, MSG_MOTOR_DIAGNOSTIC, MSG_MOTOR_DRIVE = range(1, 9)
 MSG_SYSTEM_DIAGNOSTIC = 9
 MSG_CURRENT_SENSE = 10
@@ -46,9 +46,9 @@ class IntegerStruct:
 READING_WIDTHS = (8, 3, 3, -4, -2, 8, 3, -4, -2)
 TELEMETRY = IntegerStruct((4, 4, 8, 1) + READING_WIDTHS * 2 + (4, 4))
 DIAGNOSTIC = Struct("<BQBBihh")
-SNAPSHOT = Struct("<IBBB42i62b")
+SNAPSHOT = Struct("<IBBB44i62b")
 COMMAND = Struct("<IB")
-SET_COMMAND = Struct("<IBB42i62b")
+SET_COMMAND = Struct("<IBB44i62b")
 MOTOR = Struct("<QBB7i")
 MOTOR_DIAGNOSTIC = Struct("<QBB5iB4i")
 MOTOR_DRIVE = Struct("<QBB3H2iQ3iB")
@@ -56,7 +56,7 @@ CONTROL = Struct("<Q5B8iI")
 SYSTEM_DIAGNOSTIC = Struct("<QBBB5I")
 CURRENT_SENSE = Struct("<QB4h")
 INDUCTANCE = Struct("<Q4BH4i")
-MAX_CHUNK = 254
+MAX_CHUNK = 382
 
 
 def frame_message(kind, message):
@@ -72,6 +72,10 @@ def frame_message(kind, message):
         else:
             output.append(byte)
             code += 1
+            if code == 255:
+                output[code_index] = code
+                code_index, code = len(output), 1
+                output.append(0)
     output[code_index] = code
     output.append(0)
     return bytes(output)

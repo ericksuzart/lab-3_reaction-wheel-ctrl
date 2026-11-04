@@ -5,14 +5,13 @@
 
 #include "generated/telemetry_bp.h"
 
-// O maior payload tem menos de 254 bytes; COBS precisa de um único byte de código.
-static constexpr std::size_t serial_packet_capacity = 256;
+// COBS divide sequências de 254 bytes não nulos em blocos; capacidade limitada.
+static constexpr std::size_t serial_packet_capacity = 384;
 static constexpr std::size_t serial_payload_capacity = BYTES_LENGTH_SETTINGS_SNAPSHOT;
-static_assert(serial_payload_capacity + 9 <= serial_packet_capacity &&
+static_assert(serial_payload_capacity + 6 + (serial_payload_capacity + 6) / 254 + 3 <= serial_packet_capacity &&
                 BYTES_LENGTH_ENCODER_TELEMETRY <= serial_payload_capacity &&
                 BYTES_LENGTH_WIRE_MOTOR_DIAGNOSTIC <= serial_payload_capacity &&
-                BYTES_LENGTH_WIRE_MOTOR_DRIVE_DIAGNOSTIC <= serial_payload_capacity &&
-                serial_payload_capacity + 6 < 254,
+                BYTES_LENGTH_WIRE_MOTOR_DRIVE_DIAGNOSTIC <= serial_payload_capacity,
               "Atualizar os buffers ao ampliar o protocolo");
 
 struct SerialPacket
@@ -66,6 +65,12 @@ inline SerialPacket frame_message(uint8_t type, const uint8_t * message, std::si
         {
             packet.data[output++] = payload[index];
             ++code;
+            if (code == 255)
+            {
+                packet.data[code_index] = code;
+                code_index = output++;
+                code = 1;
+            }
         }
     }
     packet.data[code_index] = code;

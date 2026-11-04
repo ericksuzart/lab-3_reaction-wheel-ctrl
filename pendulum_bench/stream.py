@@ -13,6 +13,7 @@ from .discovery import SCAN_RETRY_S, scan_ports
 from .serial_io import open_serial, read_events
 from .settings import SettingsReply, settings_command
 from .motion import MotionStatus
+from .lqr_calibration import CANCEL_LQR_CALIBRATION, START_LQR_CALIBRATION, LqrCalibration
 
 
 def put_latest(pending, item):
@@ -30,6 +31,14 @@ def read_serial(connection, pending, stop, csv_writer=None, commands=None, messa
     """Concentra a leitura e a escrita da serial em uma thread."""
     stats = StreamStats()
     next_heartbeat_s = 0.0
+    calibration = None
+
+    def calibration_notice(value):
+        if messages is not None:
+            messages.put(("lqr_calibration", value))
+            if not value["active"] and value.get("settings") is not None:
+                messages.put(("reply", SettingsReply("STATUS", None, "OK", value["settings"])))
+
     try:
         for event in read_events(connection, stop, raw_log=raw_log):
             if commands is not None and time.monotonic() >= next_heartbeat_s:
@@ -43,8 +52,24 @@ def read_serial(connection, pending, stop, csv_writer=None, commands=None, messa
                 except Empty:
                     pass
                 else:
-                    if connection.write(command) != len(command):
+                    if command == START_LQR_CALIBRATION:
+                        if calibration is None or not calibration.active:
+                            calibration = LqrCalibration(connection.write, calibration_notice, time.monotonic())
+                    elif command == CANCEL_LQR_CALIBRATION:
+                        if calibration is not None and calibration.active:
+                            calibration.cancel("Interrompida pelo operador.", time.monotonic(), requested=True)
+                        else:
+                            packet = settings_command(0, "DISABLE")
+                            if connection.write(packet) != len(packet):
+                                raise OSError("A parada não foi transmitida por completo")
+                            calibration_notice({"active": False, "phase": "cancelled", "progress": 0,
+                                                "message": "Calibração cancelada antes de iniciar."})
+                    elif calibration is not None and calibration.active:
+                        calibration.cancel("Outro comando interrompeu a calibração.", time.monotonic(), requested=True)
+                    elif connection.write(command) != len(command):
                         raise OSError("O comando serial não foi enviado por completo")
+            if calibration is not None and calibration.active:
+                calibration.update(event, time.monotonic())
             if isinstance(event, MotionStatus):
                 if messages is not None:
                     messages.put(("motion", event))
@@ -70,7 +95,10 @@ def read_serial(connection, pending, stop, csv_writer=None, commands=None, messa
                 if messages is not None:
                     messages.put(("diagnostic", event))
             elif isinstance(event, SettingsReply):
-                if messages is not None:
+                # A rotina confirma seus próprios pedidos. A janela recebe o
+                # conjunto final por STATUS e não mistura etapas intermediárias.
+                own_reply = calibration is not None and event.request_id in calibration.request_ids
+                if messages is not None and not own_reply and not (calibration is not None and calibration.active):
                     messages.put(("reply", event))
             elif isinstance(event, TelemetrySample):
                 stats.update(event)
@@ -79,6 +107,12 @@ def read_serial(connection, pending, stop, csv_writer=None, commands=None, messa
                 put_latest(pending, (event, replace(stats)))
     except (OSError, ValueError) as error:
         put_latest(pending, error)
+    finally:
+        if calibration is not None and calibration.active:
+            try:
+                calibration.cancel("Conexão encerrada durante a calibração.", time.monotonic(), requested=True)
+            except (OSError, ValueError):
+                pass
 
 
 def status_text(sample, stats):

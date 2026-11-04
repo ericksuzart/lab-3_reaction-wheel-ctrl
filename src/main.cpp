@@ -36,7 +36,7 @@ static TaskHandle_t bench_task_handle = nullptr;
 static TaskHandle_t control_task_handle = nullptr;
 static TaskHandle_t acquisition_task_handle = nullptr;
 static std::atomic<bool> bench_tx_pending{false};
-static constexpr const char * settings_key = "settings_v8";
+static constexpr const char * settings_key = "settings_v9";
 static constexpr const char * alignment_key = "motor_align_v1";
 
 struct SettingsReply
@@ -73,7 +73,8 @@ static BenchSettings load_settings()
         {
             const char * key;
             size_t length;
-        } legacy_records[] = {{"settings_v7", offsetof(BenchSettings, motor_adc_correction_mv)},
+        } legacy_records[] = {{"settings_v8", offsetof(BenchSettings, motor_rate_cutoff_hz)},
+                              {"settings_v7", offsetof(BenchSettings, motor_adc_correction_mv)},
                               {"settings_v6", offsetof(BenchSettings, control_period_us)},
                               {"settings_v5", offsetof(BenchSettings, control_period_us)},
                               {"settings_v4", offsetof(BenchSettings, pendulum_filter_cutoff_hz)},
@@ -89,11 +90,17 @@ static BenchSettings load_settings()
             // Até v4 o corte era compartilhado. A v5 já conserva os dois cortes.
             if (record.length <= offsetof(BenchSettings, pendulum_filter_cutoff_hz))
                 stored.pendulum_filter_cutoff_hz = stored.motor_filter_cutoff_hz;
+            // Conservar a resposta anterior até o usuário aplicar novos cortes.
+            if (record.length <= offsetof(BenchSettings, motor_rate_cutoff_hz))
+            {
+                stored.motor_rate_cutoff_hz = stored.motor_filter_cutoff_hz;
+                stored.pendulum_rate_cutoff_hz = stored.pendulum_filter_cutoff_hz;
+            }
 
             if (legacy_error == ESP_OK && size == record.length && valid_settings(stored))
             {
                 ESP_LOGI("MAIN",
-                         "Ajustes %s carregados; SAVE grava a v8",
+                         "Ajustes %s carregados; SAVE grava a v9",
                          record.key);
                 return stored;
             }
@@ -259,6 +266,7 @@ static void control_task(void *)
     while (true)
     {
         int64_t now_us = esp_timer_get_time();
+        const bool lqr_was_enabled = controller.get_state().enabled;
         if (stop_requested.exchange(false))
         {
             stop_inhibit = true;
@@ -376,6 +384,8 @@ static void control_task(void *)
             }
             if (command.action != SettingsAction::SET || !applied)
             {
+                if (!applied && command.action == SettingsAction::ENABLE)
+                    next_telemetry_us = 0;  // Publicar a causa atual da recusa.
                 reply = {command.request_id, settings, applied, command.action};
                 if (command.action == SettingsAction::SAVE)
                     reply.alignment = motor_driver.get_alignment();
@@ -407,6 +417,8 @@ static void control_task(void *)
                 armed = false;
             }
         }
+        if (lqr_was_enabled && !controller.get_state().enabled)
+            next_telemetry_us = 0;  // Publicar a primeira causa da parada imediatamente.
         if (now_us >= next_telemetry_us)
         {
             MotorDiagnostic diagnostic = motor_driver.get_diagnostic();
@@ -444,6 +456,7 @@ static void control_task(void *)
                 controller.trip(ControlFault::CONTROL_TIMING);
                 motor_driver.disable();
                 armed = false;
+                next_telemetry_us = 0;
             }
         }
     }

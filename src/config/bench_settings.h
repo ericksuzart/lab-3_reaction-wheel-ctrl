@@ -62,16 +62,18 @@ struct BenchSettings
     // Desvio em mV da reta min/max, a cada 11,25°. Zero conserva a conversão linear.
     std::array<int8_t, 31> motor_adc_correction_mv{};
     std::array<int8_t, 31> pendulum_adc_correction_mv{};
+    uint32_t motor_rate_cutoff_hz = 20;
+    uint32_t pendulum_rate_cutoff_hz = 10;
 };
 
-static_assert(sizeof(BenchSettings) == 59 * sizeof(uint32_t),
+static_assert(sizeof(BenchSettings) == 61 * sizeof(uint32_t),
               "Atualizar a versão NVS ao mudar o registro");
 // Registros anteriores podem ser lidos no prefixo; os campos novos conservam seus defaults.
 static_assert(offsetof(BenchSettings, filter_type) == 18 * sizeof(uint32_t));
 static_assert(offsetof(BenchSettings, motor_supply_mv) == 20 * sizeof(uint32_t));
 static_assert(offsetof(BenchSettings, pendulum_filter_cutoff_hz) == 21 * sizeof(uint32_t));
 
-inline std::array<int32_t, 42> settings_values(const BenchSettings & settings)
+inline std::array<int32_t, 44> settings_values(const BenchSettings & settings)
 {
     return {static_cast<int32_t>(settings.motor_period_us),
             static_cast<int32_t>(settings.pendulum_period_us),
@@ -114,10 +116,12 @@ inline std::array<int32_t, 42> settings_values(const BenchSettings & settings)
             settings.motor_resistance_mohm,
             settings.motor_inductance_d_uh,
             settings.motor_inductance_q_uh,
-            settings.motor_kv_milli};
+            settings.motor_kv_milli,
+            static_cast<int32_t>(settings.motor_rate_cutoff_hz),
+            static_cast<int32_t>(settings.pendulum_rate_cutoff_hz)};
 }
 
-inline BenchSettings settings_from_values(ReadMode mode, const std::array<int32_t, 42> & values)
+inline BenchSettings settings_from_values(ReadMode mode, const std::array<int32_t, 44> & values)
 {
     const auto unsigned_value = [&values](std::size_t index) {
         return static_cast<uint32_t>(values[index]);
@@ -164,7 +168,7 @@ inline BenchSettings settings_from_values(ReadMode mode, const std::array<int32_
             values[38],
             values[39],
             values[40],
-            values[41]};
+            values[41], {}, {}, unsigned_value(42), unsigned_value(43)};
 }
 
 inline bool valid_settings(const BenchSettings & settings)
@@ -187,17 +191,17 @@ inline bool valid_settings(const BenchSettings & settings)
             previous_mv = voltage_mv;
         }
     }
-    constexpr std::array<int32_t, 42> minimum = {
+    constexpr std::array<int32_t, 44> minimum = {
       1000, 1000, 10000, 10,   1,          1,          1000,       -500, 1,     0,  0,
       -500, 1,    0,     0,    0,          5,          0,          1,    12000, 1,  1000,
       2000, 1000, 1000,  1000, -100000000, -100000000, -100000000, 1,    0,     10, 100,
-      100,  1,    0,     100,  0,          0,          0,          0,    0};
-    constexpr std::array<int32_t, 42> maximum = {
+      100,  1,    0,     100,  0,          0,          0,          0,    0, 1, 1};
+    constexpr std::array<int32_t, 44> maximum = {
       1000000,   1000000,   400000,  1000,    64,      1000,    1200,  4000,   4000,
       359999,    1,         4000,    4000,    359999,  1,       1,     10000,  1,
       64,        24000,     1000,    100000,  200000,  200000,  45000, 500000, 100000000,
       100000000, 100000000, 1000000, 1000000, 3000,    12000,   3000,  100000, 10000000,
-      10000,     64,        1000000, 1000000, 1000000, 10000000};
+      10000,     64,        1000000, 1000000, 1000000, 10000000, 1000, 1000};
     const auto values = settings_values(settings);
 
     for (std::size_t index = 0; index < values.size(); ++index)
