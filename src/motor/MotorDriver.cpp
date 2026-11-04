@@ -21,6 +21,66 @@ static constexpr float sqrt_three = 1.732050808F;
 static constexpr unsigned pwm_frequency_hz = 25000;
 static constexpr unsigned pwm_period_us = 1000000 / pwm_frequency_hz;
 
+namespace
+{
+void signature_value(uint32_t & signature, uint32_t value)
+{
+    // FNV-1a por valor, sem incluir padding ou depender da representação do blob.
+    for (unsigned index = 0; index < 4; ++index)
+    {
+        signature = (signature ^ (value & 0xffU)) * 16777619U;
+        value >>= 8;
+    }
+}
+
+uint32_t hardware_signature()
+{
+    uint32_t result = 2166136261U;
+    for (const int pin : phase_pins)
+        signature_value(result, static_cast<uint32_t>(pin));
+    signature_value(result, static_cast<uint32_t>(enable_pin));
+    for (const int pin : current_pins)
+        signature_value(result, static_cast<uint32_t>(pin));
+    return result;
+}
+
+uint32_t encoder_signature(const BenchSettings & settings)
+{
+    uint32_t result = 2166136261U;
+    signature_value(result, static_cast<uint32_t>(settings.read_mode));
+    signature_value(result, settings.motor_zero_mdeg);
+    signature_value(result, settings.motor_reverse);
+    if (settings.read_mode == ReadMode::ANALOG)
+    {
+        signature_value(result, settings.adc_vref_mv);
+        signature_value(result, static_cast<uint32_t>(settings.motor_min_mv));
+        signature_value(result, static_cast<uint32_t>(settings.motor_max_mv));
+        for (const auto correction : settings.motor_adc_correction_mv)
+            signature_value(result, static_cast<uint32_t>(correction));
+    }
+    return result;
+}
+}  // namespace
+
+bool MotorDriver::restore_alignment(const MotorAlignment & stored)
+{
+    if (!initialized || enabled || is_calibrating() || stored.version != 1 ||
+        stored.hardware_signature != hardware_signature() ||
+        stored.encoder_signature != encoder_signature(settings) ||
+        stored.pole_pairs < 1 || stored.pole_pairs > 64 ||
+        (settings.motor_pole_pairs != 0 && stored.pole_pairs != settings.motor_pole_pairs) ||
+        !std::isfinite(stored.electrical_zero_rad) || stored.electrical_zero_rad < 0 ||
+        stored.electrical_zero_rad >= full_turn_rad ||
+        (stored.sensor_direction != 1 && stored.sensor_direction != -1))
+        return false;
+    alignment = stored;
+    electrical_zero_rad = stored.electrical_zero_rad;
+    sensor_direction = stored.sensor_direction;
+    identification.pole_pairs = stored.pole_pairs;
+    calibrated = true;
+    return true;
+}
+
 esp_err_t MotorDriver::init(const BenchSettings & initial_settings)
 {
     if (initialized || !valid_settings(initial_settings) || enable_pin == GPIO_NUM_0)
@@ -130,6 +190,9 @@ void MotorDriver::apply_settings(const BenchSettings & requested)
     identification.torque_constant_unm_a = settings.torque_constant_unm_a;
     offset_count = 0;
     offset_sums_mv[0] = offset_sums_mv[1] = 0;
+    const MotorAlignment previous_alignment = alignment;
+    alignment = {};
+    restore_alignment(previous_alignment);
 }
 
 esp_err_t MotorDriver::read_currents(float & phase_a, float & phase_b, bool offsets_only,
@@ -379,6 +442,10 @@ bool MotorDriver::calibrate(const AngleSample & sample, int64_t now_us)
     if (!start_test(sample, now_us, 2))
         return false;
     calibrated = false;
+    alignment = {};
+    alignment_start_rad = alignment_sum_rad = 0;
+    alignment_count = 0;
+    alignment_last_sample_us = 0;
     return true;
 }
 
@@ -387,6 +454,7 @@ bool MotorDriver::test_drive(const AngleSample & sample, int64_t now_us)
     if (!start_test(sample, now_us, 13))
         return false;
     calibrated = false;
+    alignment = {};
     return true;
 }
 
@@ -431,7 +499,7 @@ bool MotorDriver::arm()
     motion = {};
     // Armar energiza a ponte com alvo zero. Kt e ganhos ficam para o LQR,
     // que continua desligado; sem alinhamento o zero elétrico não existe.
-    if (!initialized || !calibrated || is_calibrating() ||
+    if (!initialized || !calibrated || offset_count < 128 || is_calibrating() ||
         settings.wheel_limit_mrad_s / 1000.0 * settings.motor_period_us / 1000000.0 >= M_PI / 2)
         return false;
     return start_bridge();
@@ -440,7 +508,7 @@ bool MotorDriver::arm()
 bool MotorDriver::enable()
 {
     motion = {};
-    if (!initialized || !calibrated || is_calibrating() || settings.torque_constant_unm_a <= 0 ||
+    if (!initialized || !calibrated || offset_count < 128 || is_calibrating() || settings.torque_constant_unm_a <= 0 ||
         settings.wheel_limit_mrad_s / 1000.0 * settings.motor_period_us / 1000000.0 >= M_PI / 2)
         return false;
     return start_bridge();
@@ -782,7 +850,17 @@ esp_err_t MotorDriver::update_identification(const AngleSample & sample, int64_t
             spin_angle_rad += spin_electrical_rate_rad_s * step_s;
             return set_voltage(calibration_voltage_v, 0, spin_angle_rad);
         }
-        // Ensaio de polos: duas voltas elétricas em cada sentido, em baixa velocidade.
+        // Medir as posições nos patamares, não durante a inversão do rotor.
+        // As médias descartam o ruído ADC sem filtrar o ângulo usado pelo FOC.
+        const bool position_window = (elapsed_us >= 300000 && elapsed_us < 500000) ||
+                                     (elapsed_us >= 2250000 && elapsed_us < 2500000) ||
+                                     (elapsed_us >= 4750000 && elapsed_us < 5000000);
+        if (position_window && sample.time_us != alignment_last_sample_us)
+        {
+            alignment_sum_rad += travel_rad;
+            ++alignment_count;
+            alignment_last_sample_us = sample.time_us;
+        }
         identification.progress = static_cast<uint8_t>(std::min<int64_t>(99, elapsed_us / 50000));
         if (elapsed_us < 500000)
         {
@@ -808,36 +886,56 @@ esp_err_t MotorDriver::update_identification(const AngleSample & sample, int64_t
                 return fail(ESP_ERR_INVALID_RESPONSE, MotorFault::CURRENT_ALIGNMENT);
             }
             calibration_step = 3;
-            travel_rad = 0;
+            if (alignment_count == 0)
+                return fail(ESP_ERR_INVALID_RESPONSE, MotorFault::POLE_PAIRS);
+            alignment_start_rad = alignment_sum_rad / alignment_count;
+            alignment_sum_rad = 0;
+            alignment_count = 0;
         }
-        if (elapsed_us < 2500000)
+        // Perfil cosseno: a velocidade começa e termina em zero. Os patamares
+        // permitem acomodar a roda antes de medir o deslocamento e o zero.
+        if (elapsed_us < 2000000)
             return set_voltage(
               calibration_voltage_v,
               0,
-              static_cast<float>(4 * M_PI * (elapsed_us - 500000) / 2000000.0));
+              static_cast<float>(2 * M_PI * (1 - std::cos(M_PI * (elapsed_us - 500000) / 1500000.0))));
+        if (elapsed_us < 2500000)
+            return set_voltage(calibration_voltage_v, 0, static_cast<float>(4 * M_PI));
         if (calibration_step == 3)
         {
+            if (alignment_count == 0)
+                return fail(ESP_ERR_INVALID_RESPONSE, MotorFault::POLE_PAIRS);
             calibration_step = 4;
-            forward_travel_rad = travel_rad;
+            forward_travel_rad = alignment_sum_rad / alignment_count - alignment_start_rad;
+            alignment_sum_rad = 0;
+            alignment_count = 0;
         }
-        if (elapsed_us < 4500000)
+        if (elapsed_us < 4000000)
             return set_voltage(
               calibration_voltage_v,
               0,
-              static_cast<float>(4 * M_PI * (4500000 - elapsed_us) / 2000000.0));
+              static_cast<float>(2 * M_PI * (1 + std::cos(M_PI * (elapsed_us - 2500000) / 1500000.0))));
         if (elapsed_us < 5000000)
             return set_voltage(calibration_voltage_v, 0, 0);
-        const double backward_travel = travel_rad - forward_travel_rad;
+        if (alignment_count == 0)
+            return fail(ESP_ERR_INVALID_RESPONSE, MotorFault::POLE_PAIRS);
+        const double final_travel_rad = alignment_sum_rad / alignment_count;
+        const double return_error_rad = final_travel_rad - alignment_start_rad;
+        const double backward_travel = return_error_rad - forward_travel_rad;
         const double rotation = std::abs(forward_travel_rad);
         const double estimated_pairs = 4 * M_PI / std::max(rotation, 1e-6);
         const int pairs = static_cast<int>(std::lround(estimated_pairs));
         if (pairs < 1 || pairs > 64 || std::abs(estimated_pairs - pairs) > 0.15 ||
-            forward_travel_rad * backward_travel >= 0 || std::abs(travel_rad) > rotation * 0.1)
+            forward_travel_rad * backward_travel >= 0 || std::abs(return_error_rad) > rotation * 0.1 ||
+            (settings.motor_pole_pairs != 0 && pairs != settings.motor_pole_pairs))
             return fail(ESP_ERR_INVALID_RESPONSE, MotorFault::POLE_PAIRS);
         sensor_direction = forward_travel_rad > 0 ? 1.0F : -1.0F;
         identification.pole_pairs = pairs;
         electrical_zero_rad =
-          wrap_angle(sensor_direction * static_cast<float>(pairs) * sample.raw_angle_rad);
+          wrap_angle(sensor_direction * static_cast<float>(pairs) *
+                     static_cast<float>(sample.raw_angle_rad + final_travel_rad - travel_rad));
+        alignment = {1, hardware_signature(), encoder_signature(settings), pairs,
+                     electrical_zero_rad, sensor_direction};
         calibrated = true;
         disable();
         identification.stage = 5;
@@ -932,7 +1030,7 @@ esp_err_t MotorDriver::update(const AngleSample & sample, int64_t now_us)
         {
             for (unsigned index = 0; index < 2; ++index)
                 offsets_mv[index] = offset_sums_mv[index] / static_cast<float>(offset_count);
-            identification.stage = 1;
+            identification.stage = calibrated ? 5 : 1;
         }
         return ESP_OK;
     }

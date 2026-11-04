@@ -5,6 +5,7 @@
 
 #include "control/control_sample.h"
 #include "config/motor_command.h"
+#include "motor_alignment.h"
 
 // Uma instância, acessada somente por control_task. PWM e ADC não usam a UART.
 class MotorDriver
@@ -14,6 +15,8 @@ class MotorDriver
     esp_err_t prepare_settings(const BenchSettings & requested);
     void cancel_settings();
     void apply_settings(const BenchSettings & requested);
+    bool restore_alignment(const MotorAlignment & stored);
+    const MotorAlignment & get_alignment() const { return alignment; }
     // Os ensaios usam raw_angle_rad da aquisição ativa, seja ADC ou I2C.
     bool calibrate(const AngleSample & sample, int64_t now_us);
     bool measure_rl(const AngleSample & sample, int64_t now_us);
@@ -72,6 +75,7 @@ class MotorDriver
 
     BenchSettings settings;
     MotorCommand motion;
+    MotorAlignment alignment;
     float motion_position_rad = 0;
     float motion_speed_rad_s = 0;
     float velocity_integral_nm = 0;
@@ -115,6 +119,10 @@ class MotorDriver
     float raw_speed_rad_s = 0.0F;
     double travel_rad = 0.0;
     double forward_travel_rad = 0.0;
+    double alignment_start_rad = 0;
+    double alignment_sum_rad = 0;
+    unsigned alignment_count = 0;
+    int64_t alignment_last_sample_us = 0;
     double test_sum = 0.0;
     double test_phase_b_sum = 0.0;
     unsigned test_count = 0;

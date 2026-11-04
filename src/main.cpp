@@ -30,12 +30,14 @@ static QueueHandle_t control_frames = nullptr;
 static std::atomic<int64_t> last_heartbeat_us{0};
 static std::atomic<bool> stop_requested{false};
 static BenchSettings initial_settings;
+static MotorAlignment initial_alignment;
 static NVSManager nvs_manager("pendulum");
 static TaskHandle_t bench_task_handle = nullptr;
 static TaskHandle_t control_task_handle = nullptr;
 static TaskHandle_t acquisition_task_handle = nullptr;
 static std::atomic<bool> bench_tx_pending{false};
 static constexpr const char * settings_key = "settings_v8";
+static constexpr const char * alignment_key = "motor_align_v1";
 
 struct SettingsReply
 {
@@ -43,6 +45,7 @@ struct SettingsReply
     BenchSettings settings;
     bool applied;
     SettingsAction action = SettingsAction::SET;
+    MotorAlignment alignment{};
 };
 
 static BenchSettings load_settings()
@@ -234,6 +237,8 @@ static void control_task(void *)
     controller.apply_settings(settings);
     esp_err_t driver_error = motor_driver.init(settings);
     const bool driver_initialized = driver_error == ESP_OK;
+    if (driver_initialized)
+        motor_driver.restore_alignment(initial_alignment);
     bool applying_settings = false;
     bool stop_inhibit = false;
     // Armar mantém a ponte ligada com alvo zero; o LQR só aplica torque quando habilitado.
@@ -354,6 +359,7 @@ static void control_task(void *)
                 }
                 else
                 {
+                    armed = false;
                     controller.disable();
                     motor_driver.disable();
                     if (command.action == SettingsAction::CALIBRATE)
@@ -371,6 +377,8 @@ static void control_task(void *)
             if (command.action != SettingsAction::SET || !applied)
             {
                 reply = {command.request_id, settings, applied, command.action};
+                if (command.action == SettingsAction::SAVE)
+                    reply.alignment = motor_driver.get_alignment();
                 xQueueSend(settings_replies, &reply, 0);
             }
         }
@@ -484,8 +492,13 @@ static void bench_link_task(void *)
         {
             settings = reply.settings;
             if (reply.action == SettingsAction::SAVE && reply.applied)
-                reply.applied =
-                  nvs_manager.save_blob(settings_key, &settings, sizeof(settings)) == ESP_OK;
+            {
+                // A assinatura rejeita alinhamentos incompatíveis após uma gravação interrompida.
+                esp_err_t error = nvs_manager.save_blob(alignment_key, &reply.alignment, sizeof(reply.alignment));
+                if (error == ESP_OK)
+                    error = nvs_manager.save_blob(settings_key, &settings, sizeof(settings));
+                reply.applied = error == ESP_OK;
+            }
             outgoing = encode_settings(static_cast<uint8_t>(reply.action),
                                        reply.request_id,
                                        reply.applied ? 0 : 3,
@@ -653,6 +666,10 @@ extern "C" void app_main(void)
       gpio_set_direction(static_cast<gpio_num_t>(CONFIG_M1_EN_GPIO), GPIO_MODE_OUTPUT));
 
     initial_settings = load_settings();
+    size_t alignment_size = sizeof(initial_alignment);
+    if (nvs_manager.load_blob(alignment_key, &initial_alignment, alignment_size) != ESP_OK ||
+        alignment_size != sizeof(initial_alignment))
+        initial_alignment = {};
     latest_samples = xQueueCreate(1, sizeof(EncoderSamples));
     telemetry_frames = xQueueCreate(1, sizeof(TelemetryFrame));
     settings_commands = xQueueCreate(1, sizeof(SettingsCommand));
@@ -701,7 +718,7 @@ extern "C" void app_main(void)
     ESP_ERROR_CHECK(uart_set_baudrate(uart, BAUD_RATE));
 
     ESP_ERROR_CHECK(xTaskCreatePinnedToCore(
-                      bench_link_task, "bench_link", 4096, nullptr, 2, &bench_task_handle, 0) ==
+                      bench_link_task, "bench_link", 8192, nullptr, 2, &bench_task_handle, 0) ==
                         pdPASS
                       ? ESP_OK
                       : ESP_ERR_NO_MEM);
@@ -712,7 +729,7 @@ extern "C" void app_main(void)
         : ESP_ERR_NO_MEM);
 
     ESP_ERROR_CHECK(xTaskCreatePinnedToCore(
-                      acquisition_task, "acquisition", 4096, nullptr, 10, &acquisition_task_handle, 0) == pdPASS
+                      acquisition_task, "acquisition", 6144, nullptr, 10, &acquisition_task_handle, 0) == pdPASS
                       ? ESP_OK
                       : ESP_ERR_NO_MEM);
 }
