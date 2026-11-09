@@ -1149,7 +1149,32 @@ passam.
 
 A recomendação para o ensaio é: filtro IIR de ordem 1 em 10 Hz com `rate
 cutoff` de 10 Hz, LQR em 1 kHz (500 Hz como conservador), aquisição em 2 ms como
-próximo passo e rampa com duração mínima de 2 ms se a taxa subir. A validação
-física da convivência do ADC1 contínuo com o ADC2 usado pelos encoders, da taxa
-máxima e do ruído audível do motor continua pendente.
+próximo passo e rampa com duração mínima de 2 ms se a taxa subir.
+
+#### Primeiras medições na placa — 09/11/2026
+
+Com o firmware novo gravado (protocolo v10, diagnóstico de duração ativo):
+
+- **Filtro**: em repouso e 200 Hz de aquisição, o conjunto atual da NVS
+  (IIR 3 a 30 Hz) filtra o ruído branco da haste de 4,57 mrad para 1,032 mrad
+  (12,9 dB). Com IIR de ordem 1 a 10 Hz o resultado cai para 0,627 mrad (17,2 dB)
+  e, somando aquisição em 2 ms, 0,571 mrad (18,4 dB): 39% menos jitter filtrado
+  que o ajuste em uso.
+- **Trabalho do tick com a ponte armada**: antes do reuso de cosseno/seno do Park
+  e da tabela de seno, 311-327 us de controle e 216-229 us de FOC. Depois,
+  176-185 us e 129-160 us. A tabela de 256 segmentos (erro máximo 7,6e-5)
+  substituiu o libm com redução de argumento cara.
+- **Tick de 400 us (FOC a 2,5 kHz)**: `control_work` 230 us e `foc_work` 164 us
+  com a ponte armada, intervalo medido de 404 us e nenhum período perdido;
+  telemetria e encoders estáveis em 200 Hz. O tick de 250 us (4 kHz) ficou em
+  avaliação: a média cabe, mas os picos do caminho armado ainda são altos.
+- **Ruído da roda pela rajada de 2 kHz**, em 5/10/20/40 rad/s: a corrente de
+  quadratura nas bandas de 150-650 Hz fica em 0,25-0,32 mA (sem réplicas fortes
+  do controle a 200 Hz, coerente com a rampa de corrente) e o ripple de
+  velocidade fica em 1,7-2,1 rad/s RMS, sem crescer com a rotação — perfil de
+  origem mecânica/magnética, não de modulação do controle.
+
+As capturas e relatórios brutos ficam em `.cache/bench_control/` e
+`.cache/lead/`. A validação da maior taxa estável, do equilíbrio em malha
+fechada e do ruído audível continua em andamento.
 
