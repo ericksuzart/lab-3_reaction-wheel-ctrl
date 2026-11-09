@@ -192,6 +192,12 @@ message WireSystemDiagnostic {
     uint32 control_stack_free_bytes = 7;
     uint32 acquisition_stack_free_bytes = 8;
     uint32 bench_stack_free_bytes = 9;
+    // Durações medidas no alvo, em microssegundos. O máximo é reiniciado a cada
+    // relatório, para dimensionar a carga do laço sem instrumentação extra.
+    uint16 control_work_us = 10;     // Corpo completo da task de controle.
+    uint16 control_work_max_us = 11; // Maior desde o relatório anterior.
+    uint16 foc_work_us = 12;         // Só MotorDriver::update (FOC).
+    uint16 foc_work_max_us = 13;
 }
 
 message WireCurrentSenseDiagnostic {

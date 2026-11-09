@@ -269,12 +269,15 @@ class GuiTests(unittest.TestCase):
             self.assertEqual(dpg.get_item_configuration(tag)["indent"], 18, tag)
 
     def test_reset_cause_and_memory_margins_are_visible(self):
-        diagnostic = SystemDiagnostic(10000, 9, 15, 15, 200000, 180000, 3072, 1500, 1024)
+        diagnostic = SystemDiagnostic(10000, 9, 15, 15, 200000, 180000, 3072, 1500, 1024,
+                                      420, 880, 170, 250)
         self.inject(("system_diagnostic", diagnostic))
         self.draw()
         text = dpg.get_value("system_diagnostic")
         self.assertIn("queda de tensão (brownout)", text)
         self.assertIn("controle 3072", text)
+        self.assertIn("Trabalho da task de controle 420 µs (máx. 880)", text)
+        self.assertIn("FOC 170 µs (máx. 250)", text)
 
     def test_driver_fault_requires_stop_instead_of_offering_rejected_tests(self):
         diagnostic = MotorDiagnostic(10000, 8, 2, 0x103, 3000, 0, 500, 30000, 1,

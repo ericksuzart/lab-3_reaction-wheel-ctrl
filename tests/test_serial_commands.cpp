@@ -152,7 +152,8 @@ int main(int argc, char ** argv)
         drive.speed_rad_s = -20;
         drive.sample_valid = true;
         write_packet(encode_motor_drive(drive));
-        const WireSystemDiagnostic system{10000000123, 5, 7, 7, 200000, 180000, 3072, 1500, 1024};
+        const WireSystemDiagnostic system{10000000123, 5, 7, 7, 200000, 180000, 3072, 1500, 1024,
+                                          42, 88, 17, 25};
         write_packet(encode_system_diagnostic(system));
         diagnostic.adc_voltage_a_mv = 1785;
         diagnostic.adc_voltage_b_mv = 1730;

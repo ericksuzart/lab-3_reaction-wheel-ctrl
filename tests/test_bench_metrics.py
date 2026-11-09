@@ -204,7 +204,9 @@ class JitterTests(unittest.TestCase):
             SystemDiagnostic(time_us=100_000, reset_reason=1, cpu_0_reset_reason=1,
                              cpu_1_reset_reason=1, free_heap_bytes=200_000,
                              minimum_heap_bytes=minimum_heap, control_stack_free_bytes=3_000,
-                             acquisition_stack_free_bytes=2_000, bench_stack_free_bytes=4_000)
+                             acquisition_stack_free_bytes=2_000, bench_stack_free_bytes=4_000,
+                             control_work_us=120, control_work_max_us=180,
+                             foc_work_us=90, foc_work_max_us=140)
             for minimum_heap in (180_000, 160_000)
         ]
         metrics = summarize_capture([], motor_diagnostics=motor_diagnostics,
@@ -215,6 +217,10 @@ class JitterTests(unittest.TestCase):
         self.assertEqual(diagnostics["motor_fault_frames"], 0)
         self.assertEqual(diagnostics["minimum_heap_bytes"], 160_000)
         self.assertEqual(diagnostics["minimum_stack_free_bytes"], 2_000)
+        self.assertEqual(diagnostics["control_work_us"]["max"], 120)
+        self.assertEqual(diagnostics["control_work_max_us"], 180)
+        self.assertEqual(diagnostics["foc_work_us"]["max"], 90)
+        self.assertEqual(diagnostics["foc_work_max_us"], 140)
 
     def test_driver_noise_uses_control_and_drive_frames(self):
         controls = [make_control(index, current_q_ma=value, current_d_ma=-value)

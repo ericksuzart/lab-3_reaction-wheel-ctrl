@@ -382,6 +382,17 @@ def summarize_capture(samples, controls=(), motor_drives=(), motor_diagnostics=(
                      diagnostic.bench_stack_free_bytes)
                  for diagnostic in system_diagnostics),
                 default=None),
+            # Duração do trabalho no alvo (publicada no diagnóstico do sistema).
+            "control_work_us": series_stats(
+                [diagnostic.control_work_us for diagnostic in system_diagnostics]),
+            "control_work_max_us": max(
+                (diagnostic.control_work_max_us for diagnostic in system_diagnostics),
+                default=None),
+            "foc_work_us": series_stats(
+                [diagnostic.foc_work_us for diagnostic in system_diagnostics]),
+            "foc_work_max_us": max(
+                (diagnostic.foc_work_max_us for diagnostic in system_diagnostics),
+                default=None),
         },
     }
 

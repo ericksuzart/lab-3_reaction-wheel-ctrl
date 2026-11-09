@@ -42,6 +42,9 @@ static const char *settings_key = "test";
 static const char *alignment_key = "motor_align_v1";
 static std::atomic<uint32_t> balance_save_completed{0};
 static std::atomic<esp_err_t> balance_save_error{ESP_OK};
+// Durações publicadas no diagnóstico do sistema pela task de controle.
+static std::atomic<uint32_t> control_work_us{0}, control_work_max_us{0};
+static std::atomic<uint32_t> foc_work_us{0}, foc_work_max_us{0};
 static const char * balance_key(ReadMode mode) {
     return mode == ReadMode::ANALOG ? "balance_adc_v1" : "balance_i2c_v1";
 }

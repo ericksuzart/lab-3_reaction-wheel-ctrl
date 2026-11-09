@@ -213,7 +213,12 @@ class BinaryProtocolTests(unittest.TestCase):
         self.assertEqual((diagnostic.reset_reason, diagnostic.cpu_0_reset_reason), (5, 7))
         self.assertEqual((diagnostic.free_heap_bytes, diagnostic.minimum_heap_bytes), (200000, 180000))
         self.assertEqual(diagnostic.control_stack_free_bytes, 3072)
-        self.assertIn("watchdog de interrupção", system_diagnostic_text(diagnostic))
+        self.assertEqual((diagnostic.control_work_us, diagnostic.control_work_max_us), (42, 88))
+        self.assertEqual((diagnostic.foc_work_us, diagnostic.foc_work_max_us), (17, 25))
+        text = system_diagnostic_text(diagnostic)
+        self.assertIn("watchdog de interrupção", text)
+        self.assertIn("Trabalho da task de controle 42 µs (máx. 88)", text)
+        self.assertIn("FOC 17 µs (máx. 25)", text)
         self.assertIsNone(parse_system_diagnostic(bytes(10)))
         pending, messages = Queue(), Queue()
         with patch("pendulum_bench.session.read_events", return_value=iter([diagnostic])):

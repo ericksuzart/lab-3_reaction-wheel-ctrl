@@ -439,6 +439,10 @@ class SyntheticBoard:
             control_stack_free_bytes=3000,
             acquisition_stack_free_bytes=3000,
             bench_stack_free_bytes=3000,
+            control_work_us=120,
+            control_work_max_us=180,
+            foc_work_us=90,
+            foc_work_max_us=140,
         )
         self._buffer.extend(frame_message(
             MSG_SYSTEM_DIAGNOSTIC, SYSTEM_DIAGNOSTIC.pack(*astuple(diagnostic))))

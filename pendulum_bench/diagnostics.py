@@ -24,6 +24,10 @@ class SystemDiagnostic:
     control_stack_free_bytes: int
     acquisition_stack_free_bytes: int
     bench_stack_free_bytes: int
+    control_work_us: int
+    control_work_max_us: int
+    foc_work_us: int
+    foc_work_max_us: int
 
 
 def parse_system_diagnostic(payload):
@@ -40,7 +44,9 @@ def system_diagnostic_text(result):
         f"Último reset: {reason} · ROM CPU0/CPU1 {result.cpu_0_reset_reason}/{result.cpu_1_reset_reason}\n"
         f"Heap livre/mínimo {result.free_heap_bytes}/{result.minimum_heap_bytes} bytes · "
         f"menor folga de stack: controle {result.control_stack_free_bytes}, "
-        f"aquisição {result.acquisition_stack_free_bytes}, serial {result.bench_stack_free_bytes} bytes"
+        f"aquisição {result.acquisition_stack_free_bytes}, serial {result.bench_stack_free_bytes} bytes\n"
+        f"Trabalho da task de controle {result.control_work_us} µs (máx. {result.control_work_max_us}) · "
+        f"FOC {result.foc_work_us} µs (máx. {result.foc_work_max_us})"
     )
 
 

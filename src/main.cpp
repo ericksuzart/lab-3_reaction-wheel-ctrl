@@ -9,6 +9,7 @@
 #include <freertos/task.h>
 #include <nvs.h>
 
+#include <algorithm>
 #include <atomic>
 
 #include "control/Controller.h"
@@ -39,6 +40,12 @@ static TaskHandle_t bench_task_handle = nullptr;
 static TaskHandle_t control_task_handle = nullptr;
 static TaskHandle_t acquisition_task_handle = nullptr;
 static std::atomic<bool> bench_tx_pending{false};
+// Durações medidas no alvo (task de controle). Publicadas no diagnóstico do
+// sistema a 1 Hz; os máximos são zerados a cada relatório.
+static std::atomic<uint32_t> control_work_us{0};
+static std::atomic<uint32_t> control_work_max_us{0};
+static std::atomic<uint32_t> foc_work_us{0};
+static std::atomic<uint32_t> foc_work_max_us{0};
 // Período do tick de controle (FOC + LQR). O padrão é 500 us (2 kHz); builds de
 // bancada podem ampliar via -D CONTROL_TICK_US=<us> para comparar taxas.
 #ifndef CONTROL_TICK_US
@@ -250,7 +257,8 @@ static void control_task(void *)
 
     while (true)
     {
-        int64_t now_us = esp_timer_get_time();
+        const int64_t work_started_us = esp_timer_get_time();
+        int64_t now_us = work_started_us;
         const bool lqr_was_enabled = controller.get_state().enabled;
         const bool motor_was_active = motor_driver.is_enabled() || motor_driver.is_calibrating();
         if (balance_pending_generation != 0 &&
@@ -422,7 +430,13 @@ static void control_task(void *)
                                                                   : 0.0F);
         if (!applying_settings && driver_error == ESP_OK)
         {
+            const int64_t foc_started_us = esp_timer_get_time();
             driver_error = motor_driver.update(samples.motor, now_us);
+            const uint32_t foc_elapsed_us =
+              static_cast<uint32_t>(esp_timer_get_time() - foc_started_us);
+            foc_work_us.store(foc_elapsed_us, std::memory_order_relaxed);
+            if (foc_elapsed_us > foc_work_max_us.load(std::memory_order_relaxed))
+                foc_work_max_us.store(foc_elapsed_us, std::memory_order_relaxed);
             if (driver_error != ESP_OK)
             {
                 controller.trip(ControlFault::DRIVER);
@@ -488,6 +502,11 @@ static void control_task(void *)
             xQueueOverwrite(control_frames, &frame);
             next_telemetry_us = now_us + 50000;  // Estado e identificação a 20 Hz.
         }
+        const uint32_t control_elapsed_us =
+          static_cast<uint32_t>(esp_timer_get_time() - work_started_us);
+        control_work_us.store(control_elapsed_us, std::memory_order_relaxed);
+        if (control_elapsed_us > control_work_max_us.load(std::memory_order_relaxed))
+            control_work_max_us.store(control_elapsed_us, std::memory_order_relaxed);
         const uint32_t notifications = ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         if (notifications > 1)
         {
@@ -648,6 +667,9 @@ static void bench_link_task(void *)
             if (status_step == 3)
             {
                 // Uma vez por segundo; não acrescentar leituras ao ciclo FOC.
+                const auto bounded_us = [](uint32_t value) {
+                    return static_cast<uint16_t>(std::min<uint32_t>(value, 0xFFFF));
+                };
                 const WireSystemDiagnostic diagnostic{
                   static_cast<uint64_t>(now_us),
                   static_cast<uint8_t>(esp_reset_reason()),
@@ -657,7 +679,11 @@ static void bench_link_task(void *)
                   esp_get_minimum_free_heap_size(),
                   control_task_handle ? uxTaskGetStackHighWaterMark(control_task_handle) : 0,
                   acquisition_task_handle ? uxTaskGetStackHighWaterMark(acquisition_task_handle) : 0,
-                  uxTaskGetStackHighWaterMark(nullptr)};
+                  uxTaskGetStackHighWaterMark(nullptr),
+                  bounded_us(control_work_us.load(std::memory_order_relaxed)),
+                  bounded_us(control_work_max_us.exchange(0, std::memory_order_relaxed)),
+                  bounded_us(foc_work_us.load(std::memory_order_relaxed)),
+                  bounded_us(foc_work_max_us.exchange(0, std::memory_order_relaxed))};
                 outgoing = encode_system_diagnostic(diagnostic);
                 status_step = 0;
             }

@@ -480,6 +480,10 @@ USB, do sistema operacional ou do desenho da GUI. `MotionTelemetry` acrescenta
 `WireSystemDiagnostic` informa o tempo desde o boot, o motivo do último
 reset do ESP-IDF, os códigos brutos de reset das duas CPUs, heap livre/mínimo
 e menor folga de stack das tasks de controle, aquisição e serial, em bytes.
+Também publica a duração do corpo da task de controle e a do MotorDriver::update
+(FOC) em microssegundos, com o maior valor desde o relatório anterior. Comparar
+esse máximo com o período do tick mostra a margem para aumentar a taxa; no
+relatório seguinte o máximo recomeça em zero.
 A aba **3. Diagnóstico** mostra esses valores e os descartes da apresentação. O motivo permanece disponível
 após reconectar e não é apagado por Parar motor.
 
