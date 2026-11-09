@@ -689,7 +689,7 @@ velocidade da roda relativa à haste]`. O arquivo JSON do modelo contém:
 | --- | --- |
 | `a` | Matriz contínua 3×3 na convenção dos encoders configurados. |
 | `b` | Três coeficientes da entrada de torque em N·m. |
-| `control_period_us` | Período de controle entre 1.000 e 100.000 us. |
+| `control_period_us` | Período de controle entre 250 e 100.000 us. |
 | `state_weights` | Três pesos positivos da diagonal de Q. |
 | `torque_weight` | Peso positivo R. |
 
@@ -719,7 +719,7 @@ São inteiros assinados de 32 bits. A interface converte as unidades exibidas.
 
 | Campo | Unidade no protocolo | Faixa | Inicial |
 | --- | --- | --- | --- |
-| `control_period_us` | us | 1000–100000 | 5000 |
+| `control_period_us` | us | 250–100000 | 5000 |
 | `sample_timeout_us` | us | 2000–200000 | 30000 |
 | `sample_skew_us` | us | 1000–200000 | 15000 |
 | `pendulum_limit_mdeg` | miligraus | 1000–45000 | 15000 |

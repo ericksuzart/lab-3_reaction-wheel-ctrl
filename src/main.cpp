@@ -39,6 +39,12 @@ static TaskHandle_t bench_task_handle = nullptr;
 static TaskHandle_t control_task_handle = nullptr;
 static TaskHandle_t acquisition_task_handle = nullptr;
 static std::atomic<bool> bench_tx_pending{false};
+// Período do tick de controle (FOC + LQR). O padrão é 500 us (2 kHz); builds de
+// bancada podem ampliar via -D CONTROL_TICK_US=<us> para comparar taxas.
+#ifndef CONTROL_TICK_US
+#define CONTROL_TICK_US 500
+#endif
+static constexpr int64_t control_tick_us = CONTROL_TICK_US;
 static constexpr const char * settings_key = "settings_v11";
 static constexpr const char * alignment_key = "motor_align_v1";
 static const char * balance_key(ReadMode mode)
@@ -240,7 +246,7 @@ static void control_task(void *)
     timer_config.skip_unhandled_events = true;
     esp_timer_handle_t timer = nullptr;
     ESP_ERROR_CHECK(esp_timer_create(&timer_config, &timer));
-    ESP_ERROR_CHECK(esp_timer_start_periodic(timer, 500));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(timer, control_tick_us));
 
     while (true)
     {

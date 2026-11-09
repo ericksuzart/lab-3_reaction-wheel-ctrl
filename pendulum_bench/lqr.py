@@ -176,8 +176,8 @@ def solve_lqr(a, b, state_weights, torque_weight):
 def design_settings(model):
     """Calcula os inteiros enviados à placa; não aplica nem salva ajustes."""
     period_us = model["control_period_us"]
-    if type(period_us) is not int or not 1000 <= period_us <= 100000:
-        raise ValueError("control_period_us deve estar entre 1000 e 100000")
+    if type(period_us) is not int or not 250 <= period_us <= 100000:
+        raise ValueError("control_period_us deve estar entre 250 e 100000")
     a, b = discretize(model["a"], model["b"], period_us / 1e6)
     gains, p = solve_lqr(a, b, model["state_weights"], model["torque_weight"])
     values = [round(value * 1e6) for value in gains]

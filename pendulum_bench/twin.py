@@ -575,7 +575,7 @@ def simulate(plant, actuator, initial_angle_rad, duration_s, *,
     _require_present_number(duration_s, "duração da simulação")
     if duration_s <= 0:
         raise ValueError("Duração da simulação deve ser positiva")
-    if type(control_period_us) is not int or not 1000 <= control_period_us <= 100000:
+    if type(control_period_us) is not int or not 250 <= control_period_us <= 100000:
         raise ValueError("Período de controle inválido")
     if torque_sequence is not None:
         if not torque_sequence:

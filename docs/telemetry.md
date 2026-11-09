@@ -558,7 +558,7 @@ Os 48 valores mantêm esta ordem (os 21 primeiros campos são descritos abaixo; 
 | `pendulum_zero_mdeg` | milésimos de grau | 0–359999 | 0 |
 | `pendulum_reverse` | sentido invertido | 0, 1 | 0 |
 | `telemetry_enabled` | transmitir ângulos | 0, 1 | 1 |
-| `telemetry_period_ms` | ms | 5–10000 | 5 |
+| `telemetry_period_ms` | ms | 2–10000 | 5 |
 | `filter_type` | tipo | 0 = IIR Butterworth; 1 = FIR Hamming | 0 |
 | `filter_order` | ordem | IIR: 1–10; FIR: 2–64, quando realizável | 1 |
 | `motor_supply_mv` | mV, tensão informada da fonte MKS | 12000–24000 | 12000 |
