@@ -9,3 +9,8 @@ CONFIG_ENCODER2_ADC_GPIO=15
 # Correntes M0: OUT1_CS = VN e OUT2_CS = VP no esquemático.
 CONFIG_M0_OUT1_CS_GPIO=39
 CONFIG_M0_OUT2_CS_GPIO=36
+
+# Build de bancada: otimização -O2 e CPU a 240 MHz (P6). O sdkconfig gerado
+# precisa ser apagado para os defaults valerem (sdkconfig* é ignorado pelo git).
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
