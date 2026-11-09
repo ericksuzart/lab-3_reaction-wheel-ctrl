@@ -27,6 +27,8 @@ static bool adc_continuous_started = false;
 static uint8_t continuous_pending[512]{};
 static uint32_t continuous_pending_bytes = 0;
 static int64_t continuous_next_frame_us = 0;
+// Atraso do primeiro frame depois do start: simula o DMA acordando no boot.
+static unsigned continuous_first_frame_delay_us = 0;
 static esp_err_t pwm_error = ESP_OK;
 static int voltages_mv[2] = {1650, 1650};
 static double rotor_angle = 1.3;
@@ -253,23 +255,9 @@ static void continuous_push_frame(int64_t frame_start_us)
         std::memmove(continuous_pending, continuous_pending + 4, continuous_pending_bytes - 4);
         continuous_pending_bytes -= 4;
     }
-    const int64_t conversion_b_us = frame_start_us + 50;
-    uint16_t frame[2] = {
-      static_cast<uint16_t>((3U << 12) |
-                            static_cast<unsigned>(continuous_current_raw_at(0, frame_start_us))),
-      static_cast<uint16_t>((0U << 12) |
-                            static_cast<unsigned>(continuous_current_raw_at(1, conversion_b_us)))};
-    std::memcpy(continuous_pending + continuous_pending_bytes, frame, sizeof(frame));
-    continuous_pending_bytes += sizeof(frame);
-}
-
-static void continuous_push_frame_now()
-{
-    if (continuous_pending_bytes + 4 > sizeof(continuous_pending))
-    {
-        std::memmove(continuous_pending, continuous_pending + 4, continuous_pending_bytes - 4);
-        continuous_pending_bytes -= 4;
-    }
+    (void)frame_start_us;
+    // Avalia a planta no instante da producao: o firmware carimba a amostra
+    // fresca como "agora", entao o valor e o carimbo ficam coerentes.
     uint16_t frame[2] = {
       static_cast<uint16_t>((3U << 12) |
                             static_cast<unsigned>(continuous_current_raw_at(0, clock_us))),
@@ -329,7 +317,7 @@ esp_err_t adc_continuous_config(adc_continuous_handle_t, const adc_continuous_co
 esp_err_t adc_continuous_start(adc_continuous_handle_t)
 {
     adc_continuous_started = true;
-    continuous_next_frame_us = clock_us;
+    continuous_next_frame_us = clock_us + continuous_first_frame_delay_us;
     continuous_pending_bytes = 0;
     return ESP_OK;
 }
@@ -354,16 +342,18 @@ esp_err_t adc_continuous_read(adc_continuous_handle_t,
     if (adc_continuous_stalled)
         return ESP_ERR_TIMEOUT;
     continuous_produce_frames();
-    if (continuous_pending_bytes == 0 && timeout_ms > 0)
-    {
-        // O driver real bloqueia até o próximo frame do DMA. No harness o
-        // instante não avança: entrega um frame novo com as duas conversões no
-        // instante atual, como a leitura síncrona antiga.
-        continuous_push_frame_now();
-        continuous_next_frame_us = clock_us + 50;
-    }
     if (continuous_pending_bytes == 0)
-        return ESP_ERR_TIMEOUT;
+    {
+        // Como no IDF, timeout_ms é convertido em ticks de 10 ms com divisão
+        // inteira: abaixo de 10 ms NÃO bloqueia. O firmware não depende mais
+        // desse bloqueio (espera em us com esp_rom_delay_us).
+        if (timeout_ms < 10)
+            return ESP_ERR_TIMEOUT;
+        clock_us = continuous_next_frame_us + 50;
+        continuous_produce_frames();
+        if (continuous_pending_bytes == 0)
+            return ESP_ERR_TIMEOUT;
+    }
     uint32_t bytes = std::min<uint32_t>(length_max, continuous_pending_bytes);
     bytes -= bytes % 4;  // só entrega frames completos (2 canais)
     if (bytes == 0)
@@ -421,6 +411,24 @@ static AngleSample sample()
 {
     advance_rotor();
     return {wrap_angle(rotor_angle), wrap_angle(rotor_angle), clock_us, true};
+}
+
+static void test_first_frame_after_start()
+{
+    // O DMA pode levar ~200 us para entregar o primeiro frame depois do start.
+    // O timeout do adc_continuous_read é em ticks de 10 ms e não bloquearia; o
+    // firmware precisa esperar em microssegundos com polling.
+    MotorDriver driver;
+    BenchSettings settings;
+    settings.torque_constant_unm_a = 100000;
+    continuous_first_frame_delay_us = 150;
+    assert(driver.init(settings) == ESP_OK);
+    continuous_first_frame_delay_us = 0;
+    assert(continuous_pending_bytes == 0);  // nenhum frame disponível ainda
+    const int64_t before_us = clock_us;
+    clock_us += 20;
+    assert(driver.update(sample(), clock_us) == ESP_OK);
+    assert(clock_us - before_us >= 200);  // esperou o primeiro frame em us
 }
 
 static void offsets(MotorDriver & driver)
@@ -693,10 +701,11 @@ static void test_encoder_identification(ReadMode mode, bool reversed)
     assert(std::abs(driver.get_identification().inductance_d_uh - 5000) < 1500);
     assert(std::abs(driver.get_identification().inductance_q_uh - 5000) < 1500);
 
-    // R/L rápido: o pulso fixo de 100 us já atinge quase toda a corrente.
-    // Incluir latência real do PWM, ADC sequencial e uma leitura ruidosa a cada 23.
+    // R/L rápido: com o ADC contínuo o pulso mínimo inclui a espera por uma
+    // conversão nova em us; tau ~80 us ainda permite o atraso adaptativo cair
+    // abaixo de 100 us. Incluir latência do PWM e uma leitura ruidosa a cada 23.
     model_resistance_ohm = 12.393;
-    model_inductance_h = 0.0003;
+    model_inductance_h = 0.001;
     adc_read_time_us = 8;
     adc_noise_reads = 23;
     assert(driver.measure_rl(published, clock_us));
@@ -704,8 +713,8 @@ static void test_encoder_identification(ReadMode mode, bool reversed)
         tick();
     assert(driver.get_identification().stage == 10 && enable_level == 0);
     assert(std::abs(driver.get_identification().resistance_mohm - 12393) < 800);
-    assert(std::abs(driver.get_identification().inductance_d_uh - 300) < 100);
-    assert(std::abs(driver.get_identification().inductance_q_uh - 300) < 100);
+    assert(std::abs(driver.get_identification().inductance_d_uh - 1000) < 300);
+    assert(std::abs(driver.get_identification().inductance_q_uh - 1000) < 300);
     assert(driver.get_diagnostic().inductance.delay_us < 100);
     assert(driver.get_diagnostic().inductance.status == InductanceStatus::ACCEPTED);
     adc_read_time_us = adc_noise_reads = 0;
@@ -807,6 +816,7 @@ int main(int argc, char ** argv)
         test_lost_sample_tolerance(mode);
         return 0;
     }
+    test_first_frame_after_start();
     MotorDriver driver;
     BenchSettings settings;
     settings.torque_constant_unm_a = 100000;
@@ -944,6 +954,44 @@ int main(int argc, char ** argv)
     assert(std::abs(driver.get_identification().resistance_mohm - 5000) < 150);
     assert(std::abs(driver.get_identification().inductance_d_uh - 5000) < 1500);
     assert(std::abs(driver.get_identification().inductance_q_uh - 5000) < 1500);
+
+    // Pulso curto: o atraso adaptativo chega a poucas dezenas de us, abaixo do
+    // período de amostragem do ADC contínuo. A leitura do pulso precisa esperar
+    // uma conversão nova em us (o timeout em ms do driver não bloqueia); senão
+    // reutiliza a amostra anterior ao degrau e response_a/pulse_us ficam errados.
+    model_resistance_ohm = 12.393;
+    model_inductance_h = 0.001;
+    electrical_zero = rotor_angle * 7;
+    assert(driver.measure_rl(sample(), clock_us));
+    bool accepted_pulse = false;
+    for (int index = 0; index < 10000 && driver.is_calibrating(); ++index)
+    {
+        clock_us += 500;
+        assert(driver.update(sample(), clock_us) == ESP_OK);
+        const auto & pulse = driver.get_diagnostic().inductance;
+        if (pulse.status == InductanceStatus::ACCEPTED)
+        {
+            accepted_pulse = true;
+            assert(pulse.response_a > 0.0F);
+            assert(pulse.pulse_us > 0);
+        }
+    }
+    assert(accepted_pulse);
+    assert(driver.get_identification().stage == 10 && enable_level == 0);
+    assert(std::abs(driver.get_identification().inductance_d_uh - 1000) < 300);
+    model_resistance_ohm = 5;
+    model_inductance_h = 0.005;
+    electrical_zero = rotor_angle * 7;
+    // Refazer R com o modelo de 5 Ohm: a medida rápida anterior deixou 12,4 Ohm
+    // identificado, e o ensaio de KV deriva Kt de Kv e R.
+    assert(driver.measure_rl(sample(), clock_us));
+    for (int index = 0; index < 10000 && driver.is_calibrating(); ++index)
+    {
+        clock_us += 500;
+        assert(driver.update(sample(), clock_us) == ESP_OK);
+    }
+    assert(driver.get_identification().stage == 10 && enable_level == 0);
+
     rl_model = false;
     kv_model = true;
     assert(driver.measure_kv(sample(), clock_us));

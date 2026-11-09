@@ -33,6 +33,13 @@ static constexpr uint32_t adc_result_bytes = 2;
 static constexpr uint32_t adc_frame_bytes = 2 * adc_result_bytes;
 // ~10 ms de amostras (20 kHz x 2 B/s) com margem: o tick drena a cada 500 us.
 static constexpr uint32_t adc_store_bytes = 512;
+// O adc_continuous_read do IDF converte timeout_ms em ticks com divisão inteira
+// (CONFIG_FREERTOS_HZ=100 -> portTICK_PERIOD_MS=10), então timeouts de 1..9 ms
+// viram 0 ticks e NÃO bloqueiam. Quem precisa esperar um frame novo espera em
+// microssegundos com read sem timeout + esp_rom_delay_us.
+static constexpr uint32_t adc_wait_step_us = 20;
+static constexpr int64_t first_sample_timeout_us = 2000;
+static constexpr int64_t pulse_sample_timeout_us = 150;
 
 namespace
 {
@@ -250,12 +257,13 @@ esp_err_t MotorDriver::read_currents(float & phase_a, float & phase_b, bool offs
     // amostra de cada canal; termina quando o pool não tem mais frames.
     int raw[2] = {-1, -1};
     uint32_t total_results = 0;
-    const auto drain_frames = [&](uint32_t timeout_ms) {
+    const auto drain_frames = [&]() {
         for (;;)
         {
             uint32_t length = 0;
+            // Timeout 0: o driver nunca bloqueia aqui; quem espera é wait_frames.
             const esp_err_t error = adc_continuous_read(
-              adc_handle, adc_drain_buffer, sizeof(adc_drain_buffer), &length, timeout_ms);
+              adc_handle, adc_drain_buffer, sizeof(adc_drain_buffer), &length, 0);
             if (error != ESP_OK)
                 return error;
             const uint32_t results = length / adc_result_bytes;
@@ -273,26 +281,45 @@ esp_err_t MotorDriver::read_currents(float & phase_a, float & phase_b, bool offs
                 raw[slot] = sample_raw;
             }
             total_results += results;
-            timeout_ms = 0;  // só o primeiro read pode esperar; o resto é drenagem
             if (length == 0)
                 return ESP_ERR_TIMEOUT;
         }
     };
 
-    // Primeiro uso após o start: a primeira conversão leva um período de
-    // amostragem (espera única de até 2 ms). Depois disso nunca bloqueia.
-    esp_err_t drain_error = drain_frames(adc_last_read_us == 0 ? 2 : 0);
+    // Tick normal: drena só o que o DMA já converteu, sem esperar.
+    esp_err_t drain_error = drain_frames();
     bool fresh_sample = total_results > 0 && raw[0] >= 0 && raw[1] >= 0;
-    if (sample_times_us != nullptr && adc_last_read_us != 0)
+    // Espera em microssegundos por um frame novo (o timeout do driver é em
+    // ticks de 10 ms e não bloquearia nos valores curtos usados aqui).
+    const auto wait_frames = [&](int64_t deadline_us) -> esp_err_t {
+        while (!fresh_sample && esp_timer_get_time() < deadline_us)
+        {
+            esp_rom_delay_us(adc_wait_step_us);
+            drain_error = drain_frames();
+            if (drain_error != ESP_OK && drain_error != ESP_ERR_TIMEOUT)
+                return drain_error;
+            fresh_sample = total_results > 0 && raw[0] >= 0 && raw[1] >= 0;
+        }
+        return ESP_OK;
+    };
+    if (!fresh_sample && adc_last_read_us == 0)
     {
-        // Identificação: o carimbo precisa ser do instante da leitura, não da
-        // idade do buffer. Descarta frames antigos e espera o próximo frame do
-        // DMA (uma conversão a cada 50 us); bloqueio de até 1 ms fica restrito
-        // a este caminho, nunca ao tick do FOC.
-        (void)drain_frames(0);
+        // Primeira leitura após o start (boot/apply_settings): aguardar até 2 ms
+        // pelo primeiro frame, senão uma amostra legítima do boot viraria falha
+        // de ADC (ESP_ERR_TIMEOUT em MotorFault::ADC).
+        drain_error = wait_frames(esp_timer_get_time() + first_sample_timeout_us);
+    }
+    else if (sample_times_us != nullptr && adc_last_read_us != 0)
+    {
+        // Identificação: descarta os frames anteriores ao degrau de tensão e
+        // espera até 150 us por uma conversão nova. Sem isso o pulso reutiliza a
+        // amostra antiga (timeout do driver não bloqueia) e pulse_us/L ficam com
+        // viés. O bloqueio fica restrito a este caminho, nunca ao tick do FOC.
+        (void)drain_frames();
         raw[0] = raw[1] = -1;
         total_results = 0;
-        drain_error = drain_frames(1);
+        fresh_sample = false;
+        drain_error = wait_frames(esp_timer_get_time() + pulse_sample_timeout_us);
         fresh_sample = total_results > 0 && raw[0] >= 0 && raw[1] >= 0;
     }
     if (drain_error != ESP_OK && drain_error != ESP_ERR_TIMEOUT)
