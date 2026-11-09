@@ -226,6 +226,8 @@ void MotorDriver::apply_settings(const BenchSettings & requested)
     settings = requested;
     // A fração da rampa de corrente é calculada por multiplicação no tick.
     control_period_inverse_us = 1.0F / static_cast<float>(settings.control_period_us);
+    voltage_limit_v = static_cast<float>(settings.motor_voltage_limit_mv) / 1000.0F;
+    offset_a_mv = offset_b_mv = -1;
     calibrated = false;
     previous_sample = {};
     raw_speed_rad_s = 0;
@@ -256,8 +258,8 @@ esp_err_t MotorDriver::read_currents(float & phase_a, float & phase_b, bool offs
 {
     diagnostic.currents_valid = false;
     diagnostic.adc_voltage_a_mv = diagnostic.adc_voltage_b_mv = -1;
-    diagnostic.offset_a_mv = offset_count >= 128 ? static_cast<int16_t>(std::lround(offsets_mv[0])) : -1;
-    diagnostic.offset_b_mv = offset_count >= 128 ? static_cast<int16_t>(std::lround(offsets_mv[1])) : -1;
+    diagnostic.offset_a_mv = offset_count >= 128 ? offset_a_mv : -1;
+    diagnostic.offset_b_mv = offset_count >= 128 ? offset_b_mv : -1;
 
     // Drena tudo o que o DMA já converteu, sem bloquear o tick. Fica a última
     // amostra de cada canal; termina quando o pool não tem mais frames.
@@ -421,12 +423,13 @@ esp_err_t MotorDriver::set_voltage_rotation(float voltage_d, float voltage_q,
     if (!std::isfinite(voltage_d) || !std::isfinite(voltage_q) ||
         !std::isfinite(cosine) || !std::isfinite(sine))
         return ESP_ERR_INVALID_ARG;
-    const float magnitude = std::sqrt(voltage_d * voltage_d + voltage_q * voltage_q);
-    const float limit = static_cast<float>(settings.motor_voltage_limit_mv) / 1000.0F;
-    if (magnitude > limit)
+    const float limit = voltage_limit_v;
+    const float magnitude_sq = voltage_d * voltage_d + voltage_q * voltage_q;
+    if (magnitude_sq > limit * limit)
     {
-        voltage_d *= limit / magnitude;
-        voltage_q *= limit / magnitude;
+        const float scale = limit / std::sqrt(magnitude_sq);
+        voltage_d *= scale;
+        voltage_q *= scale;
     }
     const float alpha = voltage_d * cosine - voltage_q * sine;
     const float beta = voltage_d * sine + voltage_q * cosine;
@@ -486,6 +489,9 @@ void MotorDriver::record_timing(const AngleSample & sample, int64_t now_us)
     drive_diagnostic.sample_angle_rad = sample.raw_angle_rad;
     drive_diagnostic.sample_valid = sample.valid && std::isfinite(sample.raw_angle_rad);
     drive_diagnostic.speed_rad_s = raw_speed_rad_s;
+    // A leitura da ponte alimenta o diagnóstico de 20 Hz e a checagem de
+    // habilitação do próprio update; com LEDC em IRAM (CONFIG_LEDC_CTRL_FUNC_IN_IRAM)
+    // o custo por tick é pequeno e não depende mais do cache de instrução.
     record_bridge();
     diagnostic.time_us = now_us;
     diagnostic.stage = static_cast<uint8_t>(calibration_step);
@@ -1223,6 +1229,8 @@ esp_err_t MotorDriver::update(const AngleSample & sample, int64_t now_us)
         {
             for (unsigned index = 0; index < 2; ++index)
                 offsets_mv[index] = offset_sums_mv[index] / static_cast<float>(offset_count);
+            offset_a_mv = static_cast<int16_t>(std::lround(offsets_mv[0]));
+            offset_b_mv = static_cast<int16_t>(std::lround(offsets_mv[1]));
             identification.stage = calibrated ? 5 : 1;
         }
         return ESP_OK;
@@ -1383,9 +1391,11 @@ esp_err_t MotorDriver::update(const AngleSample & sample, int64_t now_us)
     // a cada mudança de torque. O PI corrige o erro e a força contraeletromotriz.
     const float resistance_ohm = static_cast<float>(identification.resistance_mohm) / 1000.0F;
     const float voltage_q = resistance_ohm * applied_current_a + kp * error_q + integral_q;
-    // Congela os integradores quando o vetor de tensão satura.
-    if (std::sqrt(voltage_d * voltage_d + voltage_q * voltage_q) <=
-        static_cast<float>(settings.motor_voltage_limit_mv) / 1000.0F)
+    // Congela os integradores quando o vetor de tensão satura. Comparar os
+    // quadrados evita a chamada de sqrtf em todo tick (só a raiz é paga no
+    // caminho saturado, dentro de set_voltage_rotation).
+    const float voltage_limit = voltage_limit_v;
+    if (voltage_d * voltage_d + voltage_q * voltage_q <= voltage_limit * voltage_limit)
     {
         integral_d_v = integral_d;
         integral_q_v = integral_q;

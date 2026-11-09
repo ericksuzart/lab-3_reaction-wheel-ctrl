@@ -14,3 +14,7 @@ CONFIG_M0_OUT2_CS_GPIO=36
 # precisa ser apagado para os defaults valerem (sdkconfig* é ignorado pelo git).
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+
+# API do LEDC em IRAM: o caminho quente do FOC chama ledc_set_duty/update_duty a
+# cada tick; com os dois em IRAM o tick não depende do cache de instrução.
+CONFIG_LEDC_CTRL_FUNC_IN_IRAM=y

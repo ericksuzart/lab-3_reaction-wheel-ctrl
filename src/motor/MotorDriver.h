@@ -119,6 +119,11 @@ class MotorDriver
     float offsets_mv[2]{};
     float offset_sums_mv[2]{};
     unsigned offset_count = 0;
+    // Offsets arredondados uma vez, quando a calibração de 128 amostras fecha.
+    int16_t offset_a_mv = -1;
+    int16_t offset_b_mv = -1;
+    // Limite do vetor de tensão em volts, derivado de apply_settings.
+    float voltage_limit_v = 0.0F;
     bool initialized = false;
     bool enabled = false;
     bool calibrated = false;

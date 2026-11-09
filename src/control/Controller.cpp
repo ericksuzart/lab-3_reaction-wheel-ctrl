@@ -165,7 +165,22 @@ void Controller::update(const EncoderSamples & samples, int64_t now_us)
     }
     if (now_us < next_control_us)
         return;
-    next_control_us = now_us + settings.control_period_us;
+    // Grade absoluta: o próximo instante soma o período, não o "agora". Um tick
+    // atrasado não desloca a fase do LQR; períodos vencidos são contados e a
+    // grade é reancorada ao instante atual.
+    if (next_control_us == 0)
+        next_control_us = now_us + settings.control_period_us;
+    else
+    {
+        next_control_us += settings.control_period_us;
+        if (next_control_us <= now_us)
+        {
+            const int64_t late_periods =
+              (now_us - next_control_us) / settings.control_period_us + 1;
+            next_control_us += late_periods * settings.control_period_us;
+            missed_control_periods += static_cast<uint32_t>(late_periods);
+        }
+    }
     // LQR em float: o resultado continua em N·m e o clamp usa o limite
     // pré-calculado em apply_settings; não há mais soft-float double no tick.
     const float torque_nm =
@@ -199,6 +214,7 @@ bool Controller::enable()
     state.enabled = true;
     state.torque_nm = 0.0F;
     next_control_us = 0;
+    missed_control_periods = 0;
     reset_balance_learning();
     return true;
 }

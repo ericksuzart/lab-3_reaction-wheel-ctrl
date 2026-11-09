@@ -347,6 +347,9 @@ static void IRAM_ATTR control_task(void *)
             now_us =
               esp_timer_get_time();  // O timestamp publicado no outro núcleo já pode ter avançado.
             controller.update(samples, now_us);
+            // Inclui períodos do LQR vencidos (medidos na grade absoluta), que
+            // o contador de notificações do FreeRTOS não vê.
+            missed_periods += controller.take_missed_control_periods();
         }
         SettingsCommand command;
         if (xQueueReceive(control_commands, &command, 0) == pdTRUE)
