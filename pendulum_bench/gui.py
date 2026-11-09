@@ -507,13 +507,13 @@ class BenchWindow:
             with dpg.collapsing_header(label="Ganhos do controle manual", indent=18,
                                        tag="manual_gains_panel"):
                 dpg.add_input_double(label="Kp velocidade (N·m por rad/s)", tag="motion_velocity_kp",
-                                     default_value=0.005, width=180, format="%.6f",
+                                     default_value=0.02, width=180, format="%.6f",
                                      callback=self.configure_settings_buttons)
                 dpg.add_input_double(label="Ki velocidade (N·m por rad)", tag="motion_velocity_ki",
-                                     default_value=0.01, width=180, format="%.6f",
+                                     default_value=0.002, width=180, format="%.6f",
                                      callback=self.configure_settings_buttons)
                 dpg.add_input_double(label="Kp posição (1/s)", tag="motion_position_kp",
-                                     default_value=2, width=180, format="%.3f",
+                                     default_value=8, width=180, format="%.3f",
                                      callback=self.configure_settings_buttons)
             dpg.add_text("Aguardando ajustes da placa.", tag="motion_input_hint", wrap=0)
             dpg.add_text("Aguardando estado do controle manual.", tag="motion_status", wrap=0)

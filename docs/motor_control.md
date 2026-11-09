@@ -125,12 +125,15 @@ do controle; o torque físico depende da precisão de Kt e da medição de corre
 As malhas externas avançam apenas com uma amostra nova e aceita do encoder
 ativo. O FOC mantém o último alvo entre leituras. O PI suspende a integração
 na saturação de torque ou tensão e permite descarregar o integrador.
-O ganho proporcional de velocidade começa em 0,005 N·m/(rad/s), o integral
-em 0,01 N·m/rad e o ganho de posição em 2 s⁻¹. Integral zero deixa erro sob
-atrito ou carga constante. A velocidade manual usa um passa-baixas de primeira
-ordem no corte configurado para o motor. A posição continua acumulando o
-ângulo sem filtro; as proteções e a extrapolação do FOC usam a derivada bruta.
-Uma lacuna que torne o deslocamento ambíguo interrompe o controle manual.
+O ganho proporcional de velocidade começa em 0,02 N·m/(rad/s), o integral
+em 0,002 N·m/rad e o ganho de posição em 8 s⁻¹. Integral zero deixa erro sob
+atrito ou carga constante; um integral grande diante do atrito estático da
+roda (cerca de 0,0045 N·m) acumula torque com o rotor parado e produz ciclos
+lentos de aderência e deslizamento. A velocidade manual usa um passa-baixas de
+primeira ordem no corte configurado para o motor. A posição continua
+acumulando o ângulo sem filtro; as proteções e a extrapolação do FOC usam a
+derivada bruta. Uma lacuna que torne o deslocamento ambíguo interrompe o
+controle manual.
 Corrente, ADC, encoder, EN, prazo e heartbeat conservam as proteções do driver.
 **Parar motor** desarma a ponte em qualquer modo.
 
@@ -175,6 +178,39 @@ em alguns ensaios; não houve atraso registrado no ciclo do controlador.
 O diagnóstico do LQR indicou falhas de posição/tempo da haste, com LQR
 desabilitado, sem interromper o modo manual. Ao terminar cada ensaio,
 EN estava baixo e os três duties zerados. Nenhum SAVE foi enviado.
+
+## Controle manual verificado — 08/11/2026
+
+Ganhos reajustados na bancada com haste presa e roda livre, aquisição
+analógica a 5 ms, filtro IIR de ordem 3 com cortes de 40/30 Hz, corte de
+velocidade do motor em 20 Hz, fonte de 14 V, limite FOC de 6,928 V, corrente
+de 2 A, Kt de 0,125737 N·m/A, R de 11,278 Ω e 7 pares de polos. Ganhos
+manuais: Kp de velocidade 0,02 N·m/(rad/s), Ki 0,002 N·m/rad e Kp de posição
+8 s⁻¹. O teto de torque foi 0,075 N·m e o limite local de velocidade, 10 rad/s.
+
+| Comando | Resultado medido |
+| --- | --- |
+| Posição +0,950 rad, retenção de 25 s | Sobressinal 0,017 rad; erro médio +0,001 rad nos últimos 15 s |
+| Posição +0,950 rad, retenção de 60 s | Erro entre −0,021 e +0,018 rad; pico a pico 0,039 rad; 1 excursão acima de 0,02 rad |
+| Degraus +0,5/−0,3/+0,6/−0,4 rad, 10 s cada | Sobressinal 0,017–0,025 rad; erro final entre −0,008 e +0,013 rad |
+| Velocidade +1 rad/s por 6 s | Média +0,959 rad/s |
+| Velocidade +3 rad/s por 6 s | Média +2,957 rad/s |
+
+Os ganhos anteriores (0,005/0,01/2) deixavam um passeio lento de aderência e
+deslizamento: no degrau de 0,950 rad o sobressinal chegou a 0,176 rad e a
+posição excursionou até 0,16 rad em 30 s, o que a interface mostra como
+oscilação em torno do alvo. O atrito de rompimento medido é de cerca de
+0,0045 N·m (dinâmico de 0,0025 N·m) e a velocidade estimada tem ruído de
+0,35 rad/s depois do passa-baixas de 20 Hz. O integral grande transformava
+esse ruído e o atrito com o rotor parado em ciclos lentos; reduzir o integral
+e aumentar os ganhos proporcionais diminuiu o passeio e o sobressinal sem
+saturar a tensão.
+
+Ainda restam escorregamentos ocasionais de até 0,02 rad quando um pico de
+ruído vence o atrito estático; não é um servo de posição de precisão. O modo
+velocidade continua acompanhando a referência. Os ganhos manuais são
+temporários e não entram no SAVE; os valores iniciais do formulário e do
+firmware acompanham este ensaio.
 
 ## Referência do motor 2805 140KV — 21/10/2026
 

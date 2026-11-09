@@ -15,9 +15,9 @@ struct MotorCommand
     int32_t position_mrad = 0;
     int32_t torque_limit_unm = 1000;
     int32_t speed_limit_mrad_s = 10000;
-    int32_t velocity_kp_micro = 5000;  // N·m/(rad/s), multiplicado por 10^6.
-    int32_t velocity_ki_micro = 10000; // N·m/rad, multiplicado por 10^6.
-    int32_t position_kp_milli = 2000;  // (rad/s)/rad, multiplicado por 10^3.
+    int32_t velocity_kp_micro = 20000; // N·m/(rad/s), multiplicado por 10^6.
+    int32_t velocity_ki_micro = 2000;  // N·m/rad, multiplicado por 10^6.
+    int32_t position_kp_milli = 8000;  // (rad/s)/rad, multiplicado por 10^3.
 };
 
 inline bool valid_motor_command(const MotorCommand & command, const BenchSettings & settings)

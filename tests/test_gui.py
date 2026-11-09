@@ -575,7 +575,7 @@ class GuiTests(unittest.TestCase):
         dpg.set_value("motion_mode", "Velocidade")
         command = self.bench.read_motion_command()
         self.assertEqual((command.velocity_kp_micro, command.velocity_ki_micro,
-                          command.position_kp_milli, command.torque_limit_unm), (5000, 10000, 2000, 10000))
+                          command.position_kp_milli, command.torque_limit_unm), (20000, 2000, 8000, 10000))
         dpg.set_value("motion_torque_limit", 0.002)
         self.confirm_settings(settings, False)
         self.assertEqual(dpg.get_value("motion_torque_limit"), 0.002)

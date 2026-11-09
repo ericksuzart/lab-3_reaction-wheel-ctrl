@@ -32,9 +32,9 @@ class MotorCommand:
     position_mrad: int = 0
     torque_limit_unm: int = 1000
     speed_limit_mrad_s: int = 10000
-    velocity_kp_micro: int = 5000
-    velocity_ki_micro: int = 10000
-    position_kp_milli: int = 2000
+    velocity_kp_micro: int = 20000
+    velocity_ki_micro: int = 2000
+    position_kp_milli: int = 8000
 
 
 def validate_motor_command(command, settings):
