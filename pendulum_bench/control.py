@@ -2,7 +2,9 @@
 
 from dataclasses import dataclass
 
-from .protocol import CONTROL, MOTOR, MOTOR_DIAGNOSTIC, MOTOR_DRIVE, CURRENT_SENSE, INDUCTANCE, BALANCE
+from .protocol import (
+    BALANCE, BURST, CONTROL, CURRENT_SENSE, INDUCTANCE, MOTOR, MOTOR_DIAGNOSTIC, MOTOR_DRIVE,
+)
 
 
 @dataclass(frozen=True)
@@ -75,6 +77,27 @@ class ControlStatus:
     current_d_ma: int
     current_q_ma: int
     missed_periods: int
+
+
+@dataclass(frozen=True)
+class BurstSample:
+    """Uma amostra da rajada de alta taxa enviada pelo tick do FOC."""
+
+    sequence: int
+    time_us: int
+    current_q_ma: int
+    speed_mrad_s: int
+    torque_unm: int
+
+
+def parse_burst(payload):
+    if len(payload) != BURST.size:
+        return None
+    # O Struct já impõe uint32/int16; a sequência precisa avançar (ou reiniciar em 1).
+    sample = BurstSample(*BURST.unpack(payload))
+    if sample.sequence == 0 or not 0 <= sample.time_us <= 0xFFFFFFFF:
+        return None
+    return sample
 
 
 @dataclass(frozen=True)

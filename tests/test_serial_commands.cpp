@@ -169,6 +169,10 @@ int main(int argc, char ** argv)
         diagnostic.inductance.response_a = 0.15F;
         diagnostic.inductance.ratio = 0.93F;
         write_packet(encode_inductance(diagnostic));
+        // Rajada de telemetria: último quadro para não deslocar os anteriores.
+        // Velocidade e torque acima do limite de 16 bits provam os campos de 32.
+        const BurstTelemetry burst{7, 123456, 250, 50000, 75000};
+        write_packet(encode_burst(burst));
         return 0;
     }
     if (argc == 2 && std::strcmp(argv[1], "echo") == 0)
@@ -203,8 +207,12 @@ int main(int argc, char ** argv)
         assert(feed_packet(parser, command_packet(action, 123, settings), command));
         assert(static_cast<uint8_t>(command.action) == action);
     }
+    // BURST não exige payload; SAVE_BALANCE é interno e não entra pela serial.
+    assert(feed_packet(parser, command_packet(14, 124, settings), command));
+    assert(static_cast<uint8_t>(command.action) == static_cast<uint8_t>(SettingsAction::BURST));
     assert(!feed_packet(parser, command_packet(3, 1, settings), command));
     assert(!feed_packet(parser, command_packet(13, 1, settings), command));
+    assert(!feed_packet(parser, command_packet(15, 1, settings), command));
     auto packet = command_packet(1, 42, settings);
     packet.data[12] ^= 1;
     assert(!feed_packet(parser, packet, command));

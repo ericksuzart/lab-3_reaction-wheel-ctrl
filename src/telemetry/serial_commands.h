@@ -23,6 +23,7 @@ enum class SettingsAction
     ARM,
     SPIN,
     MOTOR,
+    BURST,        // Rajada de telemetria de alta taxa por 2 s (sem payload extra).
     SAVE_BALANCE  // Interno: não é aceito pelo parser de comandos da bancada.
 };
 
@@ -66,7 +67,8 @@ class SerialCommandParser
         const auto action = static_cast<SettingsAction>(header.action);
         const bool set = action == SettingsAction::SET;
         const bool motor = action == SettingsAction::MOTOR;
-        if (action > SettingsAction::MOTOR || action == SettingsAction::STATUS ||
+        // SAVE_BALANCE é interno e fica acima de BURST; STATUS não vem da bancada.
+        if (action > SettingsAction::BURST || action == SettingsAction::STATUS ||
             size != (set ? BYTES_LENGTH_BENCH_SETTINGS_COMMAND :
                      motor ? BYTES_LENGTH_BENCH_MOTOR_COMMAND : BYTES_LENGTH_BENCH_COMMAND))
         {

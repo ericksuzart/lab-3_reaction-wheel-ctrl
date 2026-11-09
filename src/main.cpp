@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 
 #include "control/Controller.h"
 #include "encoders/AS5600_driver.h"
@@ -28,6 +29,7 @@ static QueueHandle_t settings_replies = nullptr;
 static QueueHandle_t control_commands = nullptr;
 static QueueHandle_t acquisition_replies = nullptr;
 static QueueHandle_t control_frames = nullptr;
+static QueueHandle_t burst_frames = nullptr;
 static std::atomic<int64_t> last_heartbeat_us{0};
 static std::atomic<bool> stop_requested{false};
 static BenchSettings initial_settings;
@@ -52,6 +54,29 @@ static std::atomic<uint32_t> foc_work_max_us{0};
 #define CONTROL_TICK_US 500
 #endif
 static constexpr int64_t control_tick_us = CONTROL_TICK_US;
+// Rajada de telemetria de alta taxa: um quadro por tick do FOC por 2 s após o
+// comando BURST. A fila absorve o intervalo entre o FOC (2 kHz) e a UART; se
+// encher, o quadro é descartado e a lacuna de sequence fica visível na bancada.
+static constexpr int64_t burst_duration_us = 2000000;
+static constexpr UBaseType_t burst_queue_depth = 16;
+static std::atomic<uint32_t> burst_dropped{0};
+
+// Converte um float para a largura int16 do protocolo, com saturação.
+static int16_t wire_milli(float value, double scale)
+{
+    if (!std::isfinite(value))
+        return 0;
+    const double scaled = std::clamp(value * scale, -32768.0, 32767.0);
+    return static_cast<int16_t>(std::lround(scaled));
+}
+// Campos de 32 bits da rajada: os tetos da bancada não cabem em 16 bits.
+static int32_t wire_wide(float value, double scale)
+{
+    if (!std::isfinite(value))
+        return 0;
+    const double scaled = std::clamp(value * scale, -2147483648.0, 2147483647.0);
+    return static_cast<int32_t>(std::lround(scaled));
+}
 static constexpr const char * settings_key = "settings_v11";
 static constexpr const char * alignment_key = "motor_align_v1";
 static const char * balance_key(ReadMode mode)
@@ -245,6 +270,8 @@ static void control_task(void *)
     EncoderSamples samples;
     uint32_t missed_periods = 0;
     int64_t next_telemetry_us = 0;
+    int64_t burst_end_us = 0;
+    uint32_t burst_sequence = 0;
     esp_timer_create_args_t timer_config{};
     timer_config.callback = control_tick;
     timer_config.arg = xTaskGetCurrentTaskHandle();
@@ -322,6 +349,16 @@ static void control_task(void *)
                         motor_driver.cancel_settings();
                     applying_settings = applied;
                 }
+            }
+            else if (command.action == SettingsAction::BURST)
+            {
+                // Janela curta de alta taxa: não mexe no acionamento nem nos
+                // ajustes, só liga o envio de um quadro por tick do FOC. A
+                // bancada desliga a telemetria de ângulos durante a rajada.
+                burst_end_us = now_us + burst_duration_us;
+                burst_sequence = 0;
+                xQueueReset(burst_frames);
+                applied = true;
             }
             else if (command.action == SettingsAction::DISABLE ||
                      command.action == SettingsAction::SAVE)
@@ -442,6 +479,21 @@ static void control_task(void *)
                 controller.trip(ControlFault::DRIVER);
                 armed = false;
             }
+        }
+        // Rajada de alta taxa para espectros: corrente de quadratura medida,
+        // velocidade bruta do encoder e torque aplicado no tick do FOC.
+        if (now_us < burst_end_us)
+        {
+            const BurstTelemetry burst{
+              ++burst_sequence,
+              static_cast<uint32_t>(now_us),
+              wire_milli(motor_driver.get_current_q_a(), 1000.0),
+              wire_wide(motor_driver.get_drive_diagnostic().speed_rad_s, 1000.0),
+              // Torque comandado (alvo); a corrente de quadratura acima é a
+              // resposta medida que mostra a rampa do alvo no FOC.
+              wire_wide(motor_driver.get_torque_nm(), 1000000.0)};
+            if (xQueueSend(burst_frames, &burst, 0) != pdTRUE)
+                burst_dropped.fetch_add(1, std::memory_order_relaxed);
         }
         if (lqr_was_enabled && !controller.get_state().enabled)
             next_telemetry_us = 0;  // Publicar a primeira causa da parada imediatamente.
@@ -654,6 +706,15 @@ static void bench_link_task(void *)
         if (outgoing.length != 0)
             continue;
 
+        // Sem resposta/ comando pendente, a rajada tem prioridade sobre os
+        // diagnósticos periódicos; os passos de status são retomados ao fim.
+        BurstTelemetry burst{};
+        if (xQueueReceive(burst_frames, &burst, 0) == pdTRUE)
+        {
+            outgoing = encode_burst(burst);
+            continue;
+        }
+
         const int64_t now_us = esp_timer_get_time();
         if (now_us >= next_status_us)
         {
@@ -785,11 +846,12 @@ extern "C" void app_main(void)
     control_commands = xQueueCreate(4, sizeof(SettingsCommand));
     acquisition_replies = xQueueCreate(1, sizeof(SettingsReply));
     control_frames = xQueueCreate(1, sizeof(ControlFrame));
+    burst_frames = xQueueCreate(burst_queue_depth, sizeof(BurstTelemetry));
 
     ESP_ERROR_CHECK(latest_samples == nullptr || telemetry_frames == nullptr ||
                         settings_commands == nullptr || settings_replies == nullptr ||
                         control_commands == nullptr || acquisition_replies == nullptr ||
-                        control_frames == nullptr
+                        control_frames == nullptr || burst_frames == nullptr
                       ? ESP_ERR_NO_MEM
                       : ESP_OK);
 

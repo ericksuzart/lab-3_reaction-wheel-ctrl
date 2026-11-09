@@ -96,6 +96,34 @@ class SyntheticCaptureTests(unittest.TestCase):
                         overrides={"filter_order": 11}, synthetic=True, board=board)
         self.assertEqual(board.commands, [])
 
+    def test_burst_capture_writes_csv_summary_and_restores_telemetry(self):
+        board = SyntheticBoard()
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "burst"
+            payload = run_capture(
+                label="rajada", scenario="spin", duration_s=0.5, settle_s=0.1,
+                speed_rad_s=10.0, synthetic=True, board=board, output_dir=output, burst=True,
+            )
+            self.assertIn("BURST", board.commands)
+            summary = payload["burst"]
+            self.assertIsNotNone(summary)
+            self.assertGreater(summary["count"], 100)
+            self.assertGreater(summary["effective_rate_hz"], 1000)
+            self.assertEqual(summary["sequence_gaps"], 0)
+            self.assertEqual(payload["capture"]["burst_frames"], summary["count"])
+            burst_csv = output / "burst.csv"
+            self.assertTrue(burst_csv.exists())
+            with burst_csv.open(newline="", encoding="utf-8") as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual(len(rows), summary["count"])
+            self.assertEqual(set(rows[0]), {
+                "sequence", "time_us", "current_q_ma", "speed_mrad_s", "torque_unm"})
+            saved = json.loads((output / "capture.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["burst"]["count"], summary["count"])
+            # Telemetria de ângulos suspensa durante a rajada e restaurada no fim.
+            self.assertEqual(board.settings.telemetry_enabled, 1)
+            self.assertLessEqual(payload["capture"]["telemetry_samples"], 1)
+
     def test_cli_capture_synthetic_writes_report(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "cli"

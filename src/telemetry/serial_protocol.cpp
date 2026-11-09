@@ -243,6 +243,14 @@ SerialPacket encode_inductance(const MotorDiagnostic & diagnostic)
     return frame_message(MSG_INDUCTANCE, payload, sizeof(payload));
 }
 
+SerialPacket encode_burst(const BurstTelemetry & burst)
+{
+    BurstTelemetry message = burst;
+    uint8_t payload[BYTES_LENGTH_BURST_TELEMETRY]{};
+    EncodeBurstTelemetry(&message, payload);
+    return frame_message(MSG_BURST, payload, sizeof(payload));
+}
+
 SerialPacket encode_balance(const ControlFrame & frame)
 {
     BalanceTelemetry message{};

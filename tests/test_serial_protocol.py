@@ -14,13 +14,14 @@ from unittest.mock import patch
 
 from pendulum_bench import parse_telemetry
 from pendulum_bench.control import (
-    parse_control, parse_motor, parse_motor_diagnostic, motor_diagnostic_text,
+    parse_burst, parse_control, parse_motor, parse_motor_diagnostic, motor_diagnostic_text,
     parse_motor_drive, motor_drive_text,
 )
 from pendulum_bench.control import parse_current_sense, parse_inductance, inductance_text
 from pendulum_bench.diagnostics import parse_encoder_status, parse_system_diagnostic, system_diagnostic_text
 from pendulum_bench.protocol import FrameDecoder, MSG_TELEMETRY, TELEMETRY, MOTOR_DIAGNOSTIC, MOTOR_DRIVE, frame_message
 from pendulum_bench.protocol import CURRENT_SENSE, INDUCTANCE, COMMAND, SET_COMMAND, MSG_COMMAND
+from pendulum_bench.protocol import BURST, MSG_BURST
 from serial_fixtures import read_serial
 from pendulum_bench.serial_io import read_events
 from pendulum_bench.settings import BenchSettings, parse_snapshot, settings_command
@@ -264,6 +265,19 @@ class BinaryProtocolTests(unittest.TestCase):
         self.assertEqual(messages.get_nowait(), ("inductance", pulse))
         self.assertTrue(pending.empty())
 
+    def test_burst_telemetry_round_trip_and_size_validation(self):
+        _, frames = self.emitted_frames()
+        kind, payload = frames[-1]
+        self.assertEqual((kind, len(payload)), (MSG_BURST, BURST.size))
+        self.assertEqual(BURST.size, 18)
+        burst = parse_burst(payload)
+        self.assertEqual((burst.sequence, burst.time_us, burst.current_q_ma,
+                          burst.speed_mrad_s, burst.torque_unm), (7, 123456, 250, 50000, 75000))
+        for malformed in (payload[:-1], payload + b"\x00"):
+            with self.assertRaises(StructError):
+                BURST.unpack(malformed)
+            self.assertIsNone(parse_burst(malformed))
+
     def test_raw_capture_preserves_panic_text_and_corrupt_bytes_before_decoding(self):
         wire, _ = self.emitted_frames()
         received = b"Guru Meditation Error: Core 0 panic\n\x00\xff\x00" + wire
@@ -275,9 +289,11 @@ class BinaryProtocolTests(unittest.TestCase):
         raw_log = BytesIO()
         events = list(read_events(connection, stop, raw_log=raw_log))
         self.assertEqual(raw_log.getvalue(), received)
-        self.assertEqual(parse_system_diagnostic(FrameDecoder().feed(wire)[7][1]), events[-3])
-        self.assertEqual(parse_current_sense(FrameDecoder().feed(wire)[8][1]), events[-2])
-        self.assertEqual(parse_inductance(FrameDecoder().feed(wire)[9][1]), events[-1])
+        frames = FrameDecoder().feed(wire)
+        self.assertEqual(parse_system_diagnostic(frames[7][1]), events[-4])
+        self.assertEqual(parse_current_sense(frames[8][1]), events[-3])
+        self.assertEqual(parse_inductance(frames[9][1]), events[-2])
+        self.assertEqual(parse_burst(frames[10][1]), events[-1])
 
     def test_python_commands_decode_in_c_and_return_matching_snapshot(self):
         wanted = replace(

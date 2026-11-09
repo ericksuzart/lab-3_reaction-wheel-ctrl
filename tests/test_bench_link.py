@@ -34,6 +34,7 @@ static QueueHandle_t settings_replies = reinterpret_cast<void *>(1);
 static QueueHandle_t control_frames = reinterpret_cast<void *>(2);
 static QueueHandle_t telemetry_frames = reinterpret_cast<void *>(3);
 static QueueHandle_t latest_samples = reinterpret_cast<void *>(4);
+static QueueHandle_t burst_frames = reinterpret_cast<void *>(6);
 static QueueHandle_t control_commands = reinterpret_cast<void *>(5);
 static std::atomic<int64_t> last_heartbeat_us{0};
 static std::atomic<bool> stop_requested{false}, bench_tx_pending{false};

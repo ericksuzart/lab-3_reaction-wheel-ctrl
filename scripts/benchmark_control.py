@@ -26,6 +26,10 @@ Uso na bancada (nunca rode com a GUI aberta; feche outros monitores seriais):
     python3 -m scripts.benchmark_control capture --synthetic --scenario idle \
         --duration 2 --output .cache/bench_control/sintetico
 
+    # Rajada de 2 kHz por 2 s (espectros do acionamento); grava burst.csv
+    python3 -m scripts.benchmark_control capture --port /dev/ttyUSB0 \
+        --scenario spin --duration 2 --burst --output .cache/bench_control/burst
+
 Cenários: idle (roda parada), spin (giro em velocidade fixa), position
 (posição manual) e lqr (controle LQR ligado). O script envia DISABLE ao
 terminar. O CSV de amostras tem o mesmo schema do registro da GUI; o
@@ -51,7 +55,7 @@ import time
 
 from pendulum_bench.bench_metrics import comparison_table, markdown_tables, summarize_capture
 from pendulum_bench.control import (
-    ControlStatus, CurrentSenseDiagnostic, MotorDiagnostic, MotorDriveDiagnostic,
+    BurstSample, ControlStatus, CurrentSenseDiagnostic, MotorDiagnostic, MotorDriveDiagnostic,
 )
 from pendulum_bench.diagnostics import SystemDiagnostic
 from pendulum_bench.discovery import scan_ports
@@ -60,7 +64,8 @@ from pendulum_bench.protocol import (
     COMMAND, CONTROL, CURRENT_SENSE, DEFAULT_BAUD, FrameDecoder, MOTOR_COMMAND,
     MOTOR_DIAGNOSTIC, MOTOR_DRIVE, MSG_COMMAND, MSG_CONTROL, MSG_CURRENT_SENSE,
     MSG_MOTOR_DIAGNOSTIC, MSG_MOTOR_DRIVE, MSG_SETTINGS, MSG_SYSTEM_DIAGNOSTIC,
-    MSG_TELEMETRY, SET_COMMAND, SNAPSHOT, SYSTEM_DIAGNOSTIC, TELEMETRY, frame_message,
+    MSG_TELEMETRY, SET_COMMAND, SNAPSHOT, SYSTEM_DIAGNOSTIC, TELEMETRY, BURST, MSG_BURST,
+    frame_message,
 )
 from pendulum_bench.serial_io import open_serial
 from pendulum_bench.session import CONNECTION_CONNECTED, BenchSession
@@ -77,6 +82,9 @@ CONNECT_TIMEOUT_S = 15.0
 REQUEST_TIMEOUT_S = 6.0
 SCENARIOS = ("idle", "spin", "position", "lqr")
 CONTROL_COLUMNS = tuple(item.name for item in fields(ControlStatus))
+BURST_COLUMNS = tuple(item.name for item in fields(BurstSample))
+BURST_DURATION_S = 2.0
+BURST_SAMPLE_PERIOD_S = 1.0 / 2000.0
 STATE_FRAME_ATTRS = {
     "control": "control_status",
     "motor_drive": "motor_drive",
@@ -133,6 +141,39 @@ PRESETS = {
         {"label": "motor 1 ms / haste 2 ms",
          "settings": {"motor_period_us": 1000, "pendulum_period_us": 2000}},
     ),
+    # Candidatos do ensaio de taxa (simulação .cache/jitter/sim_control_rate.md):
+    # filtro da haste em 10 Hz (rate 10), aquisição 2 ms e controle em 500 Hz/1 kHz
+    # com os ganhos recalculados para cada período.
+    "candidatos": (
+        {"label": "A atual (NVS)", "settings": {}},
+        {"label": "B controle 500 Hz",
+         "settings": {"filter_order": 1, "pendulum_filter_cutoff_hz": 10,
+                      "pendulum_rate_cutoff_hz": 10, "motor_rate_cutoff_hz": 20,
+                      "control_period_us": 2000, "lqr_angle_gain_micro": -1394771,
+                      "lqr_pendulum_rate_gain_micro": -160224,
+                      "lqr_wheel_rate_gain_micro": -2197}},
+        {"label": "C controle 1 kHz",
+         "settings": {"filter_order": 1, "pendulum_filter_cutoff_hz": 10,
+                      "pendulum_rate_cutoff_hz": 10, "motor_rate_cutoff_hz": 20,
+                      "control_period_us": 1000, "lqr_angle_gain_micro": -1408139,
+                      "lqr_pendulum_rate_gain_micro": -161631,
+                      "lqr_wheel_rate_gain_micro": -2222}},
+        {"label": "D aquisição 2 ms + 500 Hz",
+         "settings": {"filter_order": 1, "pendulum_filter_cutoff_hz": 10,
+                      "pendulum_rate_cutoff_hz": 10, "motor_rate_cutoff_hz": 20,
+                      "motor_period_us": 2000, "pendulum_period_us": 2000,
+                      "control_period_us": 2000, "lqr_angle_gain_micro": -1394771,
+                      "lqr_pendulum_rate_gain_micro": -160224,
+                      "lqr_wheel_rate_gain_micro": -2197}},
+        {"label": "E aquisição 2 ms + 1 kHz",
+         "settings": {"filter_order": 1, "pendulum_filter_cutoff_hz": 10,
+                      "pendulum_rate_cutoff_hz": 10, "motor_rate_cutoff_hz": 20,
+                      "motor_period_us": 2000, "pendulum_period_us": 2000,
+                      "oversampling": 2, "control_period_us": 1000,
+                      "lqr_angle_gain_micro": -1408139,
+                      "lqr_pendulum_rate_gain_micro": -161631,
+                      "lqr_wheel_rate_gain_micro": -2222}},
+    ),
     "rate-cutoffs": (
         {"label": "roda 10 / haste 5 Hz",
          "settings": {"motor_rate_cutoff_hz": 10, "pendulum_rate_cutoff_hz": 5}},
@@ -159,10 +200,12 @@ class Capture:
     motor_diagnostic: list = field(default_factory=list)
     current_sense: list = field(default_factory=list)
     system_diagnostic: list = field(default_factory=list)
+    burst: list = field(default_factory=list)
     dropped_samples: int = 0
 
     def absorb(self, state):
         self.samples.extend(record.sample for record in state.samples)
+        self.burst.extend(state.burst_samples)
         for kind, attribute in STATE_FRAME_ATTRS.items():
             value = getattr(state, attribute)
             if value is None:
@@ -247,6 +290,9 @@ class SyntheticBoard:
         self._pendulum_missed = 0
         self._motor_missed = 0
         self._control_missed = 0
+        self._burst_until_us = 0
+        self._burst_sequence = 0
+        self._next_burst_us = 0
 
     @property
     def in_waiting(self):
@@ -281,9 +327,16 @@ class SyntheticBoard:
 
     def _generate_frames(self):
         now_us = self._now_us()
-        while self._next_telemetry_us <= now_us:
-            self._emit_telemetry(self._next_telemetry_us)
-            self._next_telemetry_us += max(1, self.settings.telemetry_period_ms) * 1000
+        if self.settings.telemetry_enabled:
+            while self._next_telemetry_us <= now_us:
+                self._emit_telemetry(self._next_telemetry_us)
+                self._next_telemetry_us += max(1, self.settings.telemetry_period_ms) * 1000
+        if now_us < self._burst_until_us:
+            if self._next_burst_us < now_us - 1_000_000:
+                self._next_burst_us = now_us
+            while self._next_burst_us <= now_us and self._next_burst_us < self._burst_until_us:
+                self._emit_burst(self._next_burst_us)
+                self._next_burst_us += round(BURST_SAMPLE_PERIOD_S * 1e6)
         schedules = (
             ("control", 50_000), ("motor_drive", 50_000),
             ("motor_diagnostic", 1_000_000), ("current_sense", 1_000_000),
@@ -448,6 +501,16 @@ class SyntheticBoard:
         self._buffer.extend(frame_message(
             MSG_CURRENT_SENSE, CURRENT_SENSE.pack(*astuple(diagnostic))))
 
+    def _emit_burst(self, time_us):
+        self._burst_sequence += 1
+        current_q_ma = round(max(-32767.0, min(32767.0,
+            self._current_q_ma + self._random.gauss(0.0, self._current_noise_ma))))
+        speed_mrad_s = round(max(-32767.0, min(32767.0, self._wheel_speed_rad_s * 1000)))
+        torque_unm = round(max(-32767.0, min(32767.0, 125.737 * current_q_ma)))
+        self._buffer.extend(frame_message(MSG_BURST, BURST.pack(
+            self._burst_sequence, time_us & 0xFFFFFFFF,
+            current_q_ma, speed_mrad_s, torque_unm)))
+
     def _emit_system_diagnostic(self, time_us):
         diagnostic = SystemDiagnostic(
             time_us=time_us,
@@ -506,6 +569,11 @@ class SyntheticBoard:
         elif action == "SPIN":
             self._motion_mode = 2
             self._motion_speed_mrad_s = 5000
+        elif action == "BURST":
+            # Mesma janela de 2 s do firmware, amostras a 2 kHz.
+            self._burst_until_us = self._now_us() + round(BURST_DURATION_S * 1e6)
+            self._burst_sequence = 0
+            self._next_burst_us = self._now_us()
         self._reply(action, request_id)
 
     def _reply(self, action, request_id, status=0):
@@ -645,6 +713,15 @@ def _send(session, action, motor=None):
     return {"action": action, "status": outcome.status, "message": outcome.message}
 
 
+def _set_settings(session, settings):
+    """Envia SET e espera a confirmação; devolve os ajustes ativos da placa."""
+    session.send_request("SET", settings)
+    outcome = _wait_request(session)
+    if outcome.status != "OK":
+        raise RuntimeError(f"SET recusado pela placa: {outcome.message}")
+    return session.state.active_settings
+
+
 def _apply_overrides(session, overrides):
     base = session.state.active_settings
     if base is None:
@@ -727,9 +804,11 @@ def _stop_motor(session):
         pass
 
 
-def _warnings(capture, metrics, scenario):
+def _warnings(capture, metrics, scenario, burst=False):
     warnings = []
-    if not capture.samples:
+    if burst and not capture.burst:
+        warnings.append("Nenhum quadro da rajada recebido; confira o comando BURST e a serial.")
+    if not capture.samples and not burst:
         warnings.append("Nenhuma amostra de telemetria recebida; confira a serial e o modo de envio.")
     if scenario == "lqr" and not capture.control:
         warnings.append("Nenhum quadro de controle recebido; o controle pode não ter ligado.")
@@ -747,8 +826,27 @@ def _warnings(capture, metrics, scenario):
     return warnings
 
 
+def _burst_summary(capture):
+    """Contagem, lacunas de sequência, duração e taxa efetiva da rajada."""
+    frames = capture.burst
+    if not frames:
+        return None
+    sequences = [frame.sequence for frame in frames]
+    gaps = sum(max(0, later - earlier - 1) for earlier, later in zip(sequences, sequences[1:]))
+    duration_s = ((frames[-1].time_us - frames[0].time_us) % 2**32) / 1e6
+    rate_hz = (len(frames) - 1) / duration_s if duration_s > 0 else 0.0
+    return {
+        "count": len(frames),
+        "sequence_gaps": gaps,
+        "duration_s": round(duration_s, 4),
+        "effective_rate_hz": round(rate_hz, 1),
+        "first_sequence": sequences[0],
+        "last_sequence": sequences[-1],
+    }
+
+
 def _build_payload(*, label, scenario, synthetic, port, duration_s, settle_s, overrides,
-                   settings, actions, capture, stats_start, stats_end):
+                   settings, actions, capture, stats_start, stats_end, burst=False):
     metrics = summarize_capture(
         samples=capture.samples,
         controls=capture.control,
@@ -780,10 +878,12 @@ def _build_payload(*, label, scenario, synthetic, port, duration_s, settle_s, ov
             "motor_diagnostic_frames": len(capture.motor_diagnostic),
             "current_sense_frames": len(capture.current_sense),
             "system_diagnostic_frames": len(capture.system_diagnostic),
+            "burst_frames": len(capture.burst),
             "dropped_samples": capture.dropped_samples,
         },
+        "burst": _burst_summary(capture),
         "metrics": metrics,
-        "warnings": _warnings(capture, metrics, scenario),
+        "warnings": _warnings(capture, metrics, scenario, burst),
     }
 
 
@@ -801,13 +901,16 @@ def _write_capture(output_dir, payload, capture):
                (astuple(sample) for sample in capture.samples))
     _write_csv(output_dir / "control.csv", CONTROL_COLUMNS,
                (astuple(control) for control in capture.control))
+    if capture.burst:
+        _write_csv(output_dir / "burst.csv", BURST_COLUMNS,
+                   (astuple(sample) for sample in capture.burst))
     (output_dir / "capture.json").write_text(
         json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 def run_capture(*, label, scenario, duration_s, settle_s=0.5, overrides=None, port=None,
                 baud=DEFAULT_BAUD, synthetic=False, output_dir=None, speed_rad_s=20.0,
-                position_rad=0.5, board=None):
+                position_rad=0.5, board=None, burst=False):
     """Executa um cenário, captura a janela e grava CSV/JSON com as métricas."""
     _validate_run_args(duration_s, settle_s, speed_rad_s, position_rad, scenario)
     overrides = dict(overrides or {})
@@ -815,9 +918,17 @@ def run_capture(*, label, scenario, duration_s, settle_s=0.5, overrides=None, po
     session, board = _connect(port, baud, synthetic, board)
     capture = None
     payload = None
+    burst_settings = None
     try:
         settings = _apply_overrides(session, overrides)
+        if burst:
+            # A rajada ocupa o enlace; suspender a telemetria de ângulos evita
+            # competir com os quadros de 2 kHz. Restaurada no finally.
+            burst_settings = settings
+            settings = _set_settings(session, replace(settings, telemetry_enabled=0))
         actions = _run_scenario(session, scenario, settings, speed_rad_s, position_rad)
+        if burst:
+            actions.append(_send(session, "BURST"))
         _drain(session, settle_s)
         stats_start = session.poll().stats
         capture = _capture_window(session, duration_s)
@@ -827,9 +938,14 @@ def run_capture(*, label, scenario, duration_s, settle_s=0.5, overrides=None, po
             port="sintetica" if synthetic else session.state.port,
             duration_s=duration_s, settle_s=settle_s, overrides=overrides,
             settings=settings, actions=actions, capture=capture,
-            stats_start=stats_start, stats_end=stats_end,
+            stats_start=stats_start, stats_end=stats_end, burst=burst,
         )
     finally:
+        if burst_settings is not None:
+            try:
+                _set_settings(session, burst_settings)
+            except (OSError, RuntimeError, ValueError):
+                pass
         _stop_motor(session)
         session.close()
     if output_dir is not None:
@@ -983,6 +1099,8 @@ def main(argv=None):
     _add_common_arguments(capture_parser)
     capture_parser.add_argument("--set", action="append", default=[], metavar="CAMPO=VALOR",
                                 help="Ajuste aplicado com SET antes do cenário; repita por campo")
+    capture_parser.add_argument("--burst", action="store_true",
+                                help="Dispara a rajada de 2 kHz por 2 s e grava burst.csv")
     compare_parser = subparsers.add_parser(
         "compare", help="Compara configurações e emite tabela JSON/Markdown")
     _add_common_arguments(compare_parser)
@@ -1005,7 +1123,7 @@ def main(argv=None):
                 label=args.scenario, scenario=args.scenario, duration_s=args.duration,
                 settle_s=args.settle, overrides=overrides, port=args.port, baud=args.baud,
                 synthetic=args.synthetic, output_dir=output, speed_rad_s=args.speed,
-                position_rad=args.position,
+                position_rad=args.position, burst=args.burst,
             )
             print(json.dumps(payload, indent=2, ensure_ascii=False))
             print(f"captura gravada em {output}", file=sys.stderr)

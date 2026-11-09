@@ -13,6 +13,7 @@ MSG_CURRENT_SENSE = 10
 MSG_INDUCTANCE = 11
 MSG_MOTION = 12
 MSG_BALANCE = 13
+MSG_BURST = 14
 MOTOR_COMMAND = Struct("<IBB8i")
 MOTION = Struct("<QB11i")
 
@@ -59,6 +60,9 @@ SYSTEM_DIAGNOSTIC = Struct("<QBBB5I4H")
 CURRENT_SENSE = Struct("<QB4h")
 INDUCTANCE = Struct("<Q4BH4i")
 BALANCE = Struct("<Q4iBBi")
+# Rajada de 2 s: sequência, instante, corrente de quadratura, velocidade e torque.
+# Velocidade e torque em 32 bits: os tetos da bancada não cabem em 16 bits.
+BURST = Struct("<IIhii")
 MAX_CHUNK = 382
 
 

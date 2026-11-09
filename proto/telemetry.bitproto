@@ -16,6 +16,7 @@ const MSG_CURRENT_SENSE = 10; // Tensões ADC e offsets da corrente.
 const MSG_INDUCTANCE = 11; // Contexto do último pulso e motivo da rejeição.
 const MSG_MOTION = 12; // Modo manual, referências e resposta do motor.
 const MSG_BALANCE = 13; // Referência adaptativa, momento e persistência.
+const MSG_BURST = 14; // Rajada de alta taxa (2 kHz) para espectros do motor.
 
 message I2cReading {
     uint64 time_us = 1;
@@ -216,8 +217,20 @@ message WireInductanceDiagnostic {
     uint8 attempts = 4;
     uint8 batches = 5;
     uint16 delay_us = 6;
-    int32 pulse_us = 7; // PWM confirmado até o centro da aquisição da fase usada.
+    int32 pulse_us = 7; // PWM confirmado até a conclusão do frame do ADC da fase usada.
     int32 baseline_ua = 8;
     int32 response_ua = 9;
     int32 ratio_ppm = 10; // R * delta_I / V, em milionésimos.
+}
+
+// Rajada de 2 s enviada por tick do FOC após o comando BURST (18 B).
+// Velocidade e torque em 32 bits porque os tetos da bancada (até 100 rad/s e
+// 75 mN.m) não caberiam em 16 bits; o torque é o alvo comandado, e a corrente
+// de quadratura medida é que mostra a rampa aplicada.
+message BurstTelemetry {
+    uint32 sequence = 1;
+    uint32 time_us = 2;
+    int16 current_q_ma = 3;
+    int32 speed_mrad_s = 4;
+    int32 torque_unm = 5;
 }

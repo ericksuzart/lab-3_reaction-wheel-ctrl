@@ -22,6 +22,7 @@ from typing import Mapping
 from .telemetry import CSV_COLUMNS, StreamStats, TelemetrySample
 from .control import (
     BalanceStatus,
+    BurstSample,
     ControlStatus,
     CurrentSenseDiagnostic,
     InductanceDiagnostic,
@@ -124,6 +125,9 @@ class BenchState:
     motor_drive: MotorDriveDiagnostic | None = None
     current_sense: CurrentSenseDiagnostic | None = None
     inductance: InductanceDiagnostic | None = None
+    # Amostras da rajada de alta taxa recebidas desde o último poll (vazio fora
+    # de uma rajada; a GUI ignora, o harness de benchmark grava).
+    burst_samples: tuple[BurstSample, ...] = ()
     system_diagnostic: SystemDiagnostic | None = None
     motor_encoder_diagnostic: EncoderDiagnostic | None = None
     pendulum_encoder_diagnostic: EncoderDiagnostic | None = None
@@ -168,6 +172,7 @@ def _cleared_runtime(state: BenchState) -> BenchState:
         motor_drive=None,
         current_sense=None,
         inductance=None,
+        burst_samples=(),
         system_diagnostic=None,
         motor_encoder_diagnostic=None,
         pendulum_encoder_diagnostic=None,
@@ -363,10 +368,12 @@ class BenchSession:
             self._samples.clear()
             dropped_samples = self._dropped_samples
         new_samples = []
+        new_bursts = []
         state = self._state
         for event in merge(events, samples, key=lambda item: item.sequence):
-            state = self._apply_event(state, event, new_samples)
-        state = replace(state, samples=tuple(new_samples), dropped_samples=dropped_samples)
+            state = self._apply_event(state, event, new_samples, new_bursts)
+        state = replace(state, samples=tuple(new_samples), burst_samples=tuple(new_bursts),
+                        dropped_samples=dropped_samples)
         state = self._apply_timeout(state, now_s)
         if self._auto_get and state.connection == CONNECTION_CONNECTED:
             self._auto_get = False
@@ -476,8 +483,12 @@ class BenchSession:
                 self._dropped_samples += 1
             self._samples.append(_Event(next(self._sequence), time_s, "sample", (sample, stats)))
 
-    def _apply_event(self, state: BenchState, event: _Event, new_samples: list) -> BenchState:
+    def _apply_event(self, state: BenchState, event: _Event, new_samples: list,
+                     new_bursts: list) -> BenchState:
         kind, value, time_s = event.kind, event.value, event.time_s
+        if kind == "burst":
+            new_bursts.append(value)
+            return state
         if kind == "search":
             return replace(state, connection=CONNECTION_SEARCHING, search_message=str(value))
         if kind == "ports":
@@ -817,6 +828,8 @@ class BenchSession:
             self._publish("motion", event, now_s)
         elif isinstance(event, InductanceDiagnostic):
             self._publish("inductance", event, now_s)
+        elif isinstance(event, BurstSample):
+            self._publish("burst", event, now_s)
         elif isinstance(event, CurrentSenseDiagnostic):
             self._publish("current_sense", event, now_s)
         elif isinstance(event, SystemDiagnostic):

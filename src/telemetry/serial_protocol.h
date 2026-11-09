@@ -20,3 +20,4 @@ SerialPacket encode_motor_drive(const MotorDriveDiagnostic & diagnostic);
 SerialPacket encode_system_diagnostic(WireSystemDiagnostic diagnostic);
 SerialPacket encode_current_sense(const MotorDiagnostic & diagnostic);
 SerialPacket encode_inductance(const MotorDiagnostic & diagnostic);
+SerialPacket encode_burst(const BurstTelemetry & burst);

@@ -7,7 +7,7 @@ from .protocol import COMMAND, SET_COMMAND, MSG_COMMAND, SNAPSHOT, frame_message
 
 
 ACTIONS = ("GET", "SET", "SAVE", "STATUS", "ENABLE", "DISABLE", "CALIBRATE", "HEARTBEAT",
-           "MEASURE_RL", "MEASURE_KV", "TEST_DRIVE", "ARM", "SPIN", "MOTOR")
+           "MEASURE_RL", "MEASURE_KV", "TEST_DRIVE", "ARM", "SPIN", "MOTOR", "BURST")
 
 
 @dataclass(frozen=True)
