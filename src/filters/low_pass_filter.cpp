@@ -146,23 +146,26 @@ bool LowPassFilter::design_iir(uint32_t order, double normalized_cutoff)
     if (order % 2 != 0)
     {
         Section & section = sections_[section_count_++];
-        section.b0 = k / (1.0 + k);
+        const double b0 = k / (1.0 + k);
+        section.b0 = static_cast<float>(b0);
         section.b1 = section.b0;
-        section.a1 = (k - 1.0) / (k + 1.0);
+        section.a1 = static_cast<float>((k - 1.0) / (k + 1.0));
     }
 
     // Seções de 2ª ordem em ordem crescente de amortecimento; a ordem das
     // seções não altera a resposta da cascata, só a numeração documentada.
+    // O projeto fica em double e só os coeficientes finais são convertidos.
     for (uint32_t pair = 0; pair < order / 2; ++pair)
     {
         Section & section = sections_[section_count_++];
         const double damping = butterworth_damping(pair, order);
         const double denominator = 1.0 + damping * k + k * k;
-        section.b0 = k * k / denominator;
-        section.b1 = 2.0 * section.b0;
+        const double b0 = k * k / denominator;
+        section.b0 = static_cast<float>(b0);
+        section.b1 = static_cast<float>(2.0 * b0);
         section.b2 = section.b0;
-        section.a1 = 2.0 * (k * k - 1.0) / denominator;
-        section.a2 = (1.0 - damping * k + k * k) / denominator;
+        section.a1 = static_cast<float>(2.0 * (k * k - 1.0) / denominator);
+        section.a2 = static_cast<float>((1.0 - damping * k + k * k) / denominator);
     }
     return true;
 }
@@ -192,10 +195,11 @@ bool LowPassFilter::design_fir(uint32_t order, double normalized_cutoff)
     double coefficient_sum = 0.0;
     for (uint32_t index = 0; index < tap_count_; ++index)
     {
-        coefficients_[index] = fir_weight(index, order, design_cutoff);
+        coefficients_[index] = static_cast<float>(fir_weight(index, order, design_cutoff));
         coefficient_sum += coefficients_[index];
     }
-    for (uint32_t index = 0; index < tap_count_; ++index) coefficients_[index] /= coefficient_sum;
+    for (uint32_t index = 0; index < tap_count_; ++index)
+        coefficients_[index] = static_cast<float>(coefficients_[index] / coefficient_sum);
     return true;
 }
 
@@ -203,16 +207,16 @@ void LowPassFilter::reset()
 {
     initialized_ = false;
     history_index_ = 0;
-    last_output_ = 0.0;
-    history_.fill(0.0);
+    last_output_ = 0.0F;
+    history_.fill(0.0F);
     for (Section & section : sections_)
     {
-        section.state_1 = 0.0;
-        section.state_2 = 0.0;
+        section.state_1 = 0.0F;
+        section.state_2 = 0.0F;
     }
 }
 
-void LowPassFilter::prime(double value)
+void LowPassFilter::prime(float value)
 {
     history_.fill(value);
     // Estado de repouso de cada seção ativa para entrada constante. Como todas
@@ -220,15 +224,17 @@ void LowPassFilter::prime(double value)
     for (uint32_t index = 0; index < section_count_; ++index)
     {
         Section & section = sections_[index];
-        section.state_1 = value * (1.0 - section.b0);
+        section.state_1 = value * (1.0F - section.b0);
         section.state_2 = value * (section.b2 - section.a2);
     }
     initialized_ = true;
     last_output_ = value;
 }
 
-double LowPassFilter::process(double value)
+float LowPassFilter::process(float value)
 {
+    // Todo o processamento é float: no ESP32, double cai em soft-float e uma
+    // seção IIR custaria centenas de instruções por amostra.
     if (!std::isfinite(value))
         return last_output_;
     if (!configured_)
@@ -242,7 +248,7 @@ double LowPassFilter::process(double value)
         return value;
     }
 
-    double output = value;
+    float output = value;
     bool finite_state = true;
     if (type_ == FilterType::IIR)
     {
@@ -250,7 +256,7 @@ double LowPassFilter::process(double value)
         for (uint32_t index = 0; index < section_count_; ++index)
         {
             Section & section = sections_[index];
-            const double input = output;
+            const float input = output;
             output = section.b0 * input + section.state_1;
             section.state_1 = section.b1 * input - section.a1 * output + section.state_2;
             section.state_2 = section.b2 * input - section.a2 * output;
@@ -261,7 +267,7 @@ double LowPassFilter::process(double value)
     else
     {
         history_[history_index_] = value;
-        output = 0.0;
+        output = 0.0F;
         uint32_t history_position = history_index_;
         for (uint32_t index = 0; index < tap_count_; ++index)
         {

@@ -5,6 +5,7 @@
 #include <limits>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "filters/low_pass_filter.h"
@@ -13,7 +14,13 @@ namespace
 {
 constexpr uint32_t measurement_block_samples = 20000;
 
-std::complex<double> measure_response(LowPassFilter filter, double normalized_frequency)
+// O filtro armazena e processa em float. As tolerâncias de resposta foram
+// medidas no erro real contra a curva analítica: abaixo de 3,5e-7 nos cortes
+// usuais e até 2,4e-3 em fc/fs=0,001, onde os polos de ordem alta ficam a
+// ~1e-3 do círculo unitário e o ganho DC de cada seção depende de 1+a1+a2.
+std::complex<double> measure_response(LowPassFilter filter,
+                                      double normalized_frequency,
+                                      double settling_tolerance)
 {
     // Blocos de 20000 amostras dão ciclos inteiros nas frequências usadas
     // abaixo, evitando vazamento espectral. O transiente é descartado por
@@ -22,7 +29,6 @@ std::complex<double> measure_response(LowPassFilter filter, double normalized_fr
     // fica a ~1e-3 do círculo unitário e leva dezenas de milhares de amostras
     // para decair.
     constexpr uint32_t maximum_blocks = 8;
-    constexpr double convergence_tolerance = 1e-10;
     std::complex<double> previous{};
     for (uint32_t block = 0; block < maximum_blocks; ++block)
     {
@@ -31,12 +37,13 @@ std::complex<double> measure_response(LowPassFilter filter, double normalized_fr
         {
             const uint32_t index = block * measurement_block_samples + offset;
             const double phase = 2.0 * M_PI * normalized_frequency * index;
-            const double output = filter.process(std::cos(phase));
+            const float output = filter.process(static_cast<float>(std::cos(phase)));
             assert(std::isfinite(output));
-            response += output * std::complex<double>(std::cos(phase), -std::sin(phase));
+            response +=
+              static_cast<double>(output) * std::complex<double>(std::cos(phase), -std::sin(phase));
         }
         response *= 2.0 / static_cast<double>(measurement_block_samples);
-        if (block > 0 && std::abs(response - previous) < convergence_tolerance)
+        if (block > 0 && std::abs(response - previous) < settling_tolerance)
             return response;
         previous = response;
     }
@@ -50,8 +57,15 @@ void test_iir_frequency_response()
     {
         double cutoff_hz;
         uint32_t period_us;
+        // Tolerância da resposta medida com o filtro em float.
+        double response_tolerance;
+        // Piso de convergência do settling adaptativo. Em fc/fs=0,001 o ruído
+        // de arredondamento entre blocos fica em ~1e-5 e nunca chega a 1e-7.
+        double settling_tolerance;
     };
-    constexpr Parameters cases[] = {{1.0, 1000}, {20.0, 5000}, {45.0, 10000}};
+    constexpr Parameters cases[] = {{1.0, 1000, 5e-3, 1e-4},
+                                    {20.0, 5000, 2e-6, 1e-7},
+                                    {45.0, 10000, 2e-6, 1e-7}};
     for (uint32_t order = 1; order <= LowPassFilter::maximum_iir_order; ++order)
     {
         for (const auto & parameters : cases)
@@ -62,12 +76,16 @@ void test_iir_frequency_response()
             const double cutoff = parameters.cutoff_hz * parameters.period_us / 1e6;
             // Butterworth de ordem N: |H|²=1/(1+(tan(pi*f)/tan(pi*fc))^(2N)).
             // O prewarping do projeto coloca -3 dB exatamente no corte pedido.
-            assert(std::abs(std::abs(measure_response(filter, cutoff)) - M_SQRT1_2) < 1e-8);
+            assert(std::abs(std::abs(measure_response(filter, cutoff,
+                                                      parameters.settling_tolerance)) -
+                            M_SQRT1_2) < parameters.response_tolerance);
             for (const double frequency : {cutoff / 2.0, (cutoff + 0.5) / 2.0})
             {
                 const double ratio = std::tan(M_PI * frequency) / std::tan(M_PI * cutoff);
                 const double expected = 1.0 / std::sqrt(1.0 + std::pow(ratio, 2.0 * order));
-                assert(std::abs(std::abs(measure_response(filter, frequency)) - expected) < 1e-8);
+                assert(std::abs(std::abs(measure_response(filter, frequency,
+                                                          parameters.settling_tolerance)) -
+                                expected) < parameters.response_tolerance);
             }
         }
     }
@@ -96,7 +114,7 @@ void test_book_example_response()
         const auto expected =
           std::abs((b0 + b1 * unit_delay + b2 * unit_delay * unit_delay) /
                    (1.0 + a1 * unit_delay + a2 * unit_delay * unit_delay));
-        const double measured = std::abs(measure_response(filter, frequency));
+        const double measured = std::abs(measure_response(filter, frequency, 1e-7));
         assert(std::abs(measured - expected) < tolerance);
     }
 }
@@ -120,15 +138,16 @@ void test_fir_cutoff_and_linear_phase()
     {
         LowPassFilter filter;
         assert(filter.configure(FilterType::FIR, parameters.order, parameters.cutoff * 1000, 1000));
-        const auto response = measure_response(filter, parameters.cutoff);
-        assert(std::abs(std::abs(response) - M_SQRT1_2) < 1e-8);
+        const auto response = measure_response(filter, parameters.cutoff, 1e-9);
+        assert(std::abs(std::abs(response) - M_SQRT1_2) < 5e-7);
         // Simetria dos coeficientes implica atraso order/2, inclusive meio
-        // período para ordens ímpares. Retirar essa fase deixa resposta real.
+        // período para ordens ímpares. Retirar essa fase deixa resposta real;
+        // o resíduo medido em float ficou abaixo de 7e-8.
         const auto delay_correction = std::polar(1.0, M_PI * parameters.cutoff * parameters.order);
         const auto corrected = response * delay_correction;
-        assert(std::abs(corrected.imag()) < 1e-8);
-        assert(std::abs(corrected.real() - M_SQRT1_2) < 1e-8);
-        assert(std::abs(measure_response(filter, (parameters.cutoff + 0.5) / 2.0)) <
+        assert(std::abs(corrected.imag()) < 2e-7);
+        assert(std::abs(corrected.real() - M_SQRT1_2) < 5e-7);
+        assert(std::abs(measure_response(filter, (parameters.cutoff + 0.5) / 2.0, 1e-9)) <
                M_SQRT1_2);
 
         filter.reset();
@@ -136,8 +155,10 @@ void test_fir_cutoff_and_linear_phase()
         std::vector<double> impulse;
         for (uint32_t index = 0; index <= parameters.order; ++index)
             impulse.push_back(filter.process(index == 0 ? 1.0 : 0.0));
+        // Os coeficientes simétricos ficam idênticos após a conversão para
+        // float; a margem cobre arredondamento de algumas unidades de epsilon.
         for (uint32_t index = 0; index <= parameters.order; ++index)
-            assert(std::abs(impulse[index] - impulse[parameters.order - index]) < 1e-12);
+            assert(std::abs(impulse[index] - impulse[parameters.order - index]) < 5e-7);
         for (uint32_t index = 0; index < 10; ++index) assert(filter.process(0.0) == 0.0);
     }
 }
@@ -188,17 +209,19 @@ void test_dc_reset_and_invalid_samples()
             LowPassFilter filter;
             assert(filter.configure(type, order, 100.0, 1000));
             assert(filter.process(73.25) == 73.25);
+            // Em float o repouso de DC acumula alguns ulps em 73,25 (~9e-6 por
+            // operação); o pior erro medido nas ordens 1..10 foi 3,8e-5.
             for (int index = 0; index < 1000; ++index)
-                assert(std::abs(filter.process(73.25) - 73.25) < 1e-10);
+                assert(std::abs(filter.process(73.25) - 73.25) < 5e-4);
             LowPassFilter uninterrupted = filter;
             const double previous = filter.process(std::numeric_limits<double>::quiet_NaN());
-            assert(std::abs(previous - 73.25) < 1e-10);
+            assert(std::abs(previous - 73.25) < 5e-4);
             assert(filter.process(std::numeric_limits<double>::infinity()) == previous);
             assert(filter.process(12.0) == uninterrupted.process(12.0));
             filter.reset();
             assert(filter.process(-42.75) == -42.75);
             for (int index = 0; index < 100; ++index)
-                assert(std::abs(filter.process(-42.75) + 42.75) < 1e-10);
+                assert(std::abs(filter.process(-42.75) + 42.75) < 5e-4);
         }
     }
 }
@@ -246,6 +269,8 @@ void test_unconfigured_filter()
 {
     static_assert(std::is_trivially_copyable<LowPassFilter>::value,
                   "O driver prepara e troca configurações por cópia sem alocação");
+    static_assert(std::is_same<decltype(std::declval<LowPassFilter &>().process(0.0F)), float>::value,
+                  "O caminho quente do filtro usa float, sem soft-float de double");
     LowPassFilter filter;
     assert(filter.process(std::numeric_limits<double>::quiet_NaN()) == 0.0);
     assert(filter.process(4.5) == 4.5);

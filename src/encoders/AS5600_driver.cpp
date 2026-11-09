@@ -427,6 +427,8 @@ float AS5600_driver::adjust_angle(float angle_rad) const
 
 float AS5600_driver::filter_angle(float angle_rad, int64_t time_us)
 {
+    // Caminho todo em float: filtro, desembrulho e wrap. No ESP32 não há FPU de
+    // double, e as versões double custavam centenas de instruções por amostra.
     const uint32_t period_us = is_motor ? settings.motor_period_us : settings.pendulum_period_us;
     // Coeficientes discretos usam o período nominal. Não reutilizar histórico após lacuna.
     if (filter_initialized &&
