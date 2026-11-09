@@ -53,9 +53,10 @@ class Controller
                         bool & ready,
                         float & speed_rad_s,
                         uint32_t period_us,
-                        uint32_t cutoff_hz);
+                        float time_constant_s,
+                        float speed_scale);
     ControlFault check_limits() const;
-    void update_balance(int64_t now_us, double requested_nm, double limit_nm);
+    void update_balance(int64_t now_us, float requested_nm, float limit_nm);
     uint32_t balance_sensor_signature() const;
     float absolute_wheel_speed() const;
     void clear_balance_window();
@@ -79,4 +80,21 @@ class Controller
     double balance_reference_sum = 0;
     double balance_reference_time_sum = 0;
     float balance_previous_rms_rad_s = -1;
+    // Valores derivados de settings em apply_settings. O caminho quente do
+    // controlador (update/estimate_speed/update_balance) usa estes campos para
+    // não refazer divisões nem conversões double a cada tick (P4).
+    float pendulum_limit_rad = 0.0F;
+    float wheel_limit_rad_s = 0.0F;
+    float torque_limit_nm = 0.0F;
+    float pendulum_rate_time_constant_s = 0.0F;
+    float motor_rate_time_constant_s = 0.0F;
+    float pendulum_speed_scale = 0.0F;
+    float motor_speed_scale = 0.0F;
+    float balance_recovering_angle_rad = 0.0F;
+    float balance_max_reference_rad = 0.0F;
+    float balance_max_step_rate_rad_s = 0.0F;
+    float balance_ratio = 0.0F;
+    float balance_inverse_adaptation_s = 0.0F;
+    float balance_filter_time_constant_s = 0.0F;
+    float balance_validation_s = 0.0F;
 };

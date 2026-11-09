@@ -6,6 +6,27 @@
 
 #include "encoders/angle_math.h"
 
+namespace
+{
+constexpr float pi_f = static_cast<float>(M_PI);
+constexpr float full_turn_f = static_cast<float>(full_turn_rad);
+constexpr float pi_over_120_f = static_cast<float>(M_PI / 120.0);
+constexpr float pi_over_3600_f = static_cast<float>(M_PI / 3600.0);
+constexpr float microseconds_to_seconds = 1.0e-6F;
+
+// Os ângulos do encoder chegam normalizados em [0, 2π). A diferença com um
+// ajuste de ±2π substitui angle_difference(x, y), que usa remainder em double.
+float wrapped_difference(float angle_rad, float previous_angle_rad)
+{
+    const float difference = angle_rad - previous_angle_rad;
+    if (difference > pi_f)
+        return difference - full_turn_f;
+    if (difference < -pi_f)
+        return difference + full_turn_f;
+    return difference;
+}
+}  // namespace
+
 void Controller::apply_settings(const BenchSettings & requested)
 {
     settings = requested;
@@ -16,14 +37,44 @@ void Controller::apply_settings(const BenchSettings & requested)
     next_control_us = 0;
     balance_calibration = {};
     reset_balance_learning();
+
+    // Deriva em apply_settings o que antes era recalculado a cada tick.
+    pendulum_limit_rad = static_cast<float>(settings.pendulum_limit_mdeg * M_PI / 180000.0);
+    wheel_limit_rad_s = static_cast<float>(settings.wheel_limit_mrad_s) / 1000.0F;
+    torque_limit_nm = static_cast<float>(std::min(
+      settings.torque_limit_unm / 1000000.0,
+      settings.torque_constant_unm_a / 1000000.0 * settings.current_limit_ma / 1000.0));
+    pendulum_rate_time_constant_s =
+      1.0F / (2.0F * pi_f * static_cast<float>(settings.pendulum_rate_cutoff_hz));
+    motor_rate_time_constant_s =
+      1.0F / (2.0F * pi_f * static_cast<float>(settings.motor_rate_cutoff_hz));
+    pendulum_speed_scale = 1000000.0F / static_cast<float>(settings.pendulum_period_us);
+    motor_speed_scale = 1000000.0F / static_cast<float>(settings.motor_period_us);
+    balance_recovering_angle_rad = static_cast<float>(
+      std::min(static_cast<double>(M_PI / 36.0), settings.pendulum_limit_mdeg * M_PI / 360000.0));
+    balance_max_reference_rad = static_cast<float>(
+      std::min(static_cast<double>(settings.balance_max_offset_mdeg),
+               settings.pendulum_limit_mdeg * .25) * M_PI / 180000.0);
+    balance_max_step_rate_rad_s =
+      static_cast<float>(settings.balance_max_rate_mdeg_s * M_PI / 180000.0);
+    balance_ratio = settings.lqr_angle_gain_micro == 0
+                      ? 0.0F
+                      : static_cast<float>(settings.lqr_wheel_rate_gain_micro) /
+                          static_cast<float>(settings.lqr_angle_gain_micro);
+    const float adaptation_s = settings.balance_adaptation_time_ms / 1000.0F;
+    balance_inverse_adaptation_s = 1.0F / adaptation_s;
+    balance_filter_time_constant_s = adaptation_s / 5.0F;
+    balance_validation_s = std::max(60.0F, 3.0F * adaptation_s);
 }
 
 ControlFault Controller::check_samples(const EncoderSamples & samples, int64_t now_us) const
 {
+    // O laço de duas amostras já compila compacto em -O2 (sem memset/calls);
+    // mantê-lo preserva a ordem e a semântica originais.
     for (const AngleSample * sample : {&samples.pendulum, &samples.motor})
     {
         if (!sample->valid || !std::isfinite(sample->angle_rad) || sample->angle_rad < 0.0F ||
-            sample->angle_rad >= static_cast<float>(full_turn_rad))
+            sample->angle_rad >= full_turn_f)
             return ControlFault::INVALID_SAMPLE;
         if (sample->time_us <= 0 || sample->time_us > now_us ||
             now_us - sample->time_us > settings.sample_timeout_us)
@@ -41,7 +92,8 @@ bool Controller::estimate_speed(const AngleSample & sample,
                                 bool & ready,
                                 float & speed_rad_s,
                                 uint32_t period_us,
-                                uint32_t cutoff_hz)
+                                float time_constant_s,
+                                float speed_scale)
 {
     if (sample.time_us == previous.time_us)
         return true;  // FOC pode repetir a amostra; não derivar novamente.
@@ -53,17 +105,19 @@ bool Controller::estimate_speed(const AngleSample & sample,
     const int64_t elapsed_us = sample.time_us - previous.time_us;
     if (elapsed_us <= 0 || elapsed_us > period_us * 3 / 2)
         return false;
-    const float derivative_rad_s = static_cast<float>(
-      angle_difference(sample.angle_rad, previous.angle_rad) * 1000000.0 /
-      static_cast<double>(elapsed_us));
-    if (!std::isfinite(derivative_rad_s) || std::abs(derivative_rad_s) > 2000)
+    const float difference_rad = wrapped_difference(sample.angle_rad, previous.angle_rad);
+    // Caso comum (intervalo nominal): multiplica pelo recíproco pré-calculado.
+    // Fora dele, uma divisão float cobre o dt real (mais barata que a double).
+    const float derivative_rad_s =
+      elapsed_us == static_cast<int64_t>(period_us)
+        ? difference_rad * speed_scale
+        : difference_rad / (static_cast<float>(elapsed_us) * microseconds_to_seconds);
+    if (!std::isfinite(derivative_rad_s) || std::abs(derivative_rad_s) > 2000.0F)
         return false;
     // Um passo do AS5600 a cada 5 ms corresponde a 0,307 rad/s. Filtrar a
     // derivada reduz esse degrau sem atrasar o ângulo nem repetir a integração.
     // Passa-baixas de primeira ordem, com dt real e o corte do encoder.
-    const float dt_s = static_cast<float>(elapsed_us) / 1000000.0F;
-    const float time_constant_s = 1.0F / (2.0F * static_cast<float>(M_PI) *
-                                       static_cast<float>(cutoff_hz));
+    const float dt_s = static_cast<float>(elapsed_us) * microseconds_to_seconds;
     const float weight = dt_s / (time_constant_s + dt_s);
     speed_rad_s = ready ? speed_rad_s + weight * (derivative_rad_s - speed_rad_s)
                        : derivative_rad_s;
@@ -74,10 +128,9 @@ bool Controller::estimate_speed(const AngleSample & sample,
 
 ControlFault Controller::check_limits() const
 {
-    if (std::abs(state.pendulum_angle_rad) > settings.pendulum_limit_mdeg * M_PI / 180000.0)
+    if (std::abs(state.pendulum_angle_rad) > pendulum_limit_rad)
         return ControlFault::PENDULUM_LIMIT;
-    if (std::abs(state.wheel_speed_rad_s) >
-        static_cast<float>(settings.wheel_limit_mrad_s) / 1000.0F)
+    if (std::abs(state.wheel_speed_rad_s) > wheel_limit_rad_s)
         return ControlFault::WHEEL_LIMIT;
     return ControlFault::NONE;
 }
@@ -90,13 +143,15 @@ void Controller::update(const EncoderSamples & samples, int64_t now_us)
                                                         pendulum_ready,
                                                         state.pendulum_speed_rad_s,
                                                         settings.pendulum_period_us,
-                                                        settings.pendulum_rate_cutoff_hz) ||
+                                                        pendulum_rate_time_constant_s,
+                                                        pendulum_speed_scale) ||
                                         !estimate_speed(samples.motor,
                                                         previous_motor,
                                                         motor_ready,
                                                         state.wheel_speed_rad_s,
                                                         settings.motor_period_us,
-                                                        settings.motor_rate_cutoff_hz)))
+                                                        motor_rate_time_constant_s,
+                                                        motor_speed_scale)))
         fault = ControlFault::SAMPLE_TIMING;
 
     if (fault != ControlFault::NONE)
@@ -107,7 +162,7 @@ void Controller::update(const EncoderSamples & samples, int64_t now_us)
         return;
     }
 
-    state.pendulum_angle_rad = static_cast<float>(angle_difference(samples.pendulum.angle_rad, 0));
+    state.pendulum_angle_rad = wrapped_difference(samples.pendulum.angle_rad, 0.0F);
     state.ready = pendulum_ready && motor_ready;
     if (!state.enabled)
         return;
@@ -120,16 +175,17 @@ void Controller::update(const EncoderSamples & samples, int64_t now_us)
     if (now_us < next_control_us)
         return;
     next_control_us = now_us + settings.control_period_us;
-    const double torque_nm =
-      -(settings.lqr_angle_gain_micro * static_cast<double>(state.pendulum_angle_rad - state.balance_reference_rad) +
-        settings.lqr_pendulum_rate_gain_micro * static_cast<double>(state.pendulum_speed_rad_s) +
-        settings.lqr_wheel_rate_gain_micro * static_cast<double>(state.wheel_speed_rad_s)) /
-      1000000.0;
-    const double limit_nm =
-      std::min(settings.torque_limit_unm / 1000000.0,
-               settings.torque_constant_unm_a / 1000000.0 * settings.current_limit_ma / 1000.0);
-    state.torque_nm = static_cast<float>(std::clamp(torque_nm, -limit_nm, limit_nm));
-    update_balance(now_us, torque_nm, limit_nm);
+    // LQR em float: o resultado continua em N·m e o clamp usa o limite
+    // pré-calculado em apply_settings; não há mais soft-float double no tick.
+    const float torque_nm =
+      -(static_cast<float>(settings.lqr_angle_gain_micro) *
+          (state.pendulum_angle_rad - state.balance_reference_rad) +
+        static_cast<float>(settings.lqr_pendulum_rate_gain_micro) *
+          state.pendulum_speed_rad_s +
+        static_cast<float>(settings.lqr_wheel_rate_gain_micro) * state.wheel_speed_rad_s) *
+      microseconds_to_seconds;
+    state.torque_nm = std::clamp(torque_nm, -torque_limit_nm, torque_limit_nm);
+    update_balance(now_us, torque_nm, torque_limit_nm);
 }
 
 bool Controller::enable()
@@ -229,56 +285,62 @@ void Controller::clear_balance_window()
     balance_reference_time_sum = 0;
 }
 
-void Controller::update_balance(int64_t now_us, double requested_nm, double limit_nm)
+void Controller::update_balance(int64_t now_us, float requested_nm, float limit_nm)
 {
-    const float dt_s = last_balance_us == 0 ? settings.control_period_us / 1000000.0F
-                                          : static_cast<float>(now_us - last_balance_us) / 1000000.0F;
-    last_balance_us = now_us;
+    // Caso comum (adaptação desligada): sai antes de calcular dt e sem tocar na
+    // janela. last_balance_us continua registrado como antes.
     if (!settings.balance_adaptation_enabled || settings.lqr_angle_gain_micro == 0 ||
-        settings.lqr_wheel_rate_gain_micro == 0 || dt_s <= 0 || dt_s > .1F)
+        settings.lqr_wheel_rate_gain_micro == 0)
+    {
+        state.balance_phase = 0;
+        last_balance_us = now_us;
+        return;
+    }
+    const float dt_s = last_balance_us == 0 ? settings.control_period_us * microseconds_to_seconds
+                                            : static_cast<float>(now_us - last_balance_us) *
+                                                microseconds_to_seconds;
+    last_balance_us = now_us;
+    if (dt_s <= 0 || dt_s > .1F)
     {
         state.balance_phase = 0;
         return;
     }
-    const float adaptation_s = settings.balance_adaptation_time_ms / 1000.0F;
     const float wheel_absolute = absolute_wheel_speed();
     // Estes filtros atendem ao visor e à validação. A compensação usa a
     // velocidade já filtrada pelo estimador, sem acrescentar atraso à malha.
-    const float weight = dt_s / (adaptation_s / 5.0F + dt_s);
+    const float weight = dt_s / (balance_filter_time_constant_s + dt_s);
     state.balance_wheel_mean_rad_s += weight * (wheel_absolute - state.balance_wheel_mean_rad_s);
     balance_wheel_square += weight * (wheel_absolute * wheel_absolute - balance_wheel_square);
     state.balance_wheel_rms_rad_s = std::sqrt(std::max(0.0F, balance_wheel_square));
     const float slow_weight = dt_s / (.5F + dt_s);
     balance_body_rate_rad_s += slow_weight * (state.pendulum_speed_rad_s - balance_body_rate_rad_s);
     balance_torque_nm += slow_weight * (std::abs(state.torque_nm) - balance_torque_nm);
-    const bool recovering = std::abs(state.pendulum_angle_rad) <
-                              std::min(static_cast<double>(M_PI / 36), settings.pendulum_limit_mdeg * M_PI / 360000) &&
-                            std::abs(state.pendulum_speed_rad_s) < 1 && std::abs(requested_nm) < .9 * limit_nm;
+    const bool recovering = std::abs(state.pendulum_angle_rad) < balance_recovering_angle_rad &&
+                            std::abs(state.pendulum_speed_rad_s) < 1.0F &&
+                            std::abs(requested_nm) < .9F * limit_nm;
     if (!recovering)
     {
         // Um pico isolado pausa a integração e a coleta. Descartar toda a
         // janela apenas quando também há afastamento ou movimento sustentado.
-        if (std::abs(state.pendulum_angle_rad - state.balance_reference_rad) >= M_PI / 120 ||
-            std::abs(balance_body_rate_rad_s) >= .12F || balance_torque_nm >= .5 * limit_nm)
+        if (std::abs(state.pendulum_angle_rad - state.balance_reference_rad) >= pi_over_120_f ||
+            std::abs(balance_body_rate_rad_s) >= .12F || balance_torque_nm >= .5F * limit_nm)
             clear_balance_window();
         state.balance_phase = 5;
         return;
     }
-    const float max_reference_rad = static_cast<float>(
-      std::min(static_cast<double>(settings.balance_max_offset_mdeg), settings.pendulum_limit_mdeg * .25) * M_PI / 180000);
-    const float max_step_rad = static_cast<float>(settings.balance_max_rate_mdeg_s * M_PI / 180000) * dt_s;
-    const float ratio = static_cast<float>(settings.lqr_wheel_rate_gain_micro) /
-                        static_cast<float>(settings.lqr_angle_gain_micro);
+    const float max_step_rad = balance_max_step_rate_rad_s * dt_s;
     if (std::abs(wheel_absolute) > .1F)
     {
         // Ação integral sobre o momento da roda. O LQR pode frear e inverter
         // o giro enquanto estabiliza a haste, sem aguardar a janela de RMS.
-        const float step_rad = std::clamp(-ratio * wheel_absolute * dt_s / adaptation_s,
-                                          -max_step_rad, max_step_rad);
+        const float step_rad = std::clamp(
+          -balance_ratio * wheel_absolute * dt_s * balance_inverse_adaptation_s,
+          -max_step_rad, max_step_rad);
         state.balance_reference_rad = std::clamp(state.balance_reference_rad + step_rad,
-                                                 -max_reference_rad, max_reference_rad);
+                                                 -balance_max_reference_rad,
+                                                 balance_max_reference_rad);
     }
-    if (std::abs(state.balance_reference_rad) >= max_reference_rad - 1e-6F)
+    if (std::abs(state.balance_reference_rad) >= balance_max_reference_rad - 1e-6F)
     {
         clear_balance_window();
         state.balance_phase = 4;
@@ -286,9 +348,13 @@ void Controller::update_balance(int64_t now_us, double requested_nm, double limi
     }
     state.balance_phase = balance_calibration.version == 1 &&
                             std::abs(state.balance_wheel_mean_rad_s) < .5F &&
-                            std::abs(state.balance_reference_rad - state.balance_validated_reference_rad) < M_PI / 3600 ? 3 : 2;
-    const bool steady = std::abs(state.pendulum_angle_rad - state.balance_reference_rad) < M_PI / 120 &&
-                        std::abs(balance_body_rate_rad_s) < .12F && balance_torque_nm < .5 * limit_nm;
+                            std::abs(state.balance_reference_rad -
+                                     state.balance_validated_reference_rad) < pi_over_3600_f
+                            ? 3
+                            : 2;
+    const bool steady =
+      std::abs(state.pendulum_angle_rad - state.balance_reference_rad) < pi_over_120_f &&
+      std::abs(balance_body_rate_rad_s) < .12F && balance_torque_nm < .5F * limit_nm;
     if (!steady)
     {
         clear_balance_window();
@@ -301,8 +367,7 @@ void Controller::update_balance(int64_t now_us, double requested_nm, double limi
     balance_reference_sum += state.balance_reference_rad * dt_s;
     // A velocidade é corrigida desde o primeiro ciclo. A janela completa
     // apenas decide se a referência pode substituir a calibração persistida.
-    const float validation_s = std::max(60.0F, 3.0F * adaptation_s);
-    if (balance_window_s < validation_s)
+    if (balance_window_s < balance_validation_s)
         return;
     const float mean_rad_s = static_cast<float>(balance_window_sum / balance_window_s);
     const float rms_rad_s = static_cast<float>(std::sqrt(balance_window_square / balance_window_s));
