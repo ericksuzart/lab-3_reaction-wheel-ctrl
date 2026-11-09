@@ -146,6 +146,10 @@ void AS5600_driver::commit_settings(const BenchSettings & requested)
     filter_initialized = false;
     next_config_check_us = 0;
     i2c_reference_counter = 0;
+    // Zero e sentido ficam prontos para o caminho quente de adjust_angle.
+    direction = (is_motor ? settings.motor_reverse : settings.pendulum_reverse) ? -1.0F : 1.0F;
+    const uint32_t zero_mdeg = is_motor ? settings.motor_zero_mdeg : settings.pendulum_zero_mdeg;
+    zero_rad = static_cast<float>(zero_mdeg * full_turn_rad / 360000.0);
 }
 
 void AS5600_driver::cancel_settings()
@@ -433,10 +437,8 @@ esp_err_t AS5600_driver::read_i2c(float & angle_rad, AngleSample & sample)
 
 float AS5600_driver::adjust_angle(float angle_rad) const
 {
-    const bool reversed = is_motor ? settings.motor_reverse : settings.pendulum_reverse;
-    const float direction = reversed ? -1.0F : 1.0F;
-    const uint32_t zero_mdeg = is_motor ? settings.motor_zero_mdeg : settings.pendulum_zero_mdeg;
-    const float zero_rad = static_cast<float>(zero_mdeg * full_turn_rad / 360000.0);
+    // Zero e sentido vêm de commit_settings: nenhuma divisão ou teste de modo
+    // por amostra neste caminho, que roda a cada leitura e a cada referência I2C.
     return wrap_angle(direction * (angle_rad - zero_rad));
 }
 

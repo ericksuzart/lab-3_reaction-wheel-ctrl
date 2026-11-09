@@ -71,4 +71,8 @@ class AS5600_driver
     // No modo analógico, a referência I2C de comparação é lida a cada quatro
     // amostras; a posição no ciclo indica se esta amostra atualiza ou reaproveita.
     uint32_t i2c_reference_counter = 0;
+    // Zero e sentido derivados dos ajustes. Antes eram recalculados a cada
+    // amostra em adjust_angle, pagando uma divisão double por leitura.
+    float direction = 1.0F;
+    float zero_rad = 0.0F;
 };

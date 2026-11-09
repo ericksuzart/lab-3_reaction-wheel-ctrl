@@ -14,17 +14,6 @@ constexpr float pi_over_120_f = static_cast<float>(M_PI / 120.0);
 constexpr float pi_over_3600_f = static_cast<float>(M_PI / 3600.0);
 constexpr float microseconds_to_seconds = 1.0e-6F;
 
-// Os ângulos do encoder chegam normalizados em [0, 2π). A diferença com um
-// ajuste de ±2π substitui angle_difference(x, y), que usa remainder em double.
-float wrapped_difference(float angle_rad, float previous_angle_rad)
-{
-    const float difference = angle_rad - previous_angle_rad;
-    if (difference > pi_f)
-        return difference - full_turn_f;
-    if (difference < -pi_f)
-        return difference + full_turn_f;
-    return difference;
-}
 }  // namespace
 
 void Controller::apply_settings(const BenchSettings & requested)
@@ -105,7 +94,9 @@ bool Controller::estimate_speed(const AngleSample & sample,
     const int64_t elapsed_us = sample.time_us - previous.time_us;
     if (elapsed_us <= 0 || elapsed_us > period_us * 3 / 2)
         return false;
-    const float difference_rad = wrapped_difference(sample.angle_rad, previous.angle_rad);
+    // angle_difference(float, float) de angle_math.h cobre a passagem de 0/2π
+    // sem fmod/remainder (o mesmo helper antes duplicado aqui).
+    const float difference_rad = angle_difference(sample.angle_rad, previous.angle_rad);
     // Caso comum (intervalo nominal): multiplica pelo recíproco pré-calculado.
     // Fora dele, uma divisão float cobre o dt real (mais barata que a double).
     const float derivative_rad_s =
@@ -162,7 +153,7 @@ void Controller::update(const EncoderSamples & samples, int64_t now_us)
         return;
     }
 
-    state.pendulum_angle_rad = wrapped_difference(samples.pendulum.angle_rad, 0.0F);
+    state.pendulum_angle_rad = angle_difference(samples.pendulum.angle_rad, 0.0F);
     state.ready = pendulum_ready && motor_ready;
     if (!state.enabled)
         return;
