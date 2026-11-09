@@ -281,6 +281,7 @@ static void IRAM_ATTR control_task(void *)
     bool armed = false;
     EncoderSamples samples;
     uint32_t missed_periods = 0;
+    int64_t last_wake_us = 0;
     int64_t next_telemetry_us = 0;
     int64_t burst_end_us = 0;
     uint32_t burst_sequence = 0;
@@ -347,9 +348,6 @@ static void IRAM_ATTR control_task(void *)
             now_us =
               esp_timer_get_time();  // O timestamp publicado no outro núcleo já pode ter avançado.
             controller.update(samples, now_us);
-            // Inclui períodos do LQR vencidos (medidos na grade absoluta), que
-            // o contador de notificações do FreeRTOS não vê.
-            missed_periods += controller.take_missed_control_periods();
         }
         SettingsCommand command;
         if (xQueueReceive(control_commands, &command, 0) == pdTRUE)
@@ -587,18 +585,28 @@ static void IRAM_ATTR control_task(void *)
         }
         else
             --work_measure_skip_ticks;
-        const uint32_t notifications = ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        if (notifications > 1)
+        (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        // Contagem por tempo absoluto: skip_unhandled_events coalesce os ticks
+        // atrasados, então notifications-1 subconta. O intervalo real entre
+        // despertadas diz quantos períodos do FOC foram pulados.
+        const int64_t wake_us = esp_timer_get_time();
+        if (last_wake_us != 0)
         {
-            missed_periods += notifications - 1;
-            if (notifications > 4 && active)
+            const int64_t elapsed_us = wake_us - last_wake_us;
+            if (elapsed_us > control_tick_us * 3 / 2)
             {
-                controller.trip(ControlFault::CONTROL_TIMING);
-                motor_driver.disable();
-                armed = false;
-                next_telemetry_us = 0;
+                const uint32_t skipped = static_cast<uint32_t>(elapsed_us / control_tick_us) - 1;
+                missed_periods += skipped;
+                if (skipped > 4 && active)
+                {
+                    controller.trip(ControlFault::CONTROL_TIMING);
+                    motor_driver.disable();
+                    armed = false;
+                    next_telemetry_us = 0;
+                }
             }
         }
+        last_wake_us = wake_us;
     }
 }
 

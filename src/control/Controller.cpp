@@ -178,7 +178,6 @@ void Controller::update(const EncoderSamples & samples, int64_t now_us)
             const int64_t late_periods =
               (now_us - next_control_us) / settings.control_period_us + 1;
             next_control_us += late_periods * settings.control_period_us;
-            missed_control_periods += static_cast<uint32_t>(late_periods);
         }
     }
     // LQR em float: o resultado continua em N·m e o clamp usa o limite
@@ -214,7 +213,6 @@ bool Controller::enable()
     state.enabled = true;
     state.torque_nm = 0.0F;
     next_control_us = 0;
-    missed_control_periods = 0;
     reset_balance_learning();
     return true;
 }

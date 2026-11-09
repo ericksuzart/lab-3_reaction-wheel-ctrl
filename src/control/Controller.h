@@ -53,15 +53,7 @@ class Controller
     bool restore_balance(const BalanceCalibration & calibration);
     BalanceCalibration get_balance_calibration() const { return balance_calibration; }
     const ControlState & get_state() const { return state; }
-    // Períodos do LQR vencidos sem atualização desde a última leitura. Conta
-    // atrasos medidos na grade absoluta, que o contador de notificações do
-    // FreeRTOS não vê (skip_unhandled_events coalesce ticks).
-    uint32_t take_missed_control_periods()
-    {
-        const uint32_t value = missed_control_periods;
-        missed_control_periods = 0;
-        return value;
-    }
+
 
    private:
     IRAM_ATTR ControlFault check_samples(const EncoderSamples & samples,
@@ -87,7 +79,6 @@ class Controller
     bool pendulum_ready = false;
     bool motor_ready = false;
     int64_t next_control_us = 0;
-    uint32_t missed_control_periods = 0;
     BalanceCalibration balance_calibration;
     int64_t last_balance_us = 0;
     float balance_wheel_square = 0;
