@@ -12,6 +12,7 @@
 #include <limits>
 
 #include "encoders/angle_math.h"
+#include "motor/fast_sincos.h"
 #include "sdkconfig.h"
 
 static constexpr int phase_pins[] = {CONFIG_M0_IN1_GPIO, CONFIG_M0_IN2_GPIO, CONFIG_M0_IN3_GPIO};
@@ -1331,8 +1332,11 @@ esp_err_t MotorDriver::update(const AngleSample & sample, int64_t now_us)
     const float electrical =
       sensor_direction * static_cast<float>(identification.pole_pairs) * predicted_angle -
       electrical_zero_rad;
-    const float cosine = std::cos(electrical);
-    const float sine = std::sin(electrical);
+    // Tabela local no lugar de sinf/cosf: no laço do FOC o libm custa mais que
+    // todo o resto da matemática por causa da redução de argumento.
+    float cosine = 0.0F;
+    float sine = 0.0F;
+    fast_sincos::evaluate(electrical, sine, cosine);
     const float beta = (phase_a + 2 * phase_b) / sqrt_three;
     current_d_a = phase_a * cosine + beta * sine;
     current_q_a = -phase_a * sine + beta * cosine;
