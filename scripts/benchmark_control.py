@@ -213,7 +213,9 @@ class Capture:
             frames = getattr(self, kind)
             if not frames or frames[-1].time_us != value.time_us:
                 frames.append(value)
-        self.dropped_samples += state.dropped_samples
+        # ''dropped_samples'' da sessão é o contador cumulativo desde a conexão:
+        # somá-lo a cada poll multiplicava o número. Manter o maior valor lido.
+        self.dropped_samples = max(self.dropped_samples, state.dropped_samples)
 
 
 def telemetry_frame(sample):

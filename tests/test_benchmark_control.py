@@ -11,7 +11,9 @@ import unittest
 
 from pendulum_bench.recording import load_recording
 from pendulum_bench.settings import BenchSettings, validate_settings
-from scripts.benchmark_control import PRESETS, SyntheticBoard, main, run_capture, run_compare
+from scripts.benchmark_control import (
+    PRESETS, Capture, SyntheticBoard, main, run_capture, run_compare,
+)
 
 
 class SyntheticCaptureTests(unittest.TestCase):
@@ -165,6 +167,26 @@ class CompareTests(unittest.TestCase):
             self.assertIn("ordem 6", markdown)
             self.assertGreaterEqual(board.commands.count("SET"), 2)
             self.assertGreaterEqual(board.commands.count("DISABLE"), 2)
+
+    def test_capture_keeps_cumulative_dropped_counter(self):
+        # ''dropped_samples'' da sessão é cumulativo desde a conexão; o capture
+        # deve guardar o maior valor lido, não somar a cada poll.
+        class State:
+            samples = ()
+            burst_samples = ()
+            control_status = None
+            motor_drive = None
+            motor_diagnostic = None
+            current_sense = None
+            system_diagnostic = None
+
+            def __init__(self, dropped):
+                self.dropped_samples = dropped
+
+        capture = Capture()
+        for dropped in (0, 0, 3, 7, 7):
+            capture.absorb(State(dropped))
+        self.assertEqual(capture.dropped_samples, 7)
 
     def test_presets_are_valid_with_default_settings(self):
         for configs in PRESETS.values():
