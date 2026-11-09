@@ -1214,3 +1214,23 @@ Antes do IRAM, o tick de 4 kHz ficava em 153-156 us de média e 287-383 us de
 máximo, pulando ~3,6% dos ticks. Com o caminho quente em IRAM o FOC opera a
 10 kHz (5x a taxa original de 2 kHz), com o LQR agendado em 1 kHz sobre esse
 tick; a validação de malha fechada em 10 kHz depende de soltar a haste.
+
+#### Configuração final recomendada — 09/11/2026
+
+Resumo do conjunto validado na bancada com o caminho quente em IRAM:
+
+- **Filtro**: IIR de ordem 1, corte 10 Hz na haste (ordem 1 em 20 Hz e rate cutoffs
+  10/20 Hz para velocidade). Reduz o ruído branco filtrado da haste de ~1,03 mrad
+  (IIR 3 a 30 Hz, 12,9 dB) para ~0,60 mrad (17,2 dB).
+- **Aquisição**: 5 ms por encoder (200 Hz), oversampling 4, modo analógico.
+- **FOC**: tick de 100 us (10 kHz), grade de tempo determinística com o caminho
+  quente em IRAM; PWM a 25 kHz; sem amostragem síncrona ao centro da PWM.
+- **LQR**: período de 1 ms (1 kHz) sobre o tick de 10 kHz, com os ganhos
+  recalculados para esse período (-1408139, -161631, -2222 em micro).
+- **Build**: -O2 a 240 MHz, IRAM_ATTR no laço de controle, LEDC em IRAM
+  (CONFIG_LEDC_CTRL_FUNC_IN_IRAM).
+
+Com essa configuração o controle do FOC subiu de 2 kHz para 10 kHz (5x) mantendo
+o pior caso medido abaixo do período, e o jitter filtrado da haste caiu cerca de
+42 a 50% em relação ao ajuste que estava gravado. A gravação na NVS continua
+sendo uma ação explícita da bancada (SAVE).
