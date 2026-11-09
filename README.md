@@ -23,6 +23,12 @@ pio run -e esp32dev -t upload
 python3 -m pendulum_bench
 ```
 
+Nesta bancada o auto-reset do ESP32 não está ligado ao adaptador serial. Para
+gravar, segure **BOOT**, aperte e solte **EN** (ou reconecte o USB com BOOT
+pressionado) e solte **BOOT**; depois do upload, aperte **EN** para sair do
+bootloader e voltar à aplicação. Sem esses passos o `-t upload` não sincroniza e
+a aplicação continua rodando.
+
 O container inclui PlatformIO, ESP-IDF e as dependências Python. O
 `devcontainer.json` seleciona o Python do PlatformIO para o terminal e o editor.
 As dependências de `pyproject.toml` são instaladas no build da imagem pelo
