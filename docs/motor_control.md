@@ -1067,7 +1067,12 @@ pio run -e esp32dev
 pio check -e esp32dev
 xvfb-run -a python3 -m unittest discover -s tests
 python3 scripts/render_architecture.py --check
+python3 scripts/count_hotspots.py
 ```
+
+O `count_hotspots.py` usa o `firmware.elf` e a ROM do ESP32 para rankear o custo
+estático das funções quentes (instruções + chamadas de soft-float); o resultado
+fica em `.cache/timing/hotspots/`.
 
 Os testes exercitam aquisição, FOC, alinhamento, identificação, estimador,
 LQR, persistência, cancelamento, codecs C/Python e interface. As plantas
