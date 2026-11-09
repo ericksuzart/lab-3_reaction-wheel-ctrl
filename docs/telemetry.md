@@ -76,19 +76,23 @@ controlam a visibilidade das curvas daquele encoder; a legenda fica acima da
 área do desenho, sem cobrir as curvas. Ocultar uma curva não interrompe
 aquisição, histórico ou CSV. Ao reativá-la, o gráfico recupera o trecho guardado;
 durante a pausa, mantém os pontos congelados até retomar.
-O gráfico da haste mostra o ângulo em radianos centrado em zero (−π a π), sem
-saltos na passagem por 0/2π. O gráfico do motor mostra a velocidade angular da
-roda em rad/s, derivada dos ângulos do encoder. O motor começa com **Y
-automático**, incluindo só as curvas habilitadas do trecho visível, com margem
-para evitar cortes. A haste mantém escala manual simétrica. As opções de Y
-automático são independentes em **Escala e zoom**; zoom manual desativa essa opção
-no gráfico usado. **Aplicar aos dois** aplica os limites numéricos aos dois eixos
-Y (rad na haste, rad/s no motor) e desativa seu ajuste automático.
-**Seguir tempo** acompanha os dados novos. Roda do mouse e arraste exploram as
-curvas e desativam o acompanhamento. **Restaurar** retorna à faixa de −π a π na
-haste e ao Y automático do motor; **Limpar** apaga o histórico visual. O
-histórico guarda até 60000 quadros e a janela aceita até 300 s. Desenho lento
-pode perder pontos visuais; o CSV conserva os quadros recebidos e aceitos.
+O gráfico da haste mostra o ângulo em radianos centrado em zero, sem saltos
+na passagem por 0/2π; um eixo secundário à direita repete a escala em graus,
+convertida do eixo em radiano (rad × 180/π). O gráfico do motor mostra a
+velocidade angular da roda em rad/s, derivada dos ângulos do encoder. Por
+padrão os dois gráficos usam auto-fit no eixo Y: o checkbox **Y automático**
+começa marcado e o eixo acompanha só as curvas habilitadas do trecho visível,
+sem margem. As opções de Y automático são independentes em **Escala e zoom**;
+zoom ou arraste desativa o auto-fit apenas do gráfico usado e congela os
+limites atuais. **Aplicar aos dois** aplica os limites numéricos aos dois eixos
+Y (rad na haste, rad/s no motor) e desliga o ajuste automático; o item
+**Auto-Fit** do menu de contexto do gráfico reflete a mesma opção. **Seguir
+tempo** acompanha os dados novos. Roda do mouse e arraste exploram as curvas e
+desativam o acompanhamento. **Restaurar** volta ao auto-fit dos dois gráficos,
+ao acompanhamento do tempo e ao padrão −π..π dos campos de escala manual;
+**Limpar** apaga o histórico visual. O histórico guarda até 60000 quadros e a
+janela aceita até 300 s. Desenho lento pode perder pontos visuais; o CSV
+conserva os quadros recebidos e aceitos.
 
 O gráfico usa o timestamp de cada encoder, ignora amostras repetidas e interrompe
 a curva em falhas, trocas de modo ou passagem por ±π (para não ligar +π a −π).

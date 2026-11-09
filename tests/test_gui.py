@@ -1253,24 +1253,27 @@ class GuiTests(unittest.TestCase):
         self.receive(replace(point, time_us=40000, read_mode="I2C", pendulum_angle_rad=1.15))
         self.assertIn("Leitura com aviso", dpg.get_value("pendulum_state"))
 
-    def test_motor_auto_y_includes_all_curves_preserves_pendulum_and_freezes_on_pause(self):
-        dpg.set_y_scroll("monitor_content", dpg.get_y_scroll_max("monitor_content"))
-        self.draw()
-        self.draw()
+    def test_both_auto_y_axes_follow_data_and_freeze_on_pause(self):
         self.bench.history.clear()
-        dpg.set_axis_limits("pendulum_y", 0.378, 0.392)
-        self.bench.axes_to_release.pop("pendulum_y", None)
+        self.draw()
+        self.assertTrue(dpg.get_value("pendulum_auto_y"))
+        self.assertTrue(dpg.get_value("motor_auto_y"))
         point = replace(self.first, time_us=30000, pendulum_time_us=29500,
+                        pendulum_angle_rad=0.4, pendulum_raw_angle_rad=0.4,
                         motor_time_us=29500, motor_angle_rad=2.0,
                         motor_raw_angle_rad=2.1, motor_i2c_time_us=29800,
                         motor_i2c_angle_rad=1.0, motor_i2c_valid=True,
                         motor_i2c_error=0, motor_i2c_magnet_status=0x20)
         later = replace(point, sequence=3, time_us=35000, pendulum_time_us=34500,
+                        pendulum_angle_rad=0.9, pendulum_raw_angle_rad=0.9,
                         motor_time_us=34500, motor_angle_rad=2.3,
                         motor_raw_angle_rad=2.5, motor_i2c_time_us=34800,
                         motor_i2c_angle_rad=1.2)
         self.receive(point)
         self.receive(later)
+        pendulum_limits = dpg.get_axis_limits("pendulum_y")
+        self.assertAlmostEqual(pendulum_limits[0], 0.4, places=5)
+        self.assertAlmostEqual(pendulum_limits[1], 0.9, places=5)
         lower, upper = dpg.get_axis_limits("motor_y")
         expected = (self.speed_between(2.0, 2.3, 29500, 34500),
                     self.speed_between(2.1, 2.5, 29500, 34500),
@@ -1278,17 +1281,18 @@ class GuiTests(unittest.TestCase):
         for speed in expected:
             self.assertLess(lower, speed)
             self.assertGreater(upper, speed)
-        self.assertAlmostEqual(dpg.get_axis_limits("pendulum_y")[0], 0.378, places=5)
-        self.assertAlmostEqual(dpg.get_axis_limits("pendulum_y")[1], 0.392, places=5)
         self.bench.toggle_pause()
+        frozen = (dpg.get_axis_limits("pendulum_y"), dpg.get_axis_limits("motor_y"))
         final = replace(later, sequence=4, time_us=40000, pendulum_time_us=39500,
-                        motor_time_us=39500, motor_angle_rad=2.8,
-                        motor_raw_angle_rad=2.9, motor_i2c_time_us=39800,
-                        motor_i2c_angle_rad=1.6)
+                        pendulum_angle_rad=-0.6, pendulum_raw_angle_rad=-0.6,
+                        motor_time_us=39500, motor_angle_rad=3.0,
+                        motor_raw_angle_rad=3.2, motor_i2c_time_us=39800,
+                        motor_i2c_angle_rad=1.8)
         self.receive(final)
-        self.assertEqual(dpg.get_axis_limits("motor_y"), [lower, upper])
+        self.assertEqual((dpg.get_axis_limits("pendulum_y"), dpg.get_axis_limits("motor_y")), frozen)
         self.bench.toggle_pause()
         self.draw()
+        self.assertAlmostEqual(dpg.get_axis_limits("pendulum_y")[0], -0.6, places=5)
         self.assertGreater(dpg.get_axis_limits("motor_y")[1], upper)
 
     def test_auto_y_ignores_invalid_i2c_and_can_be_disabled_for_manual_zoom(self):
@@ -1306,8 +1310,38 @@ class GuiTests(unittest.TestCase):
         self.assertLess(dpg.get_axis_limits("motor_y")[1], 2 * filtered_speed)
         with patch("pendulum_bench.gui.dpg.is_item_hovered", side_effect=lambda tag: tag == "motor_plot"):
             self.bench.manual_view()
+        self.draw()
         self.assertFalse(dpg.get_value("motor_auto_y"))
         self.assertFalse(dpg.get_value("follow"))
+        self.assertFalse(dpg.get_item_configuration("motor_y")["auto_fit"])
+        self.assertTrue(dpg.get_item_configuration("pendulum_y")["auto_fit"])
+        frozen = dpg.get_axis_limits("motor_y")
+        self.receive(replace(later, sequence=4, time_us=40000, motor_time_us=39500,
+                             motor_angle_rad=2.8))
+        self.assertEqual(dpg.get_axis_limits("motor_y"), frozen)
+
+    def test_y_auto_fit_checkboxes_toggle_native_fit(self):
+        for name in ("pendulum", "motor"):
+            self.assertTrue(dpg.get_value(f"{name}_auto_y"))
+            self.assertTrue(dpg.get_item_configuration(f"{name}_y")["auto_fit"])
+        dpg.set_value("pendulum_auto_y", False)
+        self.bench.change_y_scale()
+        self.draw()
+        frozen = dpg.get_axis_limits("pendulum_y")
+        self.assertFalse(dpg.get_item_configuration("pendulum_y")["auto_fit"])
+        self.assertTrue(dpg.get_item_configuration("motor_y")["auto_fit"])
+        self.receive(replace(self.first, sequence=2, time_us=30000, pendulum_time_us=29000,
+                             pendulum_angle_rad=2.5, pendulum_raw_angle_rad=2.5))
+        self.assertEqual(dpg.get_axis_limits("pendulum_y"), frozen)
+        dpg.set_value("pendulum_auto_y", True)
+        self.bench.change_y_scale()
+        self.draw()
+        self.assertTrue(dpg.get_item_configuration("pendulum_y")["auto_fit"])
+        self.assertAlmostEqual(dpg.get_axis_limits("pendulum_y")[0], 1.0, places=5)
+        self.assertAlmostEqual(dpg.get_axis_limits("pendulum_y")[1], 2.5, places=5)
+        self.receive(replace(self.first, sequence=4, time_us=40000, pendulum_time_us=39000,
+                             pendulum_angle_rad=3.0, pendulum_raw_angle_rad=3.0))
+        self.assertAlmostEqual(dpg.get_axis_limits("pendulum_y")[1], 3.0, places=5)
 
     def test_curves_keep_only_visible_points_when_history_is_long(self):
         old = replace(self.first, time_us=1000000, motor_time_us=1000000, pendulum_time_us=1000000)
@@ -1368,6 +1402,33 @@ class GuiTests(unittest.TestCase):
         self.inject(("reply", SettingsReply("SAVE", 3, "OK", wanted)))
         self.draw()
         self.assertEqual(self.bench.active_settings.filter_order, 16)
+
+    def test_filter_order_widget_limits_follow_filter_type(self):
+        # IIR até a 10ª ordem; FIR continua de 2 a 64.
+        config = dpg.get_item_configuration("setting_filter_order")
+        self.assertEqual((config["min_value"], config["max_value"]), (1, 10))
+        self.assertIn("IIR: ordens 1 a 10", dpg.get_value("filter_hint"))
+        dpg.set_value("setting_filter_type", "FIR · Hamming")
+        self.bench.change_filter_type()
+        config = dpg.get_item_configuration("setting_filter_order")
+        self.assertEqual((config["min_value"], config["max_value"]), (2, 64))
+        dpg.set_value("setting_filter_type", "IIR · Butterworth")
+        self.bench.change_filter_type()
+        config = dpg.get_item_configuration("setting_filter_order")
+        self.assertEqual((config["min_value"], config["max_value"]), (1, 10))
+        self.assertEqual(dpg.get_value("setting_filter_order"), 1)
+
+    def test_iir_order_ten_is_confirmed_and_reported_in_active_mode(self):
+        dpg.set_value("setting_filter_order", 10)
+        self.bench.update_filter_hint()
+        self.assertIn("válido", dpg.get_value("filter_validation"))
+        wanted = replace(BenchSettings(), filter_order=10)
+        self.bench.apply_settings()
+        self.assertEqual(self.next_command(), settings_command(2, "SET", wanted))
+        self.assertIn("IIR ordem 1", dpg.get_value("active_mode"))
+        self.inject(("reply", SettingsReply("SET", 2, "OK", wanted)))
+        self.draw()
+        self.assertIn("IIR ordem 10", dpg.get_value("active_mode"))
 
     def test_form_converts_readable_units_without_changing_protocol_precision(self):
         wanted = replace(
@@ -1475,19 +1536,53 @@ class GuiTests(unittest.TestCase):
         limits = dpg.get_axis_limits("pendulum_y")
         self.assertAlmostEqual(limits[0], -1)
         self.assertAlmostEqual(limits[1], 1)
+        self.assertFalse(dpg.get_item_configuration("pendulum_y")["auto_fit"])
+        self.assertFalse(dpg.get_item_configuration("motor_y")["auto_fit"])
+        self.assertFalse(dpg.get_value("pendulum_auto_y"))
+        self.assertFalse(dpg.get_value("motor_auto_y"))
         self.bench.zoom(None, None, 0.5)
         self.draw()
         self.assertFalse(dpg.get_value("follow"))
         zoomed = dpg.get_axis_limits("pendulum_y")
         self.assertAlmostEqual(zoomed[1] - zoomed[0], 1)
+        self.assertFalse(dpg.get_item_configuration("pendulum_y")["auto_fit"])
         self.bench.reset_view()
         self.draw()
         self.assertTrue(dpg.get_value("follow"))
-        self.assertAlmostEqual(dpg.get_axis_limits("pendulum_y")[1], math.pi, places=5)
+        self.assertTrue(dpg.get_item_configuration("pendulum_y")["auto_fit"])
+        self.assertTrue(dpg.get_item_configuration("motor_y")["auto_fit"])
+        self.assertAlmostEqual(dpg.get_axis_limits("pendulum_y")[0], 0.5, places=5)
+        self.assertAlmostEqual(dpg.get_axis_limits("pendulum_y")[1], 1.5, places=5)
         dpg.set_value("window_s", 20)
         self.bench.change_window()
         self.draw()
         self.assertAlmostEqual(dpg.get_axis_limits("pendulum_x")[1], 20)
+
+    def test_pendulum_plot_has_degrees_y_axis_mirroring_radians(self):
+        self.assertTrue(dpg.does_item_exist("pendulum_deg_y"))
+        self.assertFalse(dpg.does_item_exist("motor_deg_y"))
+        self.assertEqual(dpg.get_item_configuration("pendulum_deg_y")["label"], "Ângulo (°)")
+        self.assertEqual(dpg.get_item_parent("pendulum_deg_y"), "pendulum_plot")
+        # A escala manual em rad espelha no eixo em graus (com atraso de quadros).
+        dpg.set_value("y_min", -1)
+        dpg.set_value("y_max", 1)
+        self.bench.apply_y_range()
+        self.draw()
+        self.draw()
+        limits = dpg.get_axis_limits("pendulum_deg_y")
+        self.assertAlmostEqual(limits[0], -math.degrees(1), places=4)
+        self.assertAlmostEqual(limits[1], math.degrees(1), places=4)
+        # Com auto-fit, o eixo em graus acompanha o eixo em rad.
+        self.bench.reset_view()
+        self.draw()
+        self.receive(replace(self.first, sequence=2, time_us=30000, pendulum_time_us=29000,
+                             pendulum_angle_rad=0.5, pendulum_raw_angle_rad=0.5))
+        self.draw()
+        self.draw()
+        radians = dpg.get_axis_limits("pendulum_y")
+        degrees = dpg.get_axis_limits("pendulum_deg_y")
+        self.assertAlmostEqual(math.radians(degrees[0]), radians[0], delta=1e-3)
+        self.assertAlmostEqual(math.radians(degrees[1]), radians[1], delta=1e-3)
 
     def test_set_applies_whole_snapshot_and_requires_matching_confirmation(self):
         dpg.set_value("mode", "I2C")

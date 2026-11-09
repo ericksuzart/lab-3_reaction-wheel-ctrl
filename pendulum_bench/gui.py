@@ -231,7 +231,12 @@ class BenchWindow:
                                     dpg.mvYAxis,
                                     label=("Ângulo (rad)" if name == "pendulum"
                                            else "Velocidade (rad/s)"),
-                                    tag=f"{name}_y", no_initial_fit=True)
+                                    tag=f"{name}_y", auto_fit=True)
+                                if name == "pendulum":
+                                    # Eixo à direita em graus; espelha o eixo em rad.
+                                    dpg.add_plot_axis(dpg.mvYAxis, label="Ângulo (°)",
+                                                      tag="pendulum_deg_y", opposite=True,
+                                                      no_initial_fit=True)
                                 for suffix, curve_label in CURVE_LABELS.items():
                                     dpg.add_line_series([], [], label=curve_label,
                                                         tag=f"{name}_{suffix}", parent=f"{name}_y")
@@ -242,7 +247,7 @@ class BenchWindow:
                         )
                         with dpg.group(horizontal=True):
                             dpg.add_checkbox(label="Y automático: haste", tag="pendulum_auto_y",
-                                             default_value=False, callback=self.change_y_scale)
+                                             default_value=True, callback=self.change_y_scale)
                             dpg.add_checkbox(label="Y automático: motor", tag="motor_auto_y",
                                              default_value=True, callback=self.change_y_scale)
                         with dpg.group(horizontal=True):
@@ -1022,7 +1027,7 @@ class BenchWindow:
 
     def change_filter_type(self):
         fir = FILTER_TYPE_LABELS[dpg.get_value("setting_filter_type")] == 1
-        dpg.configure_item("setting_filter_order", min_value=2 if fir else 1, max_value=64 if fir else 3)
+        dpg.configure_item("setting_filter_order", min_value=2 if fir else 1, max_value=64 if fir else 10)
         dpg.set_value("setting_filter_order", 16 if fir else 1)
         self.update_filter_hint()
 
@@ -1129,15 +1134,38 @@ class BenchWindow:
         dpg.set_value("follow", True)
         self.dirty = True
 
+    def enable_axis_auto_fit(self, tag):
+        """Religa o auto-fit nativo do eixo Y (configuração e limites automáticos)."""
+        dpg.configure_item(tag, auto_fit=True)
+        dpg.set_axis_limits_auto(tag)
+        self.axes_to_release.pop(tag, None)
+
+    def freeze_axis(self, tag, lower=None, upper=None):
+        """Desliga o auto-fit e congela os limites atuais do eixo Y."""
+        if lower is None:
+            lower, upper = dpg.get_axis_limits(tag)
+        dpg.configure_item(tag, auto_fit=False)
+        dpg.set_axis_limits(tag, lower, upper)
+        # Libera os limites para a interação do mouse após o desenho.
+        self.axes_to_release[tag] = 2
+
     def reset_view(self):
         dpg.set_value("follow", True)
+        # Mantém −π..π apenas como padrão dos campos de escala manual.
         dpg.set_value("y_min", -math.pi)
         dpg.set_value("y_max", math.pi)
-        self.apply_y_range()
-        dpg.set_value("motor_auto_y", True)
+        for name in ("pendulum", "motor"):
+            dpg.set_value(f"{name}_auto_y", True)
+            self.enable_axis_auto_fit(f"{name}_y")
         self.dirty = True
 
     def change_y_scale(self):
+        for name in ("pendulum", "motor"):
+            tag = f"{name}_y"
+            if dpg.get_value(f"{name}_auto_y"):
+                self.enable_axis_auto_fit(tag)
+            else:
+                self.freeze_axis(tag)
         self.dirty = True
 
     def apply_y_range(self):
@@ -1147,15 +1175,14 @@ class BenchWindow:
             return
         for name in ("pendulum", "motor"):
             dpg.set_value(f"{name}_auto_y", False)
-            dpg.set_axis_limits(f"{name}_y", lower, upper)
-            # Libera os limites para a interação do mouse após aplicar a escala.
-            self.axes_to_release[f"{name}_y"] = 2
+            self.freeze_axis(f"{name}_y", lower, upper)
         self.dirty = True
 
     def zoom(self, sender, app_data, factor):
         dpg.set_value("follow", False)
         for name in ("pendulum", "motor"):
             dpg.set_value(f"{name}_auto_y", False)
+            dpg.configure_item(f"{name}_y", auto_fit=False)
             for axis in ("x", "y"):
                 tag = f"{name}_{axis}"
                 lower, upper = dpg.get_axis_limits(tag)
@@ -1325,7 +1352,7 @@ class BenchWindow:
             dpg.set_value(f"{name}_adc_correction_status",
                           "ADC: correção por 32 faixas." if nonlinear else "ADC: conversão linear.")
         fir = settings.filter_type == 1
-        dpg.configure_item("setting_filter_order", min_value=2 if fir else 1, max_value=64 if fir else 3)
+        dpg.configure_item("setting_filter_order", min_value=2 if fir else 1, max_value=64 if fir else 10)
         self.update_filter_hint()
 
     def read_settings_form(self):
