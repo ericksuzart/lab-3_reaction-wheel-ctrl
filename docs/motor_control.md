@@ -1174,6 +1174,17 @@ Com o firmware novo gravado (protocolo v10, diagnóstico de duração ativo):
   velocidade fica em 1,7-2,1 rad/s RMS, sem crescer com a rotação — perfil de
   origem mecânica/magnética, não de modulação do controle.
 
+O tick de 400 us (2,5 kHz) foi validado como a taxa estável: com a ponte armada,
+`control_work` 230 us e `foc_work` 164 us, intervalo medido de 404 us e nenhum
+período perdido; na roda girando a 20 rad/s o trabalho cai para ~180/158 us e a
+corrente de quadratura em 150-650 Hz cai ~25% em relação ao tick de 500 us
+(0,27 -> 0,20 mA). O tick de 250 us (4 kHz) também roda, mas o diagrama de
+tempos mostra picos esporádicos de ~400 us que fazem o controle pular cerca de
+3,6% dos períodos; por isso a recomendação de operação é 2,5 kHz até os picos
+serem eliminados. Os candidatos de filtro na placa confirmam o IIR de ordem 1 a
+10 Hz: 0,60 mrad de ruído filtrado contra 0,98-1,06 mrad do ajuste atual
+(IIR 3 a 30 Hz), com o melhor caso em 0,50 mrad ao somar aquisição em 2 ms.
+
 As capturas e relatórios brutos ficam em `.cache/bench_control/` e
 `.cache/lead/`. A validação da maior taxa estável, do equilíbrio em malha
 fechada e do ruído audível continua em andamento.
