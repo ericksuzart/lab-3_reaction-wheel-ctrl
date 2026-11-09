@@ -38,11 +38,12 @@ ficam em `src/config/bench_settings.h`; o Kconfig contém somente hardware.
 | Task | Núcleo / prioridade | Trabalho |
 | --- | --- | --- |
 | `acquisition_task` | 0 / 10 | Ler os encoders, aplicar filtros e confirmar ajustes. |
-| `control_task` | 1 / 10 | Executar FOC a cada 500 us, malhas manuais com novas amostras e LQR no período configurado. |
+| `control_task` | 1 / 10 | Executar FOC a cada 500 us (`CONTROL_TICK_US` no build), malhas manuais com novas amostras e LQR no período configurado. |
 | `bench_link_task` | 0 / 2 | Atender UART, transmitir dados e gravar ajustes e calibrações. |
 
 O núcleo 1 separa o FOC das esperas de I2C e ADC2. O PWM usa LEDC a 25 kHz;
-as correntes de fase usam ADC1. O controle não acessa I2C ou ADC2.
+as correntes de fase usam ADC1 em modo contínuo (DMA, 20 kHz total, 10 kHz por
+canal) e o tick só lê o último frame pronto. O controle não acessa I2C ou ADC2.
 
 Um timer notifica a aquisição a cada 1 ms. Cada encoder mantém seu prazo;
 em atraso, conta os períodos perdidos e lê uma vez. Os períodos iniciais são
@@ -98,6 +99,8 @@ Timestamp não crescente ou lacuna maior que 1,5 período reinicia o histórico.
 segunda ordem (uma de primeira quando a ordem é ímpar), e FIR Hamming de ordens
 2–64. Tipo e ordem são comuns; cortes e períodos são próprios dos encoders.
 Os coeficientes são preparados ao aplicar ajustes, sem alocação durante a leitura.
+O projeto usa double; o processamento por amostra usa float, porque o ESP32 só tem
+FPU de precisão simples.
 Os cortes iniciais são 20 Hz no motor e 10 Hz na haste. A escolha depende do
 ruído, do atraso e do período de aquisição; consulte o [manual dos filtros](../telemetry.md#filtros).
 
@@ -116,7 +119,9 @@ não é alterado. Os testes reproduzem a falha e exercitam a versão corrigida.
 O LQR calcula `torque_nm = −Kx`, limitado pelo teto aplicado e por `Kt * Imax`.
 `MotorDriver` converte torque em corrente q e controla corrente d em zero.
 Os PIs usam saturação vetorial e suspendem a integração na saturação. A tensão q
-inclui a queda resistiva `R * Iq_alvo`. A conversão de corrente usa 500 mV/A e
+inclui a queda resistiva `R * Iq_alvo`. O alvo de corrente é interpolado
+linearmente ao longo de `control_period_us` no tick do FOC; o PI e o feedforward
+usam o valor suavizado, e o alvo final continua na telemetria. A conversão de corrente usa 500 mV/A e
 as polaridades medidas na V3.2 Plus da bancada.
 
 A comutação usa o ângulo bruto da fonte ativa, extrapolado entre leituras.

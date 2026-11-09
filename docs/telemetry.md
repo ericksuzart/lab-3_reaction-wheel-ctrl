@@ -732,8 +732,11 @@ e correntes A/B/C e limite em µA. A causa e as medidas são congeladas ao falha
 quadros normais Id/Iq podem conter medidas anteriores. O diagnóstico tem envio
 próprio a 20 Hz, mesmo sem telemetria de ângulos.
 Sem falha, contém as correntes de fase atuais após a medição dos offsets,
-mesmo com o motor parado. Novas causas distinguem as etapas do encoder e
-a resposta de corrente incompatível durante o alinhamento, sem alterar o formato.
+mesmo com o motor parado. As correntes vêm do ADC1 em modo contínuo (DMA, 20 kHz
+total); o quadro de diagnóstico publica a última amostra drenada no tick do FOC,
+não um instante próprio de conversão. Novas causas distinguem as etapas do
+encoder e a resposta de corrente incompatível durante o alinhamento, sem alterar
+o formato.
 `EncoderStatus` acrescenta as etapas `ADC_RANGE` e `ADC_SATURATED` ao final
 da tabela, mantendo os índices anteriores.
 

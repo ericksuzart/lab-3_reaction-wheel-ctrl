@@ -498,11 +498,17 @@ suavizado (`applied_current_a`), enquanto `target_current_a` continua sendo o
 valor final publicado na telemetria. O atraso médio é o mesmo do ZOH anterior
 (meio período de controle), mas sem degraus; **Parar motor** zera a rampa na hora.
 
-O FOC é solicitado a cada 500 us no núcleo 1; o LQR começa em 5 ms. Aquisição
-fica no núcleo 0, com períodos iniciais de 5/10 ms para motor/haste. Esses períodos
-não garantem estabilidade nem precisão de comutação. Meça latência e reduza os
-períodos conforme a velocidade e a resposta elétrica do motor. A ativação
-rejeita `velocidade_limite * período_motor >= π/2`, para reduzir ambiguidade angular.
+O FOC é solicitado a cada 500 us no núcleo 1 (período do tick definido no build por
+`CONTROL_TICK_US`); o LQR começa em 5 ms. As correntes de fase são lidas pelo ADC1
+em modo contínuo com DMA a 20 kHz (10 kHz por canal): o tick do FOC só drena o
+último frame pronto, sem esperar conversão. A amostragem é assíncrona à PWM; o
+diagnóstico usa a última amostra de cada fase e, na identificação de indutância,
+o instante da leitura (erro de até um período de amostragem, 50 us).
+Aquisição fica no núcleo 0, com períodos iniciais de 5/10 ms para motor/haste.
+Esses períodos não garantem estabilidade nem precisão de comutação. Meça latência
+e reduza os períodos conforme a velocidade e a resposta elétrica do motor. A
+ativação rejeita `velocidade_limite * período_motor >= π/2`, para reduzir
+ambiguidade angular.
 
 O motor só habilita com alinhamento válido, estado estimado, Kt positivo,
 algum ganho não nulo e haste/roda dentro dos limites. Ganhos começam em zero.
