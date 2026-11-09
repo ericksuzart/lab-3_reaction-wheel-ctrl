@@ -1,5 +1,13 @@
 #pragma once
 
+#if defined(ESP_PLATFORM)
+#include <esp_attr.h>
+#else
+#ifndef IRAM_ATTR
+#define IRAM_ATTR
+#endif
+#endif
+
 #include "encoders/angle_sample.h"
 #include "balance_calibration.h"
 
@@ -38,25 +46,26 @@ class Controller
 {
    public:
     void apply_settings(const BenchSettings & requested);
-    void update(const EncoderSamples & samples, int64_t now_us);
+    IRAM_ATTR void update(const EncoderSamples & samples, int64_t now_us);
     bool enable();
     void disable();
-    void trip(ControlFault fault);
+    IRAM_ATTR void trip(ControlFault fault);
     bool restore_balance(const BalanceCalibration & calibration);
     BalanceCalibration get_balance_calibration() const { return balance_calibration; }
     const ControlState & get_state() const { return state; }
 
    private:
-    ControlFault check_samples(const EncoderSamples & samples, int64_t now_us) const;
-    bool estimate_speed(const AngleSample & sample,
+    IRAM_ATTR ControlFault check_samples(const EncoderSamples & samples,
+                                        int64_t now_us) const;
+    IRAM_ATTR bool estimate_speed(const AngleSample & sample,
                         AngleSample & previous,
                         bool & ready,
                         float & speed_rad_s,
                         uint32_t period_us,
                         float time_constant_s,
                         float speed_scale);
-    ControlFault check_limits() const;
-    void update_balance(int64_t now_us, float requested_nm, float limit_nm);
+    IRAM_ATTR ControlFault check_limits() const;
+    IRAM_ATTR void update_balance(int64_t now_us, float requested_nm, float limit_nm);
     uint32_t balance_sensor_signature() const;
     float absolute_wheel_speed() const;
     void clear_balance_window();

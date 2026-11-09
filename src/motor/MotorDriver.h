@@ -1,5 +1,13 @@
 #pragma once
 
+#if defined(ESP_PLATFORM)
+#include <esp_attr.h>
+#else
+#ifndef IRAM_ATTR
+#define IRAM_ATTR
+#endif
+#endif
+
 #include <esp_adc/adc_cali.h>
 #include <esp_adc/adc_continuous.h>
 
@@ -27,8 +35,8 @@ class MotorDriver
     // Armado: ponte ligada com alvo zero, sem exigir Kt nem ganhos do LQR.
     bool arm();
     bool enable();
-    void disable();
-    void set_torque(float torque_nm);
+    IRAM_ATTR void disable();
+    IRAM_ATTR void set_torque(float torque_nm);
     bool command_motion(const MotorCommand & command, const AngleSample & sample, int64_t now_us);
     MotorMode get_mode() const { return motion.mode; }
     float get_position_rad() const { return motion_position_rad; }
@@ -40,7 +48,7 @@ class MotorDriver
         return direction * target_current_a * settings.torque_constant_unm_a / 1000000.0F;
     }
     const MotorCommand & get_motion_command() const { return motion; }
-    esp_err_t update(const AngleSample & sample, int64_t now_us);
+    IRAM_ATTR esp_err_t update(const AngleSample & sample, int64_t now_us);
     bool is_enabled() const { return enabled; }
     bool is_calibrating() const { return calibration_step != 0; }
     bool is_calibrated() const { return calibrated; }
@@ -56,25 +64,28 @@ class MotorDriver
     const MotorDriveDiagnostic & get_drive_diagnostic() const { return drive_diagnostic; }
 
    private:
-    esp_err_t read_currents(float & phase_a, float & phase_b, bool offsets_only = false,
-                            int64_t * sample_times_us = nullptr);
-    esp_err_t set_voltage(float voltage_d, float voltage_q, float electrical_angle_rad);
+    IRAM_ATTR esp_err_t read_currents(float & phase_a, float & phase_b,
+                                     bool offsets_only = false,
+                                     int64_t * sample_times_us = nullptr);
+    IRAM_ATTR esp_err_t set_voltage(float voltage_d, float voltage_q,
+                                   float electrical_angle_rad);
     // Variante usada no laço do FOC: recebe o cosseno/seno já calculados no Park,
     // evitando repetir as duas chamadas trigonométricas no inverso de Park.
-    esp_err_t set_voltage_rotation(float voltage_d, float voltage_q, float cosine, float sine);
+    IRAM_ATTR esp_err_t set_voltage_rotation(float voltage_d, float voltage_q,
+                                            float cosine, float sine);
     esp_err_t enable_bridge();
     bool start_bridge();
-    esp_err_t fail(esp_err_t error, MotorFault fault);
-    MotorFault check_sample(const AngleSample & sample, int64_t now_us) const;
+    IRAM_ATTR esp_err_t fail(esp_err_t error, MotorFault fault);
+    IRAM_ATTR MotorFault check_sample(const AngleSample & sample, int64_t now_us) const;
     bool valid_sample_interval(int64_t interval_us) const;
-    void record_timing(const AngleSample & sample, int64_t now_us);
-    void record_bridge();
-    bool record_currents(float phase_a, float phase_b);
+    IRAM_ATTR void record_timing(const AngleSample & sample, int64_t now_us);
+    IRAM_ATTR void record_bridge();
+    IRAM_ATTR bool record_currents(float phase_a, float phase_b);
     bool start_test(const AngleSample & sample, int64_t now_us, unsigned step);
     void reset_inductance_axis();
     esp_err_t update_inductance(float voltage, float electrical, int64_t now_us);
     esp_err_t update_identification(const AngleSample & sample, int64_t now_us);
-    void update_motion(const AngleSample & sample);
+    IRAM_ATTR void update_motion(const AngleSample & sample);
 
     // Uma leitura perdida não interrompe o ensaio: a amostra é descartada e a
     // anterior permanece como referência. Só uma sequência longa é falha real.

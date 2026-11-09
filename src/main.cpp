@@ -1,3 +1,11 @@
+#if defined(ESP_PLATFORM)
+#include <esp_attr.h>
+#else
+#ifndef IRAM_ATTR
+#define IRAM_ATTR
+#endif
+#endif
+
 #include <driver/gpio.h>
 #include <driver/uart.h>
 #include <esp_log.h>
@@ -246,7 +254,7 @@ static void control_tick(void * argument)
     xTaskNotifyGive(static_cast<TaskHandle_t>(argument));
 }
 
-static void control_task(void *)
+static void IRAM_ATTR control_task(void *)
 {
     BenchSettings settings = initial_settings;
     Controller controller;
