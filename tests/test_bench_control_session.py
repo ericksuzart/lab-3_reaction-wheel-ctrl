@@ -13,8 +13,9 @@ from pendulum_bench.control import BurstSample
 from pendulum_bench.settings import BenchSettings
 from pendulum_bench.telemetry import TelemetrySample
 from scripts.bench_control_session import (
-    BAND_KEYS, STEPS, _i2c_cadence, _parse_steps, _select_configs, analyze_burst,
-    burst_band_deltas, build_report_markdown, main, run_session,
+    BAND_KEYS, STEPS, _i2c_cadence, _parse_steps, _select_configs,
+    _validate_session_args, analyze_burst, burst_band_deltas, build_report_markdown,
+    main, run_session,
 )
 from scripts.benchmark_control import PRESETS, SyntheticBoard
 
@@ -153,7 +154,8 @@ class SessionTests(unittest.TestCase):
             for heading in ("# Sessão de bancada pós-flash",
                             "## 1. Verificação", "## 2. Baseline",
                             "## 3. Candidatos", "## 4. Rajada",
-                            "## 5. Trabalho no alvo", "## 6. Segurança"):
+                            "## 5. Taxa do LQR", "## 6. Trabalho no alvo",
+                            "## 7. Segurança"):
                 self.assertIn(heading, markdown)
             self.assertEqual(results["errors"], [])
 
@@ -177,6 +179,41 @@ class SessionTests(unittest.TestCase):
             self.assertGreaterEqual(board.commands.count("SET"), 2)
             self.assertEqual(board.settings, initial_settings)
             self.assertIn("DISABLE", board.commands)
+
+    def test_rates_synthetic_tables_restore_settings_and_report_section(self):
+        board = SyntheticBoard()
+        initial_settings = board.settings
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "sessao"
+            results = run_session(
+                steps=["verify", "rates", "report"], synthetic=True, board=board,
+                output_dir=output, rates_duration_s=1.2, settle_s=0.05,
+            )
+            rates = results["rates"]
+            preset = PRESETS["lqr-rates"]
+            self.assertEqual([run["label"] for run in rates["runs"]],
+                             [config["label"] for config in preset])
+            self.assertEqual([row["control_period_us"] for row in rates["rows"]],
+                             [5000, 2000, 1000, 500])
+            self.assertEqual([round(row["lqr_rate_hz"]) for row in rates["rows"]],
+                             [200, 500, 1000, 2000])
+            self.assertEqual([row["missed_periods"] for row in rates["rows"]],
+                             [0, 0, 0, 0])
+            # A placa sintética publica control_interval_us = control_period_us.
+            for row in rates["rows"]:
+                self.assertAlmostEqual(row["tick_rate_hz"], row["lqr_rate_hz"], delta=1.0)
+            self.assertTrue((output / "rates" / "table.md").exists())
+            self.assertTrue((output / "rates" / "results.json").exists())
+            for run in rates["runs"]:
+                self.assertTrue((Path(run["directory"]) / "capture.json").exists())
+            markdown = (output / "RELATORIO.md").read_text(encoding="utf-8")
+            self.assertIn("## 5. Taxa do LQR", markdown)
+            self.assertIn("LQR 2 kHz", markdown)
+            self.assertIn("Taxa medida do tick", markdown)
+            self.assertEqual(board.settings, initial_settings)
+            self.assertGreaterEqual(board.commands.count("SET"), len(preset))
+            self.assertIn("DISABLE", board.commands)
+            self.assertEqual(results["errors"], [])
 
     def test_burst_synthetic_writes_spectrum_and_report(self):
         board = SyntheticBoard()
@@ -218,6 +255,19 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(selected[0]["label"], "B controle 500 Hz")
         with self.assertRaises(ValueError):
             _select_configs(preset, "config inexistente", "candidatos")
+        self.assertIn("rates", STEPS)
+        self.assertEqual(_parse_steps("rates"), ["rates"])
+        lqr_preset = PRESETS["lqr-rates"]
+        self.assertEqual(len(_select_configs(lqr_preset, "all", "lqr-rates")),
+                         len(lqr_preset))
+        self.assertEqual(_select_configs(lqr_preset, "LQR 1 kHz", "lqr-rates")[0]["label"],
+                         "LQR 1 kHz")
+        with self.assertRaises(ValueError):
+            _select_configs(lqr_preset, "taxa inexistente", "lqr-rates")
+        with self.assertRaises(ValueError):
+            _validate_session_args(baseline_duration_s=1.0, candidates_duration_s=1.0,
+                                   rates_duration_s=0.0, burst_duration_s=1.0,
+                                   settle_s=0.0, spin_speed_rad_s=1.0)
 
     def test_report_markdown_has_safety_section(self):
         results = {
@@ -235,7 +285,7 @@ class SessionTests(unittest.TestCase):
             "errors": [{"step": "burst", "error": "sem quadros"}],
         }
         markdown = build_report_markdown(results)
-        self.assertIn("## 6. Segurança e avisos", markdown)
+        self.assertIn("## 7. Segurança e avisos", markdown)
         self.assertIn("aviso sintético", markdown)
         self.assertIn("sem quadros", markdown)
         self.assertIn("Nenhum ajuste foi gravado na NVS", markdown)
@@ -253,6 +303,19 @@ class CliTests(unittest.TestCase):
             self.assertEqual(summary["steps"], ["verify"])
             self.assertEqual(summary["protocol_version"], 10)
             self.assertIn("relatório", stderr.getvalue())
+
+    def test_cli_synthetic_rates_smoke(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "cli"
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                main(["--synthetic", "--steps", "rates", "--rates-duration", "1.2",
+                      "--rates-configs", "LQR 200 Hz (NVS)", "--output", str(output)])
+            summary = json.loads(stdout.getvalue())
+            self.assertEqual(summary["steps"], ["rates"])
+            self.assertEqual(len(summary["rates"]), 1)
+            self.assertTrue((output / "results.json").exists())
+            self.assertTrue((output / "rates" / "table.md").exists())
 
 
 if __name__ == "__main__":

@@ -13,6 +13,10 @@ Passos (--steps, padrão all):
                 a roda girando (MOTOR de velocidade conservador; exige Kt > 0).
     candidates  roda o preset candidatos (A atual, B/C 500 Hz/1 kHz, D/E
                 aquisição 2 ms) e grava comparison.json/md.
+    rates       compara a taxa do LQR (preset lqr-rates: 200/500 Hz e 1/2 kHz
+                com os ganhos correspondentes) por SET, sem recompilar o
+                firmware; captura curta por taxa e grava rates/table.md com
+                jitter, intervalos do tick, períodos perdidos e trabalho no alvo.
     burst       rajada de 2 kHz por config escolhida (--burst-configs), com a
                 telemetria de ângulos suspensa, e análise por bandas
                 (0-100/150-250/350-450/550-650 Hz).
@@ -36,15 +40,25 @@ haste presa nos passos que acionam o motor):
     python3 -m scripts.bench_control_session --port /dev/ttyUSB0 --steps burst,report \
         --burst-configs "A atual (NVS),B controle 500 Hz,C controle 1 kHz"
 
+    # Compara a taxa do LQR (200/500 Hz/1/2 kHz) sem recompilar o firmware
+    python3 -m scripts.bench_control_session --port /dev/ttyUSB0 --steps rates,report \
+        --rates-duration 10 --output .cache/bench_control/taxa_lqr
+
+    # Taxa do LQR com o controle ligado (haste perto da vertical)
+    python3 -m scripts.bench_control_session --port /dev/ttyUSB0 --steps rates,report \
+        --rates-scenario lqr --rates-duration 10 \
+        --output .cache/bench_control/taxa_lqr_equilibrio
+
     # Sem hardware (CI/smoke): placa sintética, sem abrir serial
     python3 -m scripts.bench_control_session --synthetic \
         --steps verify,baseline,burst,report --baseline-duration 2 \
         --burst-configs "A atual (NVS)" --output .cache/bench_control/sessao_sintetica
 
 Durações: --baseline-duration (padrão 30 s), --candidates-duration (20 s),
---burst-duration (2 s, a janela do firmware) e --settle (0,5 s).
-O relatório final tem as seções de verificação (P7), baseline, candidatos,
-rajada, trabalho no alvo e avisos de segurança.
+--rates-duration (10 s por taxa do LQR), --burst-duration (2 s, a janela do
+firmware) e --settle (0,5 s). O relatório final tem as seções de verificação
+(P7), baseline, candidatos, rajada, taxa do LQR, trabalho no alvo e avisos de
+segurança.
 """
 
 import argparse
@@ -57,7 +71,7 @@ import statistics
 import sys
 import time
 
-from pendulum_bench.bench_metrics import comparison_table, markdown_tables
+from pendulum_bench.bench_metrics import comparison_table, markdown_tables, percentile
 from pendulum_bench.diagnostics import RESET_REASONS
 from pendulum_bench.protocol import DEFAULT_BAUD, VERSION
 from pendulum_bench.session import CONNECTION_CONNECTED
@@ -70,8 +84,9 @@ from scripts.benchmark_control import (
 
 
 SCHEMA = "bench_control_session/1"
-STEPS = ("verify", "baseline", "candidates", "burst", "report")
+STEPS = ("verify", "baseline", "candidates", "rates", "burst", "report")
 CANDIDATES_PRESET = "candidatos"
+RATES_PRESET = "lqr-rates"
 BURST_BANDS = ((0.0, 100.0), (150.0, 250.0), (350.0, 450.0), (550.0, 650.0))
 BAND_KEYS = tuple(f"{low:g}-{high:g}" for low, high in BURST_BANDS)
 # (campo do BurstSample, rótulo, unidade, escala para exibição)
@@ -109,6 +124,10 @@ def _number(value, digits=3):
     if isinstance(value, int):
         return str(value)
     return f"{value:.{digits}f}"
+
+
+def _scaled(value, factor):
+    return None if value is None else value * factor
 
 
 def _table(headers, rows):
@@ -152,10 +171,11 @@ def _select_configs(configs, spec, what):
     return selected
 
 
-def _validate_session_args(*, baseline_duration_s, candidates_duration_s, burst_duration_s,
-                           settle_s, spin_speed_rad_s):
+def _validate_session_args(*, baseline_duration_s, candidates_duration_s, rates_duration_s,
+                           burst_duration_s, settle_s, spin_speed_rad_s):
     for label, value in (("--baseline-duration", baseline_duration_s),
                          ("--candidates-duration", candidates_duration_s),
+                         ("--rates-duration", rates_duration_s),
                          ("--burst-duration", burst_duration_s)):
         if not math.isfinite(value) or value <= 0:
             raise ValueError(f"{label} deve ser positivo")
@@ -402,6 +422,240 @@ def run_candidates(session, *, initial_settings, configs, scenario, duration_s, 
             _comparison_markdown(report), encoding="utf-8")
         result["directory"] = str(directory)
     return result
+
+
+# ---------------------------------------------------------------------------
+# Taxa do LQR: SET por taxa (control_period_us + ganhos), captura curta e tabela.
+# ---------------------------------------------------------------------------
+RATES_COLUMNS = (
+    ("label", "Configuração", None),
+    ("control_period_us", "control_period_us", 0),
+    ("lqr_rate_hz", "Taxa LQR (Hz)", 1),
+    ("control_interval_median_us", "control_interval_us med (µs)", 1),
+    ("control_interval_p95_us", "control_interval_us p95 (µs)", 1),
+    ("tick_rate_hz", "Taxa medida do tick (Hz)", 1),
+    ("missed_periods", "Perd. controle", 0),
+    ("control_frame_rate_hz", "Quadros controle (Hz)", 1),
+    ("pendulum_raw_mrad", "WN bruto haste (mrad)", 3),
+    ("pendulum_filtered_mrad", "WN filtrado haste (mrad)", 3),
+    ("pendulum_gain_db", "Ganho (dB)", 1),
+    ("control_work_median_us", "control_work med (µs)", 1),
+    ("control_work_max_us", "control_work máx (µs)", 0),
+    ("foc_work_median_us", "foc_work med (µs)", 1),
+    ("foc_work_max_us", "foc_work máx (µs)", 0),
+    ("max_age_ms", "Idade máx (ms)", 2),
+)
+
+
+def _timing_metrics(capture, metrics):
+    """Intervalos e trabalho do controle medidos nos diagnósticos da captura."""
+
+    def stats(values, positive=False):
+        clean = [value for value in values
+                 if value is not None and (value > 0 if positive else True)]
+        if not clean:
+            return {"count": 0, "median": None, "p95": None, "max": None, "mean": None}
+        return {
+            "count": len(clean),
+            "median": statistics.median(clean),
+            "p95": percentile(clean, .95),
+            "max": max(clean),
+            "mean": statistics.fmean(clean),
+        }
+
+    # A sessão mantém o último diagnóstico no estado; o primeiro poll de uma
+    # captura pode trazer um quadro anterior à janela (de antes do SET). Filtra
+    # pelo intervalo de telemetria da própria janela.
+    first_us = _get(metrics, "window", "first_time_us")
+    last_us = _get(metrics, "window", "last_time_us")
+
+    def in_window(frame):
+        if first_us is not None and frame.time_us < first_us:
+            return False
+        return last_us is None or frame.time_us <= last_us
+
+    motor_diagnostics = [frame for frame in capture.motor_diagnostic if in_window(frame)]
+    system_diagnostics = [frame for frame in capture.system_diagnostic if in_window(frame)]
+    intervals = stats([frame.control_interval_us for frame in motor_diagnostics],
+                      positive=True)
+    sample_intervals = stats([frame.sample_interval_us for frame in motor_diagnostics],
+                             positive=True)
+    work = stats([frame.control_work_us for frame in system_diagnostics])
+    foc = stats([frame.foc_work_us for frame in system_diagnostics])
+    work_max = [frame.control_work_max_us for frame in system_diagnostics]
+    foc_max = [frame.foc_work_max_us for frame in system_diagnostics]
+    return {
+        "control_interval_us": intervals,
+        "tick_rate_hz": (1e6 / intervals["median"]) if intervals["median"] else None,
+        "sample_interval_us": sample_intervals,
+        "control_work_us": work,
+        "control_work_max_us": max(work_max) if work_max else None,
+        "foc_work_us": foc,
+        "foc_work_max_us": max(foc_max) if foc_max else None,
+        "control_frames": len(capture.control),
+        "control_frame_rate_hz": _get(metrics, "control", "effective_rate_hz"),
+        "firmware_missed_periods": _get(metrics, "control", "firmware_missed_periods"),
+    }
+
+
+def _rates_row(run):
+    settings = run.get("settings") or {}
+    metrics = run.get("metrics") or {}
+    timing = run.get("timing") or {}
+    angle = _get(metrics, "angle_jitter", "pendulum") or {}
+    interval = timing.get("control_interval_us") or {}
+    control_period = settings.get("control_period_us")
+    return {
+        "label": run.get("label"),
+        "control_period_us": control_period,
+        "lqr_rate_hz": (1e6 / control_period) if control_period else None,
+        "control_interval_median_us": interval.get("median"),
+        "control_interval_p95_us": interval.get("p95"),
+        "tick_rate_hz": timing.get("tick_rate_hz"),
+        "missed_periods": timing.get("firmware_missed_periods"),
+        "control_frame_rate_hz": timing.get("control_frame_rate_hz"),
+        "pendulum_raw_mrad": _scaled(_get(angle, "raw", "white_noise_rms"), 1000),
+        "pendulum_filtered_mrad": _scaled(_get(angle, "filtered", "white_noise_rms"), 1000),
+        "pendulum_gain_db": _get(angle, "white_noise_rms_db"),
+        "control_work_median_us": _get(timing, "control_work_us", "median"),
+        "control_work_max_us": timing.get("control_work_max_us"),
+        "foc_work_median_us": _get(timing, "foc_work_us", "median"),
+        "foc_work_max_us": timing.get("foc_work_max_us"),
+        "max_age_ms": _max_age_ms(metrics),
+    }
+
+
+def _rate_cell(value, digits):
+    if value is None:
+        return "—"
+    return f"{value:.{digits}f}"
+
+
+def _rates_table(rows):
+    headers = [title for _key, title, _digits in RATES_COLUMNS]
+    body = [[row.get("label")] + [
+        _rate_cell(row.get(key), digits) for key, _title, digits in RATES_COLUMNS[1:]
+    ] for row in rows]
+    return _table(headers, body)
+
+
+def _rates_notes():
+    return [
+        "Taxa LQR é o ajuste control_period_us (gate em tempo de execução); o "
+        "control_interval_us publicado pelo firmware é o período da task de controle "
+        "do build e não muda com ela.",
+        "Esperado: períodos perdidos ~0, p95 próximo da mediana e control_work/foc_work "
+        "bem abaixo do intervalo do tick.",
+        "No cenário idle o LQR não executa; use --rates-scenario lqr (haste perto da "
+        "vertical) para medir o custo e a estabilidade de cada taxa.",
+        "Os quadros de controle são publicados a 20 Hz; eles não medem a taxa do LQR.",
+        "Compare o jitter entre as taxas: a taxa maior só compensa se o ruído e o "
+        "trabalho no alvo não piorarem.",
+    ]
+
+
+def _rates_markdown(rates):
+    if not rates or not rates.get("rows"):
+        return ["Sem comparação de taxa do LQR.", ""]
+    lines = [
+        f"Cenário: {rates.get('scenario') or '—'} · duração "
+        f"{(rates.get('duration_s') or 0):g} s por taxa "
+        f"(estabilização {(rates.get('settle_s') or 0):g} s).",
+        "",
+        _rates_table(rates["rows"]),
+        "",
+        "Notas:",
+        "",
+    ]
+    lines += [f"- {note}" for note in _rates_notes()]
+    lines.append("")
+    return lines
+
+
+def run_rates(session, *, initial_settings, configs, scenario, duration_s, settle_s,
+              speed_rad_s, synthetic, port, output_dir, progress=None):
+    """Compara a taxa do LQR do preset lqr-rates com SET, sem SAVE."""
+    runs, errors = [], []
+    for index, config in enumerate(configs):
+        label = config["label"]
+        overrides = dict(config.get("settings") or {})
+        try:
+            target = _target_settings(initial_settings, overrides, label)
+            active = _set_settings(session, target)
+        except (OSError, RuntimeError, ValueError) as error:
+            errors.append({"label": label, "error": str(error)})
+            continue
+        directory = (Path(output_dir) / "rates" / f"{index + 1:02d}_{_slug(label)}"
+                     if output_dir is not None else None)
+        if progress:
+            progress(f"taxa do LQR: {label} ({duration_s:g} s)")
+        try:
+            payload, capture = _capture_scenario(
+                session, label=label, scenario=scenario, settings=active,
+                duration_s=duration_s, settle_s=settle_s, speed_rad_s=speed_rad_s,
+                synthetic=synthetic, port=port, overrides=overrides,
+                output_dir=directory,
+            )
+        except (OSError, RuntimeError, ValueError) as error:
+            errors.append({"label": label, "error": str(error)})
+            _stop_motor(session)
+            continue
+        runs.append({
+            "label": label,
+            "directory": str(directory) if directory is not None else None,
+            "settings": payload["settings"],
+            "metrics": payload["metrics"],
+            "warnings": payload["warnings"],
+            "actions": payload["actions"],
+            "timing": _timing_metrics(capture, payload["metrics"]),
+        })
+        _stop_motor(session)
+    rows = [_rates_row(run) for run in runs]
+    result = {
+        "scenario": scenario,
+        "duration_s": duration_s,
+        "settle_s": settle_s,
+        "rows": rows,
+        "runs": runs,
+        "errors": errors,
+        "directory": None,
+    }
+    if output_dir is not None:
+        directory = Path(output_dir) / "rates"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "table.md").write_text("\n".join(_rates_markdown(result)),
+                                             encoding="utf-8")
+        (directory / "results.json").write_text(
+            json.dumps({**result, "schema": SCHEMA, "synthetic": synthetic, "port": port,
+                        "generated_utc": _utc_now()},
+                       indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        result["directory"] = str(directory)
+    return result
+
+
+def _rates_checks(run):
+    """Avisos de timing e de trabalho no alvo de uma taxa medida."""
+    warnings = []
+    timing = run.get("timing") or {}
+    label = run.get("label")
+    missed = timing.get("firmware_missed_periods") or 0
+    if missed:
+        warnings.append(f"taxa {label}: {missed} período(s) perdido(s) no controle.")
+    interval = timing.get("control_interval_us") or {}
+    median = interval.get("median")
+    p95 = interval.get("p95")
+    if median and p95 and p95 > 1.5 * median:
+        warnings.append(f"taxa {label}: intervalo do tick com p95 {p95:.0f} µs "
+                        f"(mediana {median:.0f} µs).")
+    for key, name in (("control_work_max_us", "control_work"),
+                      ("foc_work_max_us", "foc_work")):
+        maximum = timing.get(key)
+        if median and maximum and maximum >= median:
+            warnings.append(f"taxa {label}: {name} máx {maximum} µs maior que o "
+                            f"intervalo do tick ({median:.0f} µs).")
+    if not timing.get("control_frames"):
+        warnings.append(f"taxa {label}: sem quadros de controle na captura.")
+    return warnings
 
 
 # ---------------------------------------------------------------------------
@@ -761,6 +1015,8 @@ def _work_rows(results):
         entries.append((entry.get("label"), entry.get("metrics")))
     for run in (results.get("candidates") or {}).get("runs") or []:
         entries.append((run.get("label"), run.get("metrics")))
+    for run in (results.get("rates") or {}).get("runs") or []:
+        entries.append((f"taxa: {run.get('label')}", run.get("metrics")))
     for run in (results.get("burst") or {}).get("runs") or []:
         entries.append((f"rajada: {run.get('label')}", run.get("metrics")))
     rows = []
@@ -874,6 +1130,10 @@ def _safety_markdown(results):
             run for run in (results.get("candidates") or {}).get("runs") or []):
         lines.append("- Candidatos usam SET (sem SAVE): compare o último conjunto "
                      "aplicado com a GUI ao terminar.")
+    if "rates" in results.get("steps", []) and any(
+            run for run in (results.get("rates") or {}).get("runs") or []):
+        lines.append("- Taxa do LQR: cada taxa é aplicada por SET (sem SAVE) e os "
+                     "ajustes iniciais são restaurados ao final.")
     warnings = results.get("warnings") or []
     errors = results.get("errors") or []
     if warnings:
@@ -926,13 +1186,15 @@ def build_report_markdown(results):
         lines += ["Sem comparação de candidatos.", ""]
     lines += ["## 4. Rajada de 2 kHz", ""]
     lines += _burst_markdown(results.get("burst"))
-    lines += ["## 5. Trabalho no alvo (P7) e taxas", ""]
+    lines += ["## 5. Taxa do LQR", ""]
+    lines += _rates_markdown(results.get("rates"))
+    lines += ["## 6. Trabalho no alvo (P7) e taxas", ""]
     work_rows = _work_rows(results)
     if work_rows:
         lines += _work_markdown(results)
     else:
         lines += ["Sem diagnósticos do sistema nas capturas.", ""]
-    lines += ["## 6. Segurança e avisos", ""]
+    lines += ["## 7. Segurança e avisos", ""]
     lines += _safety_markdown(results)
     return "\n".join(lines)
 
@@ -1027,6 +1289,9 @@ def _collect_warnings(results):
         warnings.extend(_baseline_checks(entry))
     for run in (results.get("candidates") or {}).get("runs") or []:
         warnings.extend(run.get("warnings") or [])
+    for run in (results.get("rates") or {}).get("runs") or []:
+        warnings.extend(run.get("warnings") or [])
+        warnings.extend(_rates_checks(run))
     for run in (results.get("burst") or {}).get("runs") or []:
         warnings.extend(run.get("warnings") or [])
         warnings.extend(_burst_checks(run))
@@ -1040,20 +1305,24 @@ def _collect_warnings(results):
 
 def run_session(*, port=None, baud=DEFAULT_BAUD, synthetic=False, steps=None,
                 output_dir=None, baseline_duration_s=30.0, candidates_duration_s=20.0,
-                burst_duration_s=BURST_DURATION_S, settle_s=0.5, spin=False,
-                spin_speed_rad_s=20.0, candidates_scenario="idle",
-                candidates_configs="all", burst_configs="all", burst_reference=None,
-                board=None, progress=None):
+                rates_duration_s=10.0, burst_duration_s=BURST_DURATION_S, settle_s=0.5,
+                spin=False, spin_speed_rad_s=20.0, candidates_scenario="idle",
+                rates_scenario="idle", candidates_configs="all", rates_configs="all",
+                burst_configs="all", burst_reference=None, board=None, progress=None):
     """Executa a sessão completa e devolve o dicionário gravado em results.json."""
     steps = _parse_steps(steps)
     _validate_session_args(baseline_duration_s=baseline_duration_s,
                            candidates_duration_s=candidates_duration_s,
+                           rates_duration_s=rates_duration_s,
                            burst_duration_s=burst_duration_s, settle_s=settle_s,
                            spin_speed_rad_s=spin_speed_rad_s)
     if candidates_scenario not in SCENARIOS:
         raise ValueError(f"cenário inválido: {candidates_scenario!r}")
+    if rates_scenario not in SCENARIOS:
+        raise ValueError(f"cenário inválido: {rates_scenario!r}")
     preset = PRESETS[CANDIDATES_PRESET]
     candidates = _select_configs(preset, candidates_configs, "preset candidatos")
+    rates = _select_configs(PRESETS[RATES_PRESET], rates_configs, "preset lqr-rates")
     bursts = _select_configs(preset, burst_configs, "preset candidatos")
     output_dir = Path(output_dir) if output_dir is not None else None
     if output_dir is not None:
@@ -1110,6 +1379,22 @@ def run_session(*, port=None, baud=DEFAULT_BAUD, synthetic=False, steps=None,
             else:
                 results["candidates"] = {"sort_by": "label", "rows": [], "runs": [],
                                          "errors": [], "directory": None}
+        if "rates" in steps:
+            if rates:
+                results["rates"] = _run_step(
+                    "rates", errors,
+                    lambda: run_rates(
+                        session, initial_settings=initial_settings, configs=rates,
+                        scenario=rates_scenario, duration_s=rates_duration_s,
+                        settle_s=settle_s, speed_rad_s=spin_speed_rad_s,
+                        synthetic=synthetic, port=results["port"],
+                        output_dir=output_dir, progress=progress),
+                    progress)
+            else:
+                results["rates"] = {"scenario": rates_scenario,
+                                    "duration_s": rates_duration_s,
+                                    "settle_s": settle_s, "rows": [], "runs": [],
+                                    "errors": [], "directory": None}
         if "burst" in steps:
             if not bursts:
                 results["burst"] = {"reference": None, "runs": [], "deltas": {},
@@ -1135,7 +1420,7 @@ def run_session(*, port=None, baud=DEFAULT_BAUD, synthetic=False, steps=None,
     finally:
         _restore_session(session, initial_settings)
         session.close()
-    for section in ("candidates", "burst"):
+    for section in ("candidates", "rates", "burst"):
         errors.extend(((results.get(section) or {}).get("errors")) or [])
     results["errors"] = errors
     results["warnings"] = _collect_warnings(results)
@@ -1173,6 +1458,10 @@ def _summary(results):
         "baseline": [entry.get("label") for entry in results.get("baseline") or []],
         "candidates": [run.get("label")
                        for run in (results.get("candidates") or {}).get("runs") or []],
+        "rates": [{"label": run.get("label"),
+                   "control_period_us": _get(run, "settings", "control_period_us"),
+                   "tick_rate_hz": _get(run, "timing", "tick_rate_hz")}
+                  for run in (results.get("rates") or {}).get("runs") or []],
         "burst": [{"label": run.get("label"),
                    "frames": _get(run, "analysis", "count"),
                    "rate_hz": _get(run, "analysis", "rate_hz")}
@@ -1196,6 +1485,8 @@ def _add_arguments(parser):
                         help="Duração do baseline em segundos")
     parser.add_argument("--candidates-duration", type=float, default=20.0,
                         help="Duração de cada candidato em segundos")
+    parser.add_argument("--rates-duration", type=float, default=10.0,
+                        help="Duração de cada taxa do LQR em segundos")
     parser.add_argument("--burst-duration", type=float, default=BURST_DURATION_S,
                         help="Duração da captura da rajada em segundos")
     parser.add_argument("--settle", type=float, default=0.5,
@@ -1208,6 +1499,10 @@ def _add_arguments(parser):
                         help="Cenário dos candidatos")
     parser.add_argument("--candidates-configs", default="all",
                         help="Labels dos candidatos separados por vírgula, ou all")
+    parser.add_argument("--rates-scenario", choices=SCENARIOS, default="idle",
+                        help="Cenário da comparação de taxa do LQR")
+    parser.add_argument("--rates-configs", default="all",
+                        help="Labels da taxa do LQR separados por vírgula, ou all")
     parser.add_argument("--burst-configs", default="all",
                         help="Labels da rajada separados por vírgula, ou all")
     parser.add_argument("--burst-reference", default=None,
@@ -1232,10 +1527,13 @@ def main(argv=None):
             steps=args.steps, output_dir=output,
             baseline_duration_s=args.baseline_duration,
             candidates_duration_s=args.candidates_duration,
+            rates_duration_s=args.rates_duration,
             burst_duration_s=args.burst_duration, settle_s=args.settle,
             spin=args.spin, spin_speed_rad_s=args.spin_speed,
             candidates_scenario=args.candidates_scenario,
+            rates_scenario=args.rates_scenario,
             candidates_configs=args.candidates_configs,
+            rates_configs=args.rates_configs,
             burst_configs=args.burst_configs, burst_reference=args.burst_reference,
             progress=progress,
         )
