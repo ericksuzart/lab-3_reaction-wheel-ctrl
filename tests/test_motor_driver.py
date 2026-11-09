@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 HEADERS = (
     "esp_err.h", "esp_timer.h", "esp_rom_sys.h", "sdkconfig.h",
     "driver/gpio.h", "driver/ledc.h", "esp_adc/adc_cali.h",
-    "esp_adc/adc_oneshot.h", "esp_adc/adc_cali_scheme.h",
+    "esp_adc/adc_oneshot.h", "esp_adc/adc_continuous.h", "esp_adc/adc_cali_scheme.h",
     "driver/i2c_master.h",
 )
 

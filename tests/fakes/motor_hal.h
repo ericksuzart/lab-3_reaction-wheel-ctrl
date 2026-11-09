@@ -41,3 +41,40 @@ esp_err_t ledc_update_duty(int, ledc_channel_t);
 uint32_t ledc_get_duty(int, ledc_channel_t);
 esp_err_t adc_oneshot_new_unit(const adc_oneshot_unit_init_cfg_t *, adc_oneshot_unit_handle_t *);
 void esp_rom_delay_us(uint32_t);
+
+// Interface mínima do ADC contínuo (DMA) para o harness nativo do MotorDriver.
+using adc_continuous_handle_t = void *;
+using adc_digi_convert_mode_t = int;
+using adc_digi_output_format_t = int;
+constexpr int ADC_CONV_SINGLE_UNIT_1 = 1;
+constexpr int ADC_DIGI_OUTPUT_FORMAT_TYPE1 = 0;
+struct adc_digi_pattern_config_t
+{
+    uint8_t atten, channel, unit, bit_width;
+};
+struct adc_continuous_handle_cfg_t
+{
+    uint32_t max_store_buf_size, conv_frame_size;
+    struct
+    {
+        uint32_t flush_pool : 1;
+    } flags;
+};
+struct adc_continuous_config_t
+{
+    uint32_t pattern_num;
+    adc_digi_pattern_config_t * adc_pattern;
+    uint32_t sample_freq_hz;
+    adc_digi_convert_mode_t conv_mode;
+    adc_digi_output_format_t format;
+};
+esp_err_t adc_continuous_new_handle(const adc_continuous_handle_cfg_t *, adc_continuous_handle_t *);
+esp_err_t adc_continuous_config(adc_continuous_handle_t, const adc_continuous_config_t *);
+esp_err_t adc_continuous_start(adc_continuous_handle_t);
+esp_err_t adc_continuous_read(adc_continuous_handle_t,
+                              uint8_t *,
+                              uint32_t,
+                              uint32_t *,
+                              uint32_t);
+esp_err_t adc_continuous_stop(adc_continuous_handle_t);
+esp_err_t adc_continuous_io_to_channel(int, adc_unit_t *, adc_channel_t *);

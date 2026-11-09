@@ -1,7 +1,7 @@
 #pragma once
 
 #include <esp_adc/adc_cali.h>
-#include <esp_adc/adc_oneshot.h>
+#include <esp_adc/adc_continuous.h>
 
 #include "control/control_sample.h"
 #include "config/motor_command.h"
@@ -84,7 +84,21 @@ class MotorDriver
     float motion_speed_rad_s = 0;
     float velocity_integral_nm = 0;
     AngleSample motion_previous_sample;
-    adc_oneshot_unit_handle_t adc_handle = nullptr;
+    // ADC1 contínuo (DMA) para as correntes: a conversão fica em segundo plano
+    // e o tick do FOC só drena os frames prontos, sem busy-wait de ~150 us por
+    // canal do controlador RTC oneshot.
+    adc_continuous_handle_t adc_handle = nullptr;
+    // Buffer de drenagem múltiplo do frame de 4 bytes (2 canais x 2 bytes).
+    uint8_t adc_drain_buffer[32]{};
+    // Instante da última drenagem, usado para estimar o carimbo das conversões.
+    int64_t adc_last_read_us = 0;
+    // Última amostra válida: o mesmo tick pode ler as correntes duas vezes
+    // (baseline e pulso da identificação de indutância); sem frame novo,
+    // reutiliza o valor em vez de falhar.
+    int current_raw[2] = {-1, -1};
+    int64_t current_time_us[2] = {0, 0};
+    int64_t adc_last_sample_us = 0;
+    bool current_sample_valid = false;
     adc_cali_handle_t adc_calibration = nullptr;
     adc_cali_handle_t pending_adc_calibration = nullptr;
     adc_channel_t current_channels[2]{};

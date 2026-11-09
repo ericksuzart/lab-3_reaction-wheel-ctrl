@@ -21,6 +21,12 @@ static bool pwm_stuck = false;
 static int enable_level = 0;
 static bool enable_stuck_low = false;
 static esp_err_t adc_error = ESP_OK;
+static esp_err_t adc_continuous_error = ESP_OK;
+static bool adc_continuous_stalled = false;
+static bool adc_continuous_started = false;
+static uint8_t continuous_pending[512]{};
+static uint32_t continuous_pending_bytes = 0;
+static int64_t continuous_next_frame_us = 0;
 static esp_err_t pwm_error = ESP_OK;
 static int voltages_mv[2] = {1650, 1650};
 static double rotor_angle = 1.3;
@@ -210,6 +216,163 @@ esp_err_t adc_oneshot_read(adc_oneshot_unit_handle_t, adc_channel_t channel, int
     else
         *raw = voltages_mv[channel];
     return adc_error;
+}
+// Converte a corrente simulada no instante da conversão. As duas conversões de
+// um frame acontecem 50 us apart, então o valor é avaliado no tempo de cada uma
+// (a planta é integrada até esse instante e o relógio é restaurado).
+static int continuous_current_raw_at(unsigned index, int64_t at_us)
+{
+    if (!(rl_model || kv_model || tracking || motion_model))
+        return voltages_mv[index];
+    const int64_t saved_clock_us = clock_us;
+    if (at_us >= electrical_time_us)
+    {
+        clock_us = at_us;
+        evolve_currents();
+    }
+    const double theta = rotor_angle * 7 - electrical_zero;
+    const double alpha = kv_model ? -kv_direction * 0.02 * std::sin(theta) : current_alpha;
+    const double beta = kv_model ? kv_direction * 0.02 * std::cos(theta) : current_beta;
+    const double current = index == 0 ? alpha : -0.5 * alpha + std::sqrt(3.0) / 2 * beta;
+    int raw = static_cast<int>(std::lround(1650 + current * 500));
+    if (adc_noise_reads && ++adc_current_reads % adc_noise_reads == 0)
+        raw += 8;  // Surto isolado de 16 mA; não deve encerrar todo o ensaio.
+    if (adc_freeze_current)
+        raw = 1650;
+    clock_us = saved_clock_us;
+    return raw;
+}
+
+// Fila do DMA: um frame (2 conversões = 4 B) a cada 100 us de relógio falso,
+// coerente com 20 kHz de taxa total de conversão (50 us por conversão).
+static void continuous_push_frame(int64_t frame_start_us)
+{
+    if (continuous_pending_bytes + 4 > sizeof(continuous_pending))
+    {
+        // Overrun: descarta o frame mais antigo (equivale a flush_pool).
+        std::memmove(continuous_pending, continuous_pending + 4, continuous_pending_bytes - 4);
+        continuous_pending_bytes -= 4;
+    }
+    const int64_t conversion_b_us = frame_start_us + 50;
+    uint16_t frame[2] = {
+      static_cast<uint16_t>((3U << 12) |
+                            static_cast<unsigned>(continuous_current_raw_at(0, frame_start_us))),
+      static_cast<uint16_t>((0U << 12) |
+                            static_cast<unsigned>(continuous_current_raw_at(1, conversion_b_us)))};
+    std::memcpy(continuous_pending + continuous_pending_bytes, frame, sizeof(frame));
+    continuous_pending_bytes += sizeof(frame);
+}
+
+static void continuous_push_frame_now()
+{
+    if (continuous_pending_bytes + 4 > sizeof(continuous_pending))
+    {
+        std::memmove(continuous_pending, continuous_pending + 4, continuous_pending_bytes - 4);
+        continuous_pending_bytes -= 4;
+    }
+    uint16_t frame[2] = {
+      static_cast<uint16_t>((3U << 12) |
+                            static_cast<unsigned>(continuous_current_raw_at(0, clock_us))),
+      static_cast<uint16_t>((0U << 12) |
+                            static_cast<unsigned>(continuous_current_raw_at(1, clock_us)))};
+    std::memcpy(continuous_pending + continuous_pending_bytes, frame, sizeof(frame));
+    continuous_pending_bytes += sizeof(frame);
+}
+
+static void continuous_produce_frames()
+{
+    if (!adc_continuous_started)
+        return;
+    if (clock_us - continuous_next_frame_us > 5000)
+        continuous_next_frame_us = clock_us - 100 * 100;  // pula lacuna longa
+    // Um frame fica pronto quando a segunda conversão (B, a +50 us) termina.
+    while (continuous_next_frame_us + 50 <= clock_us)
+    {
+        continuous_push_frame(continuous_next_frame_us);
+        continuous_next_frame_us += 100;
+    }
+}
+
+esp_err_t adc_continuous_new_handle(const adc_continuous_handle_cfg_t * config,
+                                    adc_continuous_handle_t * handle)
+{
+    assert(config->conv_frame_size == 4);
+    assert(config->max_store_buf_size >= config->conv_frame_size);
+    assert(config->flags.flush_pool == 1);
+    *handle = &clock_us;
+    adc_continuous_started = false;
+    adc_continuous_stalled = false;
+    adc_continuous_error = ESP_OK;
+    continuous_pending_bytes = 0;
+    continuous_next_frame_us = 0;
+    return ESP_OK;
+}
+esp_err_t adc_continuous_io_to_channel(int pin, adc_unit_t * unit, adc_channel_t * channel)
+{
+    // ESP32: GPIO39 = ADC1_CH3 (OUT1_CS) e GPIO36 = ADC1_CH0 (OUT2_CS).
+    *unit = ADC_UNIT_1;
+    *channel = pin == CONFIG_M0_OUT1_CS_GPIO ? 3 : 0;
+    return ESP_OK;
+}
+esp_err_t adc_continuous_config(adc_continuous_handle_t, const adc_continuous_config_t * config)
+{
+    assert(config->pattern_num == 2);
+    assert(config->sample_freq_hz == 20000);
+    assert(config->conv_mode == ADC_CONV_SINGLE_UNIT_1);
+    assert(config->format == ADC_DIGI_OUTPUT_FORMAT_TYPE1);
+    assert(config->adc_pattern[0].channel == 3 && config->adc_pattern[0].unit == ADC_UNIT_1 &&
+           config->adc_pattern[0].atten == ADC_ATTEN_DB_12 &&
+           config->adc_pattern[0].bit_width == ADC_BITWIDTH_12);
+    assert(config->adc_pattern[1].channel == 0 && config->adc_pattern[1].unit == ADC_UNIT_1);
+    return ESP_OK;
+}
+esp_err_t adc_continuous_start(adc_continuous_handle_t)
+{
+    adc_continuous_started = true;
+    continuous_next_frame_us = clock_us;
+    continuous_pending_bytes = 0;
+    return ESP_OK;
+}
+esp_err_t adc_continuous_stop(adc_continuous_handle_t)
+{
+    adc_continuous_started = false;
+    return ESP_OK;
+}
+esp_err_t adc_continuous_read(adc_continuous_handle_t,
+                              uint8_t * buffer,
+                              uint32_t length_max,
+                              uint32_t * out_length,
+                              uint32_t timeout_ms)
+{
+    *out_length = 0;
+    if (!adc_continuous_started)
+        return ESP_ERR_INVALID_STATE;
+    if (adc_error != ESP_OK)
+        return adc_error;
+    if (adc_continuous_error != ESP_OK)
+        return adc_continuous_error;
+    if (adc_continuous_stalled)
+        return ESP_ERR_TIMEOUT;
+    continuous_produce_frames();
+    if (continuous_pending_bytes == 0 && timeout_ms > 0)
+    {
+        // O driver real bloqueia até o próximo frame do DMA. No harness o
+        // instante não avança: entrega um frame novo com as duas conversões no
+        // instante atual, como a leitura síncrona antiga.
+        continuous_push_frame_now();
+        continuous_next_frame_us = clock_us + 50;
+    }
+    if (continuous_pending_bytes == 0)
+        return ESP_ERR_TIMEOUT;
+    uint32_t bytes = std::min<uint32_t>(length_max, continuous_pending_bytes);
+    bytes -= bytes % 4;  // só entrega frames completos (2 canais)
+    if (bytes == 0)
+        return ESP_ERR_INVALID_ARG;
+    std::memcpy(buffer, continuous_pending, bytes);
+    std::memmove(continuous_pending, continuous_pending + bytes, continuous_pending_bytes - bytes);
+    continuous_pending_bytes -= bytes;
+    *out_length = bytes;
+    return ESP_OK;
 }
 esp_err_t adc_cali_create_scheme_line_fitting(const adc_cali_line_fitting_config_t *,
                                               adc_cali_handle_t * handle)
@@ -482,7 +645,9 @@ static void test_encoder_identification(ReadMode mode, bool reversed)
                 assert(!published.i2c_valid && published.i2c_error == ESP_FAIL);
             else
                 assert(published.i2c_valid && published.voltage_mv == -1);
-            filter_difference = std::max(filter_difference,
+            // Conversão explícita: angle_math.h tem versões float e double de
+            // angle_difference; o máximo é comparado em double.
+            filter_difference = std::max<double>(filter_difference,
               std::abs(angle_difference(published.angle_rad, published.raw_angle_rad)));
         }
         const auto error = driver.update(published, clock_us);
@@ -1162,5 +1327,27 @@ int main(int argc, char ** argv)
     assert(driver.get_diagnostic().fault == MotorFault::SPIN_STALL);
     assert(driver.get_identification().stage == 11);
     tracking = false;
+
+    // ADC contínuo: falha do driver/DMA vira MotorFault::ADC, como no oneshot.
+    driver.apply_settings(settings);
+    offsets(driver);
+    adc_continuous_error = ESP_ERR_INVALID_STATE;
+    clock_us += 500;
+    assert(driver.update(sample(), clock_us) == ESP_ERR_INVALID_STATE);
+    assert(driver.get_diagnostic().fault == MotorFault::ADC && enable_level == 0);
+    adc_continuous_error = ESP_OK;
+
+    // Overrun/pool vazio não pode travar o tick: a drenagem usa timeout zero.
+    driver.apply_settings(settings);
+    offsets(driver);
+    adc_continuous_stalled = true;
+    clock_us += 500;
+    const int64_t stall_started_us = clock_us;
+    assert(driver.update(sample(), clock_us) == ESP_ERR_TIMEOUT);
+    assert(driver.get_diagnostic().fault == MotorFault::ADC);
+    assert(clock_us - stall_started_us < 50000);
+    adc_continuous_stalled = false;
+    driver.apply_settings(settings);
+    offsets(driver);
     test_motion_with_current_loop();
 }

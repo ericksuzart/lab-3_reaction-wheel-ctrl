@@ -17,7 +17,8 @@ class MotorAlignmentTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         headers = ("esp_err.h", "esp_timer.h", "esp_rom_sys.h", "sdkconfig.h",
                    "driver/gpio.h", "driver/ledc.h", "esp_adc/adc_cali.h",
-                   "esp_adc/adc_oneshot.h", "esp_adc/adc_cali_scheme.h", "driver/i2c_master.h")
+                   "esp_adc/adc_oneshot.h", "esp_adc/adc_continuous.h",
+                   "esp_adc/adc_cali_scheme.h", "driver/i2c_master.h")
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
             for name in headers:

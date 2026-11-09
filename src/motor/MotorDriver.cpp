@@ -20,6 +20,19 @@ static constexpr auto enable_pin = static_cast<gpio_num_t>(CONFIG_M0_EN_GPIO);
 static constexpr float sqrt_three = 1.732050808F;
 static constexpr unsigned pwm_frequency_hz = 25000;
 static constexpr unsigned pwm_period_us = 1000000 / pwm_frequency_hz;
+// Correntes no ADC1 em modo contínuo (DMA). Cada conversão oneshot pelo
+// controlador RTC bloqueava ~150 us dentro do tick do FOC; no modo contínuo o
+// controlador digital converte em segundo plano e o tick só lê a última
+// amostra pronta (~2 us). 20 kHz no total do pattern = 10 kHz por canal.
+// A amostragem é assíncrona à PWM por enquanto; disparar no centro da PWM
+// (etapa futura) reduziria o ripple de corrente medido.
+static constexpr uint32_t current_sample_frequency_hz = 20000;
+// Resultado de cada conversão no DMA: 12 bits de dado + 4 bits de canal
+// (SOC_ADC_DIGI_RESULT_BYTES = 2 no ESP32). Dois canais fecham um frame de 4 B.
+static constexpr uint32_t adc_result_bytes = 2;
+static constexpr uint32_t adc_frame_bytes = 2 * adc_result_bytes;
+// ~10 ms de amostras (20 kHz x 2 B/s) com margem: o tick drena a cada 500 us.
+static constexpr uint32_t adc_store_bytes = 512;
 
 namespace
 {
@@ -116,22 +129,43 @@ esp_err_t MotorDriver::init(const BenchSettings & initial_settings)
     }
     if (error != ESP_OK)
         return error;
-    adc_oneshot_unit_init_cfg_t adc_config{};
-    adc_config.unit_id = ADC_UNIT_1;
-    error = adc_oneshot_new_unit(&adc_config, &adc_handle);
+    adc_continuous_handle_cfg_t adc_config{};
+    adc_config.max_store_buf_size = adc_store_bytes;
+    adc_config.conv_frame_size = adc_frame_bytes;
+    // Overrun do pool descarta a amostra mais antiga em vez de travar o driver.
+    adc_config.flags.flush_pool = 1;
+    error = adc_continuous_new_handle(&adc_config, &adc_handle);
     if (error != ESP_OK)
         return error;
-    const adc_oneshot_chan_cfg_t channel_config = {ADC_ATTEN_DB_12, ADC_BITWIDTH_12};
+    adc_digi_pattern_config_t pattern[2]{};
     for (unsigned index = 0; index < 2; ++index)
     {
         adc_unit_t unit = ADC_UNIT_1;
-        error = adc_oneshot_io_to_channel(current_pins[index], &unit, &current_channels[index]);
+        error = adc_continuous_io_to_channel(current_pins[index], &unit, &current_channels[index]);
         if (error != ESP_OK || unit != ADC_UNIT_1)
             return error != ESP_OK ? error : ESP_ERR_INVALID_ARG;
-        error = adc_oneshot_config_channel(adc_handle, current_channels[index], &channel_config);
-        if (error != ESP_OK)
-            return error;
+        // Canal 0 = GPIO39 (OUT1_CS) e canal 1 = GPIO36 (OUT2_CS), mesma
+        // ordem usada por read_currents ao montar fase A e fase B.
+        pattern[index].atten = ADC_ATTEN_DB_12;
+        pattern[index].channel = static_cast<uint8_t>(current_channels[index]);
+        pattern[index].unit = ADC_UNIT_1;
+        pattern[index].bit_width = ADC_BITWIDTH_12;
     }
+    adc_continuous_config_t continuous_config{};
+    continuous_config.pattern_num = 2;
+    continuous_config.adc_pattern = pattern;
+    continuous_config.sample_freq_hz = current_sample_frequency_hz;
+    continuous_config.conv_mode = ADC_CONV_SINGLE_UNIT_1;
+    continuous_config.format = ADC_DIGI_OUTPUT_FORMAT_TYPE1;
+    error = adc_continuous_config(adc_handle, &continuous_config);
+    if (error != ESP_OK)
+        return error;
+    error = adc_continuous_start(adc_handle);
+    if (error != ESP_OK)
+        return error;
+    // Marca que ainda não houve drenagem; a primeira leitura pode esperar a
+    // primeira conversão (alguns períodos de amostragem).
+    adc_last_read_us = 0;
     adc_cali_line_fitting_config_t calibration{};
     calibration.unit_id = ADC_UNIT_1;
     calibration.atten = ADC_ATTEN_DB_12;
@@ -192,6 +226,13 @@ void MotorDriver::apply_settings(const BenchSettings & requested)
     identification.torque_constant_unm_a = settings.torque_constant_unm_a;
     offset_count = 0;
     offset_sums_mv[0] = offset_sums_mv[1] = 0;
+    // ADC contínuo: invalida a amostra retida; a próxima leitura espera um frame
+    // novo (a referência de calibração pode ter mudado com adc_vref_mv).
+    adc_last_read_us = 0;
+    adc_last_sample_us = 0;
+    current_sample_valid = false;
+    current_raw[0] = current_raw[1] = -1;
+    current_time_us[0] = current_time_us[1] = 0;
     const MotorAlignment previous_alignment = alignment;
     alignment = {};
     restore_alignment(previous_alignment);
@@ -204,30 +245,114 @@ esp_err_t MotorDriver::read_currents(float & phase_a, float & phase_b, bool offs
     diagnostic.adc_voltage_a_mv = diagnostic.adc_voltage_b_mv = -1;
     diagnostic.offset_a_mv = offset_count >= 128 ? static_cast<int16_t>(std::lround(offsets_mv[0])) : -1;
     diagnostic.offset_b_mv = offset_count >= 128 ? static_cast<int16_t>(std::lround(offsets_mv[1])) : -1;
+
+    // Drena tudo o que o DMA já converteu, sem bloquear o tick. Fica a última
+    // amostra de cada canal; termina quando o pool não tem mais frames.
+    int raw[2] = {-1, -1};
+    uint32_t total_results = 0;
+    const auto drain_frames = [&](uint32_t timeout_ms) {
+        for (;;)
+        {
+            uint32_t length = 0;
+            const esp_err_t error = adc_continuous_read(
+              adc_handle, adc_drain_buffer, sizeof(adc_drain_buffer), &length, timeout_ms);
+            if (error != ESP_OK)
+                return error;
+            const uint32_t results = length / adc_result_bytes;
+            for (uint32_t offset = 0; offset < results; ++offset)
+            {
+                uint16_t value = 0;
+                std::memcpy(&value, adc_drain_buffer + offset * adc_result_bytes, sizeof(value));
+                // Formato TYPE1 (o único do ESP32 no DMA): 12 bits de dado e 4 de canal.
+                const unsigned channel = value >> 12;
+                const int sample_raw = static_cast<int>(value & 0x0FFF);
+                const unsigned slot = channel == static_cast<unsigned>(current_channels[0]) ? 0U :
+                                      channel == static_cast<unsigned>(current_channels[1]) ? 1U : 2U;
+                if (slot > 1)
+                    continue;  // canal inesperado no pattern: descarta
+                raw[slot] = sample_raw;
+            }
+            total_results += results;
+            timeout_ms = 0;  // só o primeiro read pode esperar; o resto é drenagem
+            if (length == 0)
+                return ESP_ERR_TIMEOUT;
+        }
+    };
+
+    // Primeiro uso após o start: a primeira conversão leva um período de
+    // amostragem (espera única de até 2 ms). Depois disso nunca bloqueia.
+    esp_err_t drain_error = drain_frames(adc_last_read_us == 0 ? 2 : 0);
+    bool fresh_sample = total_results > 0 && raw[0] >= 0 && raw[1] >= 0;
+    if (sample_times_us != nullptr && adc_last_read_us != 0)
+    {
+        // Identificação: o carimbo precisa ser do instante da leitura, não da
+        // idade do buffer. Descarta frames antigos e espera o próximo frame do
+        // DMA (uma conversão a cada 50 us); bloqueio de até 1 ms fica restrito
+        // a este caminho, nunca ao tick do FOC.
+        (void)drain_frames(0);
+        raw[0] = raw[1] = -1;
+        total_results = 0;
+        drain_error = drain_frames(1);
+        fresh_sample = total_results > 0 && raw[0] >= 0 && raw[1] >= 0;
+    }
+    if (drain_error != ESP_OK && drain_error != ESP_ERR_TIMEOUT)
+        return drain_error;  // driver parado/sem memória: falha de ADC no chamador
+
+    // Carimbo estimado de cada conversão. O frame mais novo terminou agora (a
+    // leitura bloqueante retorna na conclusão do frame), então as conversões
+    // anteriores ficam um período de amostragem antes uma da outra. As
+    // conversões usam o mesmo domínio de clock do esp_timer (PLL/APB).
+    const int64_t now_us = esp_timer_get_time();
+    const int64_t sample_period_us = 1000000 / static_cast<int64_t>(current_sample_frequency_hz);
+    int64_t conversion_us[2] = {current_time_us[0], current_time_us[1]};
+    if (fresh_sample)
+    {
+        // O frame mais novo terminou nesta leitura; o carimbo é o instante da
+        // leitura (a amostragem assíncrona do DMA não expõe o instante exato da
+        // conversão dentro do frame; erro máximo de um período).
+        for (unsigned index = 0; index < 2; ++index)
+        {
+            conversion_us[index] = now_us;
+            current_raw[index] = raw[index];
+            current_time_us[index] = now_us;
+        }
+        adc_last_read_us = now_us;
+        adc_last_sample_us = now_us;
+        current_sample_valid = true;
+    }
+    else
+    {
+        // Sem frame novo: o DMA pode estar parado (falha) ou a leitura apenas
+        // repetir a amostra do mesmo tick. Repetir por muito tempo mascararia
+        // uma falha de aquisição, então a amostra retida só vale 3 períodos.
+        if (!current_sample_valid || now_us - adc_last_sample_us > 3 * sample_period_us)
+            return ESP_ERR_TIMEOUT;
+        for (unsigned index = 0; index < 2; ++index)
+            raw[index] = current_raw[index];
+    }
+
     float values[2]{};
     for (unsigned index = 0; index < 2; ++index)
     {
-        int raw = 0;
         int voltage_mv = 0;
-        const int64_t before_us = sample_times_us ? esp_timer_get_time() : 0;
-        esp_err_t error = adc_oneshot_read(adc_handle, current_channels[index], &raw);
-        if (sample_times_us)
-            sample_times_us[index] = (before_us + esp_timer_get_time()) / 2;
-        if (error == ESP_OK)
-            error = adc_cali_raw_to_voltage(adc_calibration, raw, &voltage_mv);
+        const esp_err_t error = adc_cali_raw_to_voltage(adc_calibration, raw[index], &voltage_mv);
         if (error != ESP_OK)
             return error;
         if (index == 0)
             diagnostic.adc_voltage_a_mv = static_cast<int16_t>(voltage_mv);
         else
             diagnostic.adc_voltage_b_mv = static_cast<int16_t>(voltage_mv);
-        if (raw <= 8 || raw >= 4087 || voltage_mv < 100 || voltage_mv > 3000)
+        if (raw[index] <= 8 || raw[index] >= 4087 || voltage_mv < 100 || voltage_mv > 3000)
             return ESP_ERR_INVALID_RESPONSE;
         if (offsets_only)
             offset_sums_mv[index] += static_cast<float>(voltage_mv);
         // R010 (10 mOhm) e INA181A2 (ganho 50): 500 mV/A. Os dois canais crescem
         // com a corrente positiva, conforme medido na V3.2 Plus da bancada.
-        values[index] = (static_cast<float>(voltage_mv) - offsets_mv[index]) / 500.0F;
+        // * 0.002F equivale a dividir por 500 sem a divisão float (o ESP32 não
+        // tem divisão em hardware); diferença só de arredondamento float.
+        values[index] = (static_cast<float>(voltage_mv) - offsets_mv[index]) * 0.002F;
+        if (sample_times_us)
+            sample_times_us[index] = conversion_us[index];
     }
     phase_a = values[0];
     phase_b = values[1];
