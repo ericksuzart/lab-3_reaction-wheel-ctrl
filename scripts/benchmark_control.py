@@ -106,6 +106,26 @@ PRESETS = {
         {"label": "controle 500 Hz", "settings": {"control_period_us": 2000}},
         {"label": "controle 1 kHz", "settings": {"control_period_us": 1000}},
     ),
+    # Ganhos recalculados para cada período com docs/measurements/lqr_model_2026-11-03.json.
+    # A proporção não muda muito com o período; o que muda é a estabilidade discretizada.
+    "lqr-rates": (
+        {"label": "LQR 200 Hz (NVS)",
+         "settings": {"control_period_us": 5000, "lqr_angle_gain_micro": -1355708,
+                      "lqr_pendulum_rate_gain_micro": -156108,
+                      "lqr_wheel_rate_gain_micro": -2126}},
+        {"label": "LQR 500 Hz",
+         "settings": {"control_period_us": 2000, "lqr_angle_gain_micro": -1394771,
+                      "lqr_pendulum_rate_gain_micro": -160224,
+                      "lqr_wheel_rate_gain_micro": -2197}},
+        {"label": "LQR 1 kHz",
+         "settings": {"control_period_us": 1000, "lqr_angle_gain_micro": -1408139,
+                      "lqr_pendulum_rate_gain_micro": -161631,
+                      "lqr_wheel_rate_gain_micro": -2222}},
+        {"label": "LQR 2 kHz (tick 500 us)",
+         "settings": {"control_period_us": 500, "lqr_angle_gain_micro": -1414889,
+                      "lqr_pendulum_rate_gain_micro": -162341,
+                      "lqr_wheel_rate_gain_micro": -2234}},
+    ),
     "acquisition": (
         {"label": "motor 5 ms / haste 10 ms (padrão)", "settings": {}},
         {"label": "motor 2 ms / haste 5 ms",
