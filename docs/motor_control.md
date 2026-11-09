@@ -1189,3 +1189,28 @@ As capturas e relatórios brutos ficam em `.cache/bench_control/` e
 `.cache/lead/`. A validação da maior taxa estável, do equilíbrio em malha
 fechada e do ruído audível continua em andamento.
 
+
+#### Caminho quente em IRAM — 4 a 10 kHz — 09/11/2026
+
+Os picos de 150 a 250 us que apareciam com a ponte armada não vinham do
+cálculo do FOC: eram cache miss de instrução. O código do laço rodava do flash
+(40 MHz, DIO) e o bench_link_task do outro núcleo disputava o cache; com a
+telemetria desligada o pior caso continuava em 268-399 us. Mover as funções
+quentes para IRAM (IRAM_ATTR em control_task, MotorDriver::update,
+read_currents, set_voltage_rotation, record_*, check_sample, update_motion,
+disable, set_torque e no núcleo do Controller) tornou o tick determinístico.
+Em seguida saíram do flash também o sqrtf do caminho comum (comparação de
+quadrados), o arredondamento dos offsets (feito uma vez por calibração) e a API
+do LEDC (CONFIG_LEDC_CTRL_FUNC_IN_IRAM); o LQR passou a usar grade absoluta
+(next_control_us += período), sem deslocar fase quando um tick atrasa.
+
+| Tick do FOC | Intervalo medido | Controle armado (méd/máx) | FOC armado (méd/máx) | Perdas reais |
+| ---: | ---: | ---: | ---: | --- |
+| 250 us (4 kHz) | 242 us | 48 / 85 us | 32 / 67 us | ~0 |
+| 125 us (8 kHz) | 130 us | 45 / 86 us | 30 / 68 us | 0,016% dos ticks (giro de 12 s sem falhas) |
+| 100 us (10 kHz) | 100 us | 44-45 / 135-136 us | 30 / 120-122 us | ~0,07% dos ticks (giro de 12 s sem falhas) |
+
+Antes do IRAM, o tick de 4 kHz ficava em 153-156 us de média e 287-383 us de
+máximo, pulando ~3,6% dos ticks. Com o caminho quente em IRAM o FOC opera a
+10 kHz (5x a taxa original de 2 kHz), com o LQR agendado em 1 kHz sobre esse
+tick; a validação de malha fechada em 10 kHz depende de soltar a haste.
