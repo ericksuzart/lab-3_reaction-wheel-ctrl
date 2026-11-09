@@ -59,9 +59,10 @@ class AS5600_driver
 
     AngleSample last_sample;
 
-    // Ângulo desembrulhado do filtro; fica em float para não pagar soft-float
-    // de double a cada amostra.
-    float continuous_angle_rad = 0.0F;
+    // Ângulo desembrulhado do filtro. Fica em double: o acumulador cresce sem
+    // limite com a roda girando e float perde resolução na soma dos incrementos.
+    // São poucas operações double por amostra, fora do laço crítico do filtro.
+    double continuous_angle_rad = 0.0;
     float previous_angle_rad = 0.0F;
     bool filter_initialized = false;
     // A conferência de CONF_H/L vale por 100 ms nos dois modos; commit_settings

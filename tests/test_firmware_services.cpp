@@ -508,6 +508,52 @@ static void test_encoder_filters()
     assert(std::abs(motor.read_angle().angle_rad - full_turn_rad / 2) < 1e-6);
 }
 
+// O acumulador desembrulhado cresce sem limite com a roda girando: 60 s a
+// ~10,5 rad/s acumulam ~628 rad. Em float, a soma dos incrementos acumulava
+// ~4,3e-2 rad de erro; com o acumulador em double fica em ~7,4e-6 rad.
+// O passo de 20 mV (1/120 de volta) mantém a rampa do ADC fake exata.
+static void test_continuous_rotation_precision()
+{
+    AS5600_driver motor;
+    BenchSettings settings;
+    settings.motor_min_mv = 400;
+    settings.motor_max_mv = 2800;
+    settings.oversampling = 1;
+    devices[0] = {};
+    devices[0].config = 0x10;  // REDUCED, sem escrita de CONF.
+    devices[0].status = 0x20;
+    measured_mv = 1600;
+    assert(motor.init({13, 0, 23, 5}, &measured_mv, settings, true) == ESP_OK);
+
+    constexpr int sample_count = 12000;
+    constexpr int reference_index = 1000;  // 5 s: transiente do filtro terminado.
+    constexpr int voltage_step_mv = 20;
+    constexpr int range_mv = 2400;  // uma volta completa em 400..2800 mV.
+    float reference_angle_rad = 0.0F;
+    float final_angle_rad = 0.0F;
+    for (int index = 0; index < sample_count; ++index)
+    {
+        // Cada read_angle avança o relógio fake ~3 ms (5 ms quando atualiza a
+        // referência I2C); reancorar o início da leitura mantém 5 ms de período.
+        clock_us = 1000000 + static_cast<int64_t>(index) * 5000;
+        measured_mv = settings.motor_min_mv + (1200 + index * voltage_step_mv) % range_mv;
+        const auto sample = motor.read_angle();
+        assert(sample.valid);
+        if (index == reference_index)
+            reference_angle_rad = sample.angle_rad;
+        final_angle_rad = sample.angle_rad;
+    }
+
+    const double true_difference_rad = static_cast<double>(sample_count - 1 - reference_index) *
+                                       voltage_step_mv / range_mv * full_turn_rad;
+    const double measured_difference_rad =
+      static_cast<double>(angle_difference(final_angle_rad, reference_angle_rad));
+    const double error_rad = std::abs(std::remainder(measured_difference_rad - true_difference_rad,
+                                                     full_turn_rad));
+    // Medido: 4,33e-02 rad com o acumulador em float e 7,39e-06 rad com double.
+    assert(error_rad < 5e-3);
+}
+
 static void test_independent_encoder_cutoffs()
 {
     AS5600_driver motor, pendulum;
@@ -769,6 +815,7 @@ int main()
     test_settings_loader_and_signed_calibration();
     test_encoder_outputs();
     test_encoder_filters();
+    test_continuous_rotation_precision();
     test_independent_encoder_cutoffs();
     test_i2c_comparison();
     test_analog_acquisition_cost();

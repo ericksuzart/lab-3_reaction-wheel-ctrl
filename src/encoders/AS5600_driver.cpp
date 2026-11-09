@@ -313,8 +313,17 @@ esp_err_t AS5600_driver::read_analog(float & angle_rad, AngleSample & sample)
       static_cast<int>(is_motor ? settings.motor_min_mv : settings.pendulum_min_mv);
     const int analog_max_mv =
       static_cast<int>(is_motor ? settings.motor_max_mv : settings.pendulum_max_mv);
-    double reference_rad = 0.0;
-    double delta_sum_rad = 0.0;
+    // Cada conversão do oversampling chamava wrap_angle(double), que usa fmod, e
+    // angle_difference(double), que usa remainder; são centenas de instruções de
+    // soft-float por conversão. Frações, média circular e wrap em float custam
+    // instruções do FPU e mantêm a mesma semântica do caminho.
+    constexpr float turn_rad = static_cast<float>(full_turn_rad);
+    constexpr float segment_scale = 1.0F / 32.0F;
+    const float minimum_mv = static_cast<float>(analog_min_mv);
+    const float range_mv = static_cast<float>(analog_max_mv - analog_min_mv);
+    const float inverse_range_mv = 1.0F / range_mv;
+    float reference_rad = 0.0F;
+    float delta_sum_rad = 0.0F;
     int voltage_sum_mv = 0;
     uint32_t retries = 0;
     for (uint32_t index = 0; index < settings.oversampling;)
@@ -340,11 +349,11 @@ esp_err_t AS5600_driver::read_analog(float & angle_rad, AngleSample & sample)
             return error;
 
         sample.voltage_mv = measured_mv;
-        const double fraction =
-          static_cast<double>(measured_mv - analog_min_mv) / (analog_max_mv - analog_min_mv);
+        const float fraction =
+          static_cast<float>(measured_mv - analog_min_mv) * inverse_range_mv;
 
         // Tolera o ruído nos extremos sem converter tensão fora da faixa em outra volta.
-        if (fraction < -0.02 || fraction > 1.02)
+        if (fraction < -0.02F || fraction > 1.02F)
         {
             sample.stage = "ADC_RANGE";
             // Um pico isolado no retorno de 0/360° não representa outra volta.
@@ -360,23 +369,29 @@ esp_err_t AS5600_driver::read_analog(float & angle_rad, AngleSample & sample)
         // antes da média circular mantém a mesma conversão em aquisição e controle.
         const auto & corrections = is_motor ? settings.motor_adc_correction_mv
                                             : settings.pendulum_adc_correction_mv;
-        double lower_mv = analog_min_mv;
-        double calibrated_fraction = fraction;
+        float lower_mv = minimum_mv;
+        float calibrated_fraction = fraction;
         for (std::size_t segment = 0; segment <= corrections.size(); ++segment)
         {
-            const double upper_mv = analog_min_mv +
-              (analog_max_mv - analog_min_mv) * static_cast<double>(segment + 1) / 32.0 +
-              (segment < corrections.size() ? corrections[segment] : 0);
+            const float upper_mv =
+              minimum_mv + range_mv * static_cast<float>(segment + 1) * segment_scale +
+              static_cast<float>(segment < corrections.size() ? corrections[segment] : 0);
             if (measured_mv <= upper_mv || segment == corrections.size())
             {
-                calibrated_fraction = (segment + (measured_mv - lower_mv) /
-                                                     (upper_mv - lower_mv)) / 32.0;
+                calibrated_fraction =
+                  (static_cast<float>(segment) +
+                   (static_cast<float>(measured_mv) - lower_mv) / (upper_mv - lower_mv)) *
+                  segment_scale;
                 break;
             }
             lower_mv = upper_mv;
         }
-        const float reading_rad = wrap_angle(
-          std::fmax(0.0, std::fmin(1.0, calibrated_fraction)) * full_turn_rad);
+        float clamped_fraction = calibrated_fraction;
+        if (clamped_fraction < 0.0F)
+            clamped_fraction = 0.0F;
+        else if (clamped_fraction > 1.0F)
+            clamped_fraction = 1.0F;
+        const float reading_rad = wrap_angle(clamped_fraction * turn_rad);
 
         if (index == 0)
             reference_rad = reading_rad;
@@ -387,7 +402,7 @@ esp_err_t AS5600_driver::read_analog(float & angle_rad, AngleSample & sample)
     sample.voltage_mv = (voltage_sum_mv + static_cast<int>(settings.oversampling / 2)) /
                         static_cast<int>(settings.oversampling);
     // Média circular: leituras em 359° e 1° ficam próximas de 0°, não de 180°.
-    angle_rad = wrap_angle(reference_rad + delta_sum_rad / settings.oversampling);
+    angle_rad = wrap_angle(reference_rad + delta_sum_rad / static_cast<float>(settings.oversampling));
     return ESP_OK;
 }
 
@@ -427,8 +442,10 @@ float AS5600_driver::adjust_angle(float angle_rad) const
 
 float AS5600_driver::filter_angle(float angle_rad, int64_t time_us)
 {
-    // Caminho todo em float: filtro, desembrulho e wrap. No ESP32 não há FPU de
-    // double, e as versões double custavam centenas de instruções por amostra.
+    // O filtro e o wrap seguem em float; só o acumulador desembrulhado fica em
+    // double, porque cresce sem limite com a roda girando e float perde
+    // resolução na soma dos incrementos. São poucas operações double por
+    // amostra, fora do laço crítico do filtro.
     const uint32_t period_us = is_motor ? settings.motor_period_us : settings.pendulum_period_us;
     // Coeficientes discretos usam o período nominal. Não reutilizar histórico após lacuna.
     if (filter_initialized &&
@@ -442,8 +459,16 @@ float AS5600_driver::filter_angle(float angle_rad, int64_t time_us)
         filter_initialized = true;
     }
     else
-        continuous_angle_rad += angle_difference(angle_rad, previous_angle_rad);
+    {
+        // As duas leituras estão em [0, 2π), então a diferença exata cabe em
+        // (-2π, 2π); um ajuste de uma volta substitui remainder sem libm.
+        const double difference =
+          static_cast<double>(angle_rad) - static_cast<double>(previous_angle_rad);
+        continuous_angle_rad += difference > M_PI                         ? difference - full_turn_rad
+                                : difference < -M_PI                      ? difference + full_turn_rad
+                                                                          : difference;
+    }
 
     previous_angle_rad = angle_rad;
-    return wrap_angle(filter.process(continuous_angle_rad));
+    return wrap_angle(filter.process(static_cast<float>(continuous_angle_rad)));
 }
