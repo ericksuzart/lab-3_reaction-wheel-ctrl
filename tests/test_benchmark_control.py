@@ -1,0 +1,148 @@
+"""Testes do harness de benchmark de controle com placa sintética."""
+
+import contextlib
+import csv
+from dataclasses import replace
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from pendulum_bench.recording import load_recording
+from pendulum_bench.settings import BenchSettings, validate_settings
+from scripts.benchmark_control import PRESETS, SyntheticBoard, main, run_capture, run_compare
+
+
+class SyntheticCaptureTests(unittest.TestCase):
+    def test_capture_writes_csv_json_and_metrics(self):
+        board = SyntheticBoard()
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "captura"
+            payload = run_capture(
+                label="ocioso", scenario="idle", duration_s=0.5, settle_s=0.1,
+                synthetic=True, board=board, output_dir=output,
+            )
+            self.assertTrue(payload["synthetic"])
+            self.assertEqual(payload["scenario"], "idle")
+            self.assertEqual(payload["schema"], "benchmark_control/1")
+            self.assertIsNotNone(payload["settings"])
+            metrics = payload["metrics"]
+            self.assertGreater(metrics["telemetry"]["effective_rate_hz"], 150)
+            self.assertGreater(metrics["control"]["count"], 3)
+            pendulum = metrics["angle_jitter"]["pendulum"]
+            self.assertGreater(pendulum["samples"], 10)
+            self.assertGreater(pendulum["white_noise_rms_db"], 0)
+            self.assertIn("DISABLE", board.commands)
+            self.assertGreater(board.heartbeats, 0)
+
+            samples_csv = output / "samples.csv"
+            self.assertTrue(samples_csv.exists())
+            with samples_csv.open(newline="", encoding="utf-8") as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual(len(rows), payload["capture"]["telemetry_samples"])
+            self.assertEqual(len(load_recording(samples_csv).telemetry), len(rows))
+            self.assertTrue((output / "control.csv").exists())
+            saved = json.loads((output / "capture.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["schema"], payload["schema"])
+            self.assertIn("angle_jitter", saved["metrics"])
+
+    def test_capture_applies_settings_overrides_with_set(self):
+        board = SyntheticBoard()
+        payload = run_capture(
+            label="filtro", scenario="idle", duration_s=0.3, settle_s=0.05,
+            overrides={"filter_order": 4, "pendulum_filter_cutoff_hz": 15},
+            synthetic=True, board=board,
+        )
+        self.assertEqual(payload["settings"]["filter_order"], 4)
+        self.assertEqual(payload["settings"]["pendulum_filter_cutoff_hz"], 15)
+        self.assertIn("SET", board.commands)
+        self.assertIn("DISABLE", board.commands)
+
+    def test_spin_scenario_sends_motor_command(self):
+        board = SyntheticBoard()
+        payload = run_capture(
+            label="giro", scenario="spin", duration_s=0.4, settle_s=0.1,
+            speed_rad_s=10.0, synthetic=True, board=board,
+        )
+        self.assertEqual(payload["scenario"], "spin")
+        self.assertIn("MOTOR", board.commands)
+        self.assertEqual(payload["actions"][0]["action"], "MOTOR")
+        self.assertEqual(payload["actions"][0]["status"], "OK")
+        wheel = payload["metrics"]["speed_jitter"]["wheel_control"]
+        self.assertGreater(wheel["std"], 0)
+        self.assertAlmostEqual(wheel["mean"], 10.0, delta=1.0)
+
+    def test_lqr_scenario_enables_control(self):
+        board = SyntheticBoard()
+        payload = run_capture(label="lqr", scenario="lqr", duration_s=0.3, settle_s=0.1,
+                              synthetic=True, board=board)
+        self.assertIn("ENABLE", board.commands)
+        self.assertEqual(payload["actions"][0]["action"], "ENABLE")
+        self.assertGreater(payload["metrics"]["control"]["enabled_fraction"], 0.5)
+
+    def test_spin_without_torque_constant_fails_and_still_disables(self):
+        board = SyntheticBoard(settings=replace(BenchSettings(), torque_constant_unm_a=0))
+        with self.assertRaises(RuntimeError) as context:
+            run_capture(label="giro", scenario="spin", duration_s=0.2, settle_s=0.0,
+                        synthetic=True, board=board)
+        self.assertIn("torque_constant", str(context.exception))
+        self.assertIn("DISABLE", board.commands)
+
+    def test_invalid_override_is_rejected_before_connecting(self):
+        board = SyntheticBoard()
+        with self.assertRaises(ValueError):
+            run_capture(label="filtro", scenario="idle", duration_s=0.2,
+                        overrides={"filter_order": 11}, synthetic=True, board=board)
+        self.assertEqual(board.commands, [])
+
+    def test_cli_capture_synthetic_writes_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "cli"
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                main(["capture", "--synthetic", "--scenario", "idle", "--duration", "0.3",
+                      "--settle", "0.05", "--output", str(output)])
+            self.assertTrue((output / "capture.json").exists())
+            self.assertTrue((output / "samples.csv").exists())
+
+
+class CompareTests(unittest.TestCase):
+    def test_compare_runs_configurations_and_sorts_table(self):
+        board = SyntheticBoard()
+        configs = [
+            {"label": "ordem 1", "settings": {"filter_order": 1}},
+            {"label": "ordem 6", "settings": {"filter_order": 6}},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            report = run_compare(
+                configs=configs, scenario="idle", duration_s=0.3, settle_s=0.05,
+                synthetic=True, board=board, output_dir=Path(directory),
+                sort_by="pendulum_filtered_mrad",
+            )
+            self.assertEqual(len(report["runs"]), 2)
+            self.assertEqual(len(report["rows"]), 2)
+            values = [row["pendulum_filtered_mrad"] for row in report["rows"]]
+            self.assertEqual(values, sorted(values))
+            for run in report["runs"]:
+                directory_path = Path(run["directory"])
+                self.assertTrue((directory_path / "capture.json").exists())
+                self.assertTrue((directory_path / "samples.csv").exists())
+            self.assertTrue((Path(directory) / "comparison.json").exists())
+            markdown = (Path(directory) / "comparison.md").read_text(encoding="utf-8")
+            self.assertIn("| Configuração |", markdown)
+            self.assertIn("### Configuração e amostragem", markdown)
+            self.assertIn("### Ruído e jitter", markdown)
+            self.assertIn("ordem 1", markdown)
+            self.assertIn("ordem 6", markdown)
+            self.assertGreaterEqual(board.commands.count("SET"), 2)
+            self.assertGreaterEqual(board.commands.count("DISABLE"), 2)
+
+    def test_presets_are_valid_with_default_settings(self):
+        for configs in PRESETS.values():
+            for config in configs:
+                validate_settings(replace(BenchSettings(), **config["settings"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
