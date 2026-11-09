@@ -59,6 +59,9 @@ class MotorDriver
     esp_err_t read_currents(float & phase_a, float & phase_b, bool offsets_only = false,
                             int64_t * sample_times_us = nullptr);
     esp_err_t set_voltage(float voltage_d, float voltage_q, float electrical_angle_rad);
+    // Variante usada no laço do FOC: recebe o cosseno/seno já calculados no Park,
+    // evitando repetir as duas chamadas trigonométricas no inverso de Park.
+    esp_err_t set_voltage_rotation(float voltage_d, float voltage_q, float cosine, float sine);
     esp_err_t enable_bridge();
     bool start_bridge();
     esp_err_t fail(esp_err_t error, MotorFault fault);

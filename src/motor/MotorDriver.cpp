@@ -408,8 +408,17 @@ esp_err_t MotorDriver::read_currents(float & phase_a, float & phase_b, bool offs
 
 esp_err_t MotorDriver::set_voltage(float voltage_d, float voltage_q, float electrical_angle_rad)
 {
+    if (!std::isfinite(electrical_angle_rad))
+        return ESP_ERR_INVALID_ARG;
+    return set_voltage_rotation(voltage_d, voltage_q,
+                                std::cos(electrical_angle_rad), std::sin(electrical_angle_rad));
+}
+
+esp_err_t MotorDriver::set_voltage_rotation(float voltage_d, float voltage_q,
+                                            float cosine, float sine)
+{
     if (!std::isfinite(voltage_d) || !std::isfinite(voltage_q) ||
-        !std::isfinite(electrical_angle_rad))
+        !std::isfinite(cosine) || !std::isfinite(sine))
         return ESP_ERR_INVALID_ARG;
     const float magnitude = std::sqrt(voltage_d * voltage_d + voltage_q * voltage_q);
     const float limit = static_cast<float>(settings.motor_voltage_limit_mv) / 1000.0F;
@@ -418,8 +427,6 @@ esp_err_t MotorDriver::set_voltage(float voltage_d, float voltage_q, float elect
         voltage_d *= limit / magnitude;
         voltage_q *= limit / magnitude;
     }
-    const float cosine = std::cos(electrical_angle_rad);
-    const float sine = std::sin(electrical_angle_rad);
     const float alpha = voltage_d * cosine - voltage_q * sine;
     const float beta = voltage_d * sine + voltage_q * cosine;
     const float phases[] = {
@@ -427,8 +434,10 @@ esp_err_t MotorDriver::set_voltage(float voltage_d, float voltage_q, float elect
     const float supply_v = static_cast<float>(settings.motor_supply_mv) / 1000.0F;
     for (unsigned index = 0; index < 3; ++index)
     {
+        // Arredondamento em float (o duty é sempre positivo): evita a conversão
+        // para double e a chamada de lround a cada canal.
         const auto duty = static_cast<uint32_t>(
-          std::lround(std::clamp(0.5F + phases[index] / supply_v, 0.0F, 1.0F) * 2047.0F));
+          std::clamp(0.5F + phases[index] / supply_v, 0.0F, 1.0F) * 2047.0F + 0.5F);
         esp_err_t error =
           ledc_set_duty(LEDC_HIGH_SPEED_MODE, static_cast<ledc_channel_t>(index), duty);
         if (error == ESP_OK)
@@ -1377,6 +1386,7 @@ esp_err_t MotorDriver::update(const AngleSample & sample, int64_t now_us)
         integral_d_v = integral_d;
         integral_q_v = integral_q;
     }
-    error = set_voltage(voltage_d, voltage_q, electrical);
+    // Reusa o cosseno/seno do Park: o inverso de Park usa o mesmo ângulo.
+    error = set_voltage_rotation(voltage_d, voltage_q, cosine, sine);
     return error == ESP_OK ? ESP_OK : fail(error, MotorFault::PWM);
 }
