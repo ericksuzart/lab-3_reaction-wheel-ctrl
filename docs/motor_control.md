@@ -295,12 +295,14 @@ A identificação de polos, R/L e KV funciona com **ANALOG** ou **I2C**, conform
 o modo aplicado em **Sensores e calibração**. Os dois caminhos entregam o mesmo `AngleSample`
 ao `MotorDriver`. Os ensaios usam o ângulo da interface ativa antes do filtro,
 com calibração, zero e sentido já aplicados. No modo analógico, a referência
-I2C do gráfico não substitui o ângulo ADC nem determina sua validade. No modo
-I2C, a identificação não lê OUT nem depende de sua faixa de tensão. Alterar
-o modo desabilita o motor e exige novo alinhamento por mudar a referência usada.
-O modo analógico continua exigindo I2C para verificar/configurar OUT. Nos dois
-encoders, OUT usa **REDUCED (10–90% VCC)**: a saída fica em 330..2970 mV e não
-satura o ADC (~3,1 V).
+I2C do gráfico não substitui o ângulo ADC nem determina sua validade; ela é
+atualizada a cada quatro amostras e conserva o timestamp da última leitura real.
+A conferência de OUT é feita no máximo a cada 100 ms nos dois modos, o que libera
+o período de aquisição. No modo I2C, a identificação não lê OUT nem depende de
+sua faixa de tensão. Alterar o modo desabilita o motor e exige novo alinhamento
+por mudar a referência usada. O modo analógico continua exigindo I2C para
+verificar/configurar OUT. Nos dois encoders, OUT usa **REDUCED (10–90% VCC)**:
+a saída fica em 330..2970 mV e não satura o ADC (~3,1 V).
 
 1. Confira a tensão real da fonte e ajuste o limite de corrente e as tensões
    de FOC/alinhamento. Aplique os campos. Aguarde a medição dos offsets de
@@ -402,7 +404,8 @@ Para isolar o caminho analógico, selecione **I2C** em **Sensores e calibração
 o estimador, o controlador e as proteções são os mesmos nos dois modos.
 Nesse modo, o firmware lê STATUS/ANGLE diretamente, sem verificar ou escrever
 CONF/OUT. A estabilização do DAC não invalida uma leitura digital de ângulo.
-No modo analógico, OUT continua sendo confirmado antes de aceitar o ADC.
+No modo analógico, OUT continua sendo confirmado antes de aceitar o ADC, com a
+conferência refeita no máximo a cada 100 ms.
 
 A linha **Driver** informa a causa, a etapa, a idade e o intervalo da amostra,
 o limite temporal e a duração do ciclo FOC. Quando a leitura de corrente foi
@@ -512,7 +515,9 @@ Esse é o centro geométrico do curso. O equilíbrio gravitacional pode ficar
 deslocado, por assimetria dos batentes ou da massa. Confira a resposta perto
 da vertical antes de usar esse zero no LQR.
 
-A medição usa a referência I2C, inclusive durante aquisição analógica. Desenrola
+A medição usa a referência I2C, inclusive durante aquisição analógica. No
+analógico, a referência atualiza a cada quatro amostras, mas conserva o
+timestamp da leitura real; a interpolação do percurso não muda. Desenrola
 o percurso antes de calcular o centro; extremos em lados opostos de 0° não
 produzem uma média errada. Rejeita curso fora de 170–190°, salto de ângulo,
 lacuna, leitura inválida ou falta de permanência nos batentes. Reinício,
@@ -525,8 +530,9 @@ continua disponível.
 Em **Sensores e calibração** (aba 2), use **Refinar perto do centro e salvar** com o
 motor desarmado e aquisição analógica aplicada. Percorra lentamente de −16°
 a +16°. A coleta usa setores de 1°, exige cobertura dos dois lados e calcula
-a curva com a referência I2C, compensando a diferença de instante das leituras.
-Somente os nós observados da tabela ADC são atualizados. Zero geométrico,
+a curva com a referência I2C, compensando a diferença de instante das leituras;
+os campos reaproveitados mantêm o timestamp original, então o instante continua
+válido. Somente os nós observados da tabela ADC são atualizados. Zero geométrico,
 extremos de tensão e regiões distantes permanecem iguais. A interface informa
 o resíduo anterior e posterior, aplica e salva após confirmação pela serial.
 O I2C usado para calibrar não substitui o ADC durante o controle.

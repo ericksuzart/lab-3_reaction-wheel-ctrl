@@ -5,6 +5,14 @@
 
 #include "angle_math.h"
 
+namespace
+{
+// A referência I2C de comparação custa ~0,39 ms por transação, quase o custo
+// fixo da amostra analógica. No modo analógico ela atualiza a curva a cada
+// quatro amostras; as demais reaproveitam a última leitura.
+constexpr uint32_t i2c_reference_interval = 4;
+}  // namespace
+
 AS5600_driver::~AS5600_driver()
 {
     cancel_settings();
@@ -137,6 +145,7 @@ void AS5600_driver::commit_settings(const BenchSettings & requested)
     last_sample = {};
     filter_initialized = false;
     next_config_check_us = 0;
+    i2c_reference_counter = 0;
 }
 
 void AS5600_driver::cancel_settings()
@@ -162,8 +171,8 @@ AngleSample AS5600_driver::read_angle()
 
     if (adc_handle != nullptr && i2c_device != nullptr)
     {
-        // Ambos os caminhos precisam de conversões contínuas. No modo I2C,
-        // preservar OUT e conferir a configuração a cada 100 ms.
+        // Ambos os caminhos precisam de conversões contínuas. Preservar OUT no
+        // modo I2C e conferir a configuração a cada 100 ms nos dois modos.
         sample.error = ensure_configuration(sample);
         if (sample.error == ESP_OK)
         {
@@ -201,15 +210,31 @@ AngleSample AS5600_driver::read_angle()
     }
     else if (output_ready)
     {
-        AngleSample reference;
-        const int64_t i2c_started_us = esp_timer_get_time();
-        sample.i2c_error = read_i2c(angle_rad, reference);
-        sample.i2c_time_us = i2c_started_us + (esp_timer_get_time() - i2c_started_us) / 2;
-        sample.i2c_valid = sample.i2c_error == ESP_OK;
-        sample.magnet_status = reference.magnet_status;
+        // A referência I2C custa outra transação por amostra. No modo analógico
+        // ela atualiza a cada quatro amostras; nas demais, repetir os campos da
+        // última leitura real mantém o timestamp original, porque a curva I2C do
+        // sensor anda em degraus. A validade analógica continua independente.
+        if (i2c_reference_counter == 0)
+        {
+            AngleSample reference;
+            const int64_t i2c_started_us = esp_timer_get_time();
+            sample.i2c_error = read_i2c(angle_rad, reference);
+            sample.i2c_time_us = i2c_started_us + (esp_timer_get_time() - i2c_started_us) / 2;
+            sample.i2c_valid = sample.i2c_error == ESP_OK;
+            sample.magnet_status = reference.magnet_status;
 
-        if (sample.i2c_valid)
-            sample.i2c_angle_rad = adjust_angle(angle_rad);
+            if (sample.i2c_valid)
+                sample.i2c_angle_rad = adjust_angle(angle_rad);
+        }
+        else
+        {
+            sample.i2c_angle_rad = last_sample.i2c_angle_rad;
+            sample.i2c_time_us = last_sample.i2c_time_us;
+            sample.i2c_valid = last_sample.i2c_valid;
+            sample.i2c_error = last_sample.i2c_error;
+            sample.magnet_status = last_sample.magnet_status;
+        }
+        i2c_reference_counter = (i2c_reference_counter + 1) % i2c_reference_interval;
     }
 
     last_sample = sample;
@@ -219,7 +244,10 @@ AngleSample AS5600_driver::read_angle()
 esp_err_t AS5600_driver::ensure_configuration(AngleSample & sample)
 {
     const int64_t now_us = esp_timer_get_time();
-    if (settings.read_mode == ReadMode::I2C && now_us < next_config_check_us)
+    // A conferência custa uma transação I2C (~0,33 ms). Nos dois modos ela é
+    // feita no máximo a cada 100 ms: um reset do sensor é detectado nesse prazo
+    // e a amostra analógica deixa de pagar uma leitura de CONF por leitura.
+    if (now_us < next_config_check_us)
         return ESP_OK;
     // CONF_H/L: NOM (PM=00), watchdog desligado. O watchdog pode entrar em
     // LPM3 após repouso e manter o ângulo por 100 ms, embora a UART siga rápida.

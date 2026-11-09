@@ -261,7 +261,10 @@ Alimente os AS5600 com 3,3 V e GND comum. Cada sensor usa `0x36` em barramento
 separado. No modo analógico, OUT e I2C precisam estar ligados: antes de aceitar
 amostras, o firmware verifica `CONF_H/L`, configura OUT, força modo contínuo
 `PM=00` e desliga o watchdog `WD=0`. A primeira amostra após escrever é descartada
-para estabilização. No modo I2C, confere PM/WD a cada 100 ms e preserva OUT.
+para estabilização. Nos dois modos, a conferência de `CONF_H/L` é cacheada por
+100 ms: um reset do sensor é detectado nesse prazo e aplicar ajustes força nova
+conferência. No analógico, o cache evita uma transação I2C por amostra e libera o
+período de aquisição. No modo I2C, confere PM/WD e preserva OUT.
 Esse modo não depende da faixa analógica do DAC.
 
 O [datasheet do AS5600](https://look.ams-osram.com/m/7059eac7531a86fd/original/AS5600-DS000365.pdf)
@@ -346,7 +349,11 @@ Na haste, a reta continua fora da região percorrida. Ruído e deriva ainda pode
 deixar erro residual; confira outras posições após calibrar.
 Avisos magnéticos continuam visíveis e são indicados no resultado da coleta.
 ANGLE e OUT derivam da mesma medida do AS5600; a referência I2C evita a conversão
-adicional do ADC do ESP32. [Registradores ANGLE/OUT do AS5600](https://www.mouser.com/pdfdocs/AMS_AS5600_Datasheet_EN.PDF).
+adicional do ADC do ESP32. No modo analógico, essa referência de comparação é
+atualizada a cada quatro amostras e reaproveitada nas demais com o timestamp
+original, porque a curva I2C do sensor anda em degraus; a curva verde fica em
+patamares e não atrasa a aquisição.
+[Registradores ANGLE/OUT do AS5600](https://www.mouser.com/pdfdocs/AMS_AS5600_Datasheet_EN.PDF).
 
 O ADC pode saturar antes de 3,3 V; uma conversão em 4095 é inválida e não pode
 ser recuperada por calibração. Por isso o firmware usa OUT REDUCED nos dois
@@ -574,7 +581,8 @@ o período do respectivo sensor. Um corte de motor a 80 Hz, por exemplo, é vál
 com motor a 200 Hz e haste a 100 Hz quando a haste usa seu próprio corte de 10 Hz.
 FIR precisa atingir meia potência em cada corte com a ordem comum escolhida.
 O zero e o sentido valem nos dois modos; extremos, sobreamostragem e filtro
-atuam no caminho analógico. Nesse caminho, o driver confere REDUCED em `CONF_L` nos dois encoders antes de ler
+atuam no caminho analógico. Nesse caminho, o driver confere REDUCED em `CONF_L`
+nos dois encoders antes de ler, mas repete a conferência no máximo a cada 100 ms,
 e não escreve a OTP do AS5600. Atrasos em relação ao período solicitado aparecem
 nos contadores de períodos perdidos.
 
@@ -631,15 +639,19 @@ com o passa-baixas aplicado. Azul mostra o resultado; laranja, a entrada.
 A curva verde **I2C** mostra ANGLE sem filtro do firmware, com o mesmo zero
 e sentido. STATUS e ANGLE são lidos juntos em uma transação de cinco bytes
 (0x0B..0x0F), após o ADC. São leituras próximas, mas não simultâneas; cada
-caminho tem seu timestamp. No modo I2C as três curvas coincidem e não há leitura extra.
+caminho tem seu timestamp. No modo analógico, a referência é atualizada a cada
+quatro amostras: nas demais, `pendulum_i2c_*` e `motor_i2c_*` repetem a última
+leitura real com o timestamp original, então a curva verde anda em patamares.
+No modo I2C as três curvas coincidem e não há leitura extra.
 As curvas não representam ADC individual nem RAW_ANGLE. As três entram no CSV;
 os campos `pendulum_i2c_*` e `motor_i2c_*` conservam o resultado da referência.
 O aviso aparece junto do valor I2C, enquanto a curva continua verde. Campo fora
 da faixa pode reduzir a qualidade da leitura; o aviso não corrige distância ou alinhamento.
 
 Uma falha na referência I2C interrompe só a curva verde; não invalida o ADC nem
-reinicia seu filtro. A consulta usa o timeout I2C configurado e pode atrasar a
-aquisição se o barramento travar; os contadores registram os períodos perdidos.
+reinicia seu filtro. Ela é tentada de novo na próxima amostra da cadência. A
+consulta usa o timeout I2C configurado e pode atrasar a aquisição se o barramento
+travar; os contadores registram os períodos perdidos.
 
 A configuração de aquisição é independente do envio. Para comparar ruído
 amostra a amostra com os períodos iniciais de 5/10 ms, use envio a cada 5 ms.
@@ -656,8 +668,10 @@ A cada segundo são enviados dois `EncoderStatus`, mesmo sem ângulos. Eles
 contêm sensor, timestamp, modo, etapa, erro, CONF_L e STATUS. Etapas são
 `INIT`, `OK`, `CONFIG_READ`, `CONFIG_WRITE`, `CONFIG_VERIFY`, `SETTLING`, `ADC`,
 `STATUS_READ`, `MAGNET`, `ANGLE_READ`, `ADC_RANGE` e `ADC_SATURATED`, na ordem numérica do esquema.
-Registradores não lidos valem `-1`. São cópias da aquisição: o envio não faz
-novas transações I2C e não grava esses registros no CSV.
+Registradores não lidos valem `-1`. Como a conferência de CONF é cacheada por
+100 ms, as amostras entre conferências trazem CONF_L=-1 e o Diagnóstico mostra
+"OUT não confirmado"; a última conferência vale até a próxima. São cópias da
+aquisição: o envio não faz novas transações I2C e não grava esses registros no CSV.
 
 A comunicação roda na task de prioridade 2; a aquisição permanece na de
 prioridade 10. A aquisição não formata nem transmite bytes. Há uma cópia em

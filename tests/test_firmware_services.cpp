@@ -13,6 +13,7 @@ static FakeDevice devices[2];
 static uint8_t config_high[2]{};
 static int measured_mv = 1650;
 static int adc_reads = 0;
+static int configuration_reads = 0;  // Transações de leitura de CONF (0x07).
 static int64_t clock_us = 0;
 static esp_err_t create_error = ESP_OK;
 static esp_err_t init_error = ESP_OK;
@@ -53,6 +54,7 @@ esp_err_t i2c_master_transmit_receive(
         return device->read_error;
     if (*reg == 0x07)
     {
+        ++configuration_reads;
         assert(size == 2);
         if (device->verify_pending)
         {
@@ -339,10 +341,12 @@ static void test_encoder_outputs()
     assert(pendulum.read_angle().valid);
     assert(devices[0].writes == 1 && devices[1].writes == 1);
     devices[0].config = 0xcf;  // Simula reset isolado do AS5600.
+    clock_us += 100001;        // A conferência de CONF é cacheada por 100 ms.
     assert(!motor.read_angle().valid);
     assert(motor.read_angle().valid && devices[0].config == 0xdc);
     devices[0].config = 0xcf;
     devices[0].ignore_write = true;
+    clock_us += 100001;  // Nova conferência; as falhas seguintes mantêm o prazo vencido.
     assert(motor.read_angle().error == ESP_ERR_INVALID_RESPONSE);
     devices[0].ignore_write = false;
     devices[0].write_error = ESP_FAIL;
@@ -473,6 +477,7 @@ static void test_encoder_filters()
                    std::abs(raw_rad - full_turn_rad / 2));
             // Falha e lacuna descartam o histórico, sem gerar uma rampa artificial.
             devices[0].read_error = ESP_FAIL;
+            clock_us += 100001;  // Vence o cache de CONF para a falha chegar ao driver.
             assert(!motor.read_angle().valid);
             devices[0].read_error = ESP_OK;
             assert(std::abs(motor.read_angle().angle_rad - raw_rad) < 1e-6);
@@ -548,6 +553,16 @@ static void test_independent_encoder_cutoffs()
     }
 }
 
+// A referência I2C de comparação atualiza a cada quatro amostras no modo
+// analógico: a 1ª, 5ª, 9ª... Após uma amostra com referência, consome as três
+// intermediárias e devolve a próxima, que lê a referência de verdade.
+static AngleSample read_reference_sample(AS5600_driver & driver)
+{
+    for (int index = 0; index < 3; ++index)
+        driver.read_angle();
+    return driver.read_angle();
+}
+
 static void test_i2c_comparison()
 {
     AS5600_driver motor;
@@ -565,29 +580,43 @@ static void test_i2c_comparison()
     assert(std::abs(first.i2c_angle_rad - full_turn_rad / 2) < 1e-6);
     assert(devices[0].angle_reads == 1);  // Uma transação para STATUS e ANGLE.
 
+    // A referência I2C de comparação é atualizada na 1ª, 5ª, 9ª... amostra do
+    // modo analógico. As três seguintes reaproveitam a última leitura real,
+    // mantendo o timestamp original (a curva I2C do sensor anda em degraus).
     measured_mv = 2100;
     devices[0].status = 0x30;
-    const auto weak_magnet = motor.read_angle();
+    const auto reused = motor.read_angle();  // 2ª amostra: reaproveita a 1ª.
+    assert(reused.valid && reused.i2c_valid && reused.i2c_error == ESP_OK);
+    assert(reused.magnet_status == first.magnet_status);
+    assert(reused.i2c_angle_rad == first.i2c_angle_rad);
+    assert(reused.i2c_time_us == first.i2c_time_us);  // Timestamp original.
+    for (int index = 0; index < 2; ++index)
+        assert(motor.read_angle().valid);  // 3ª e 4ª: só conversão ADC.
+    assert(devices[0].angle_reads == 1);
+
+    const auto weak_magnet = motor.read_angle();  // 5ª: atualiza a referência.
     assert(weak_magnet.valid && weak_magnet.i2c_valid);
     assert(weak_magnet.i2c_error == ESP_OK && weak_magnet.magnet_status == 0x30);
     assert(weak_magnet.angle_rad != weak_magnet.raw_angle_rad);
+    assert(devices[0].angle_reads == 2);
+
     devices[0].status = 0x10;
-    const auto missing_magnet = motor.read_angle();
+    const auto missing_magnet = read_reference_sample(motor);
     assert(missing_magnet.valid && !missing_magnet.i2c_valid);
     assert(missing_magnet.i2c_error == ESP_ERR_INVALID_RESPONSE);
     devices[0].status_error = ESP_FAIL;
-    const auto failed_reference = motor.read_angle();
+    const auto failed_reference = read_reference_sample(motor);
     assert(failed_reference.valid && failed_reference.error == ESP_OK);
     assert(!failed_reference.i2c_valid && failed_reference.i2c_error == ESP_FAIL);
     assert(failed_reference.angle_rad != failed_reference.raw_angle_rad);
     devices[0].status_error = ESP_OK;
     devices[0].status = 0x20;
     measured_mv = 4095;
-    const auto saturated = motor.read_angle();
+    const auto saturated = read_reference_sample(motor);
     assert(!saturated.valid && saturated.i2c_valid);
     assert(std::strcmp(saturated.stage, "ADC_SATURATED") == 0);
     measured_mv = 3000;
-    const auto outside_range = motor.read_angle();
+    const auto outside_range = read_reference_sample(motor);
     assert(!outside_range.valid && outside_range.i2c_valid);
     assert(outside_range.voltage_mv == 3000);
     assert(std::strcmp(outside_range.stage, "ADC_RANGE") == 0);
@@ -610,6 +639,43 @@ static void test_i2c_comparison()
     assert(digital.valid && digital.i2c_valid);
     assert(digital.i2c_time_us == digital.time_us && digital.i2c_angle_rad == digital.angle_rad);
     assert(devices[0].angle_reads == reads_before + 1);
+}
+
+static void test_analog_acquisition_cost()
+{
+    // O modo analógico deve pagar no máximo uma transação I2C por amostra, e
+    // não duas: a conferência de CONF vale 100 ms e a referência de comparação
+    // atualiza a cada quatro amostras. Sem os caches, essas 8 amostras
+    // custariam 16 transações I2C (8 de CONF + 8 de referência).
+    AS5600_driver motor;
+    BenchSettings settings;
+    settings.motor_min_mv = 400;
+    settings.motor_max_mv = 2800;
+    settings.oversampling = 1;
+    devices[0] = {};
+    devices[0].config = 0x10;  // REDUCED, sem watchdog: a conferência não escreve.
+    devices[0].status = 0x20;
+    measured_mv = 1600;
+    assert(motor.init({13, 0, 23, 5}, &measured_mv, settings, true) == ESP_OK);
+    const int reads_before = devices[0].angle_reads;
+    const int configurations_before = configuration_reads;
+
+    for (int index = 0; index < 8; ++index)
+        assert(motor.read_angle().valid);
+    // Amostras 1 e 5 atualizam a referência; a conferência de CONF ocorre uma
+    // vez e vale até o prazo de 100 ms.
+    assert(devices[0].angle_reads == reads_before + 2);
+    assert(configuration_reads == configurations_before + 1);
+    assert(devices[0].writes == 0);
+
+    // Vencido o prazo, a conferência volta a acontecer e o ciclo de referência
+    // continua a cada quatro amostras.
+    clock_us += 100001;
+    for (int index = 0; index < 8; ++index)
+        assert(motor.read_angle().valid);
+    assert(devices[0].angle_reads == reads_before + 4);
+    assert(configuration_reads == configurations_before + 2);
+    assert(devices[0].writes == 0);
 }
 
 static void test_adc_curve()
@@ -705,6 +771,7 @@ int main()
     test_encoder_filters();
     test_independent_encoder_cutoffs();
     test_i2c_comparison();
+    test_analog_acquisition_cost();
     test_adc_curve();
     test_reduced_output_range();
 }
