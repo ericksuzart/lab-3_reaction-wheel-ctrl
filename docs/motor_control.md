@@ -457,8 +457,9 @@ L = −R * dt / log(1 − R * ΔI / V)
 
 O firmware rejeita transitórios muito pequenos, praticamente estacionários ou
 com aquisição acima de 350 us. Não mede indutâncias cujo transitório seja rápido
-demais para PWM/ADC/timing disponíveis. O PWM a 25 kHz e a leitura sequencial
-introduzem erro; compare com instrumento antes de usar para ajuste fino.
+demais para PWM/ADC/timing disponíveis. O PWM a 25 kHz e a leitura em frame do
+ADC contínuo introduzem erro de carimbo de até um período de amostragem (50 us);
+compare com instrumento antes de usar para ajuste fino.
 
 No ensaio de velocidade, `E = |Vq| − R * Iq` desconta a queda resistiva.
 A interface apresenta **KV em rpm/Vq**, calculado a partir de `E`. Essa convenção
@@ -789,6 +790,24 @@ O botão só fica disponível após receber o diagnóstico novo do firmware.
 Confira a tensão informada em **Sensores e calibração** (aba 2): uma fonte de 14 V exige informar
 14 V e aplicar. O campo não mede a fonte. Não aumente o limite de corrente
 apenas para contornar uma falha de comunicação.
+
+## Rajada de alta taxa para espectros
+
+O comando `BURST` grava 2 s de amostras a 2 kHz (um quadro por tick do FOC) com
+corrente de quadratura, velocidade bruta da roda e torque alvo. É a forma de
+medir o ripple do acionamento entre 10 Hz e 1 kHz — a telemetria normal a 20 Hz
+não alcança as réplicas de 200/400/600 Hz do controle. No Devcontainer:
+
+```sh
+python3 -m scripts.benchmark_control capture --port /dev/ttyUSB0 \
+    --scenario spin --duration 2 --burst --output .cache/bench_control/burst
+```
+
+O script desativa o envio de ângulos durante a janela e restaura ao terminar.
+Prenda a haste antes de girar a roda. Analise o `burst.csv` com
+`.cache/motor/analyze_burst.py`: a rampa do alvo de corrente deve reduzir as
+réplicas de 200/400/600 Hz (meta de 12/18/22 dB nas bandas 150–250/350–450/
+550–650 Hz) sem alterar a banda 0–100 Hz. Nenhum ajuste é gravado na NVS.
 
 ## Reinício durante o acionamento
 

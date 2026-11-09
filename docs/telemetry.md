@@ -462,6 +462,7 @@ Buffers têm tamanho limitado; frames inválidos nunca executam comandos.
 | 11 | `WireInductanceDiagnostic` | 30 B | 39 B |
 | 12 | `MotionTelemetry` | 53 B | 62 B |
 | 13 | `BalanceTelemetry` | 30 B | 39 B |
+| 14 | `BurstTelemetry` (rajada) | 18 B | 27 B |
 
 A 921600 baud, um quadro de ângulos leva cerca de 1,17 ms em 8N1.
 Com envio a cada 5 ms, ocupa 23,4% da capacidade do enlace; ajustes e
@@ -473,7 +474,10 @@ a 20 Hz; o contexto da indutância acrescenta 780 B/s, também a 20 Hz. O heartb
 14 bytes a cada 50 ms, ou 280 B/s (antes, 4900 B/s). A redução dos quadros de
 ângulos economiza outros 2000 B/s a 200 Hz. Isso não mede a latência
 USB, do sistema operacional ou do desenho da GUI. `MotionTelemetry` acrescenta
-1240 B/s a 20 Hz.
+1240 B/s a 20 Hz. A rajada de `BurstTelemetry`, quando solicitada, envia um
+quadro por tick do FOC (2 kHz no padrão): cerca de 54 kB/s, 59% do enlace,
+durante 2 s. Desative o envio de ângulos antes; o `capture --burst` do
+benchmark faz isso e restaura o valor ao terminar.
 
 ### Reset e memória do ESP32
 
@@ -491,7 +495,8 @@ após reconectar e não é apagado por Parar motor.
 
 `WireInductanceDiagnostic` é a mensagem de tipo 11.
 Informa eixo, estado (`InductanceStatus`), tentativas/96, lotes aceitos/4, espera
-programada, tempo entre confirmação do PWM e centro da aquisição da fase usada,
+programada, tempo entre a confirmação do PWM e a conclusão do frame do ADC contínuo
+da fase usada (o carimbo do frame; erro de até um período de amostragem, 50 us),
 corrente de base, variação de corrente e `R·ΔI/V`, em milionésimos.
 Valores de corrente são assinados em µA e os tempos estão em µs. O contexto
 permanece na falha. Entre lotes, mostra o último pulso; no fechamento de cada
@@ -528,7 +533,8 @@ O parser exige o tamanho exato de cada ação: rejeita `SET` sem ajustes e açõ
 simples com bytes extras. As ações são `GET=0`,
 `SET=1`, `SAVE=2`, `STATUS=3` (somente resposta), `ENABLE=4`, `DISABLE=5`,
 `CALIBRATE=6`, `HEARTBEAT=7`, `MEASURE_RL=8`, `MEASURE_KV=9`, `TEST_DRIVE=10`,
-`ARM=11` e `SPIN=12`. `ARM` liga a ponte com alvo de corrente zero, sem ativar
+`ARM=11`, `SPIN=12` e `BURST=14`. `BURST` inicia 2 s de rajada de alta taxa
+sem alterar acionamento ou ajustes; a resposta confirma apenas o início. `ARM` liga a ponte com alvo de corrente zero, sem ativar
 o controle, e exige alinhamento válido; a confirmação não indica movimento. `SPIN`
 gira o rotor em malha aberta para a calibração do encoder do motor (etapa 15,
 conclusão 16) e desliga ao completar 1,25 volta. `DISABLE` desarma e interrompe
@@ -546,6 +552,19 @@ Os valores 43–44 são `motor_rate_cutoff_hz` e `pendulum_rate_cutoff_hz` (1–
 Os quatro seguintes configuram o equilíbrio adaptativo: habilitação, tempo em ms,
 deslocamento máximo em mdeg e velocidade máxima em mdeg/s.
 O boot lê esses valores do registro `settings_v11` e não grava flash.
+
+### Rajada de alta taxa
+
+`BURST=14` liga uma janela de 2 s em que cada tick do FOC envia um
+`BurstTelemetry`: sequência, instante truncado em 32 bits, corrente de
+quadratura em mA (16 bits), velocidade bruta do encoder do motor em mrad/s e
+torque comandado em µN·m (ambos em 32 bits, porque os tetos da bancada não
+cabem em 16). A sequência indica lacunas (quadros descartados por fila cheia ou
+perda serial). A rajada tem prioridade sobre os diagnósticos
+periódicos e não muda o acionamento; ao terminar, o envio normal continua.
+Serve para espectros de 10 Hz a 1 kHz do acionamento (ruído/ripple), não para
+a operação normal. Use `python3 -m scripts.benchmark_control capture --burst`,
+que desativa a telemetria de ângulos durante a janela e grava `burst.csv`.
 
 Os 48 valores mantêm esta ordem (os 21 primeiros campos são descritos abaixo; os demais estão no
 [manual do controle](motor_control.md#ajustes)):
