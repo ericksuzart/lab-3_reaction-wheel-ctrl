@@ -696,11 +696,52 @@ int main(int argc, char ** argv)
     const double alpha_v = (2.0 * duties[0] - duties[1] - duties[2]) / 3 * 12 / 2047;
     assert(alpha_v < -0.09);  // Realimentação negativa, sem impor sinal pelo alvo de torque.
     voltages_mv[0] = voltages_mv[1] = 1650;
+    // Alvo suavizado: um degrau de 5 ms (200 Hz) vira rampa nos ticks de 500 us
+    // do FOC. get_target_current_a() continua sendo o alvo final (telemetria);
+    // get_applied_current_a() é o valor realmente entregue ao PI/feedforward.
     driver.set_torque(1.0F);
-    assert(std::abs(driver.get_target_current_a() - 0.1F) < 1e-6);
+    const float step_a = driver.get_target_current_a();
+    assert(std::abs(step_a - 0.1F) < 1e-6);
+    assert(driver.get_applied_current_a() == 0.0F);  // ainda não houve tick
     clock_us += 500;
     assert(driver.update(sample(), clock_us) == ESP_OK);
+    const float first_a = driver.get_applied_current_a();
+    // O primeiro tick avança dt/control_period da diferença (elapsed real,
+    // aqui 540 us por causa do esp_rom_delay_us(40) do teste): não salta ao
+    // alvo final como faria o ZOH.
+    assert(first_a > 0.0F && first_a < 0.2F * step_a);
+    // O PI e o feedforward usam o valor suavizado: a tensão de quadratura
+    // registrada no tick seguinte reflete ~ applied, não o degrau final. Com o
+    // alvo final (0,1 A) e kp = 1 a tensão seria ~0,15 V já no primeiro tick.
+    clock_us += 500;
+    assert(driver.update(sample(), clock_us) == ESP_OK);
+    assert(driver.get_drive_diagnostic().voltage_q_v > 0.001F);
+    assert(driver.get_drive_diagnostic().voltage_q_v < 0.05F);
+    // A cada tick de 500 us o valor aplicado avança linearmente 0,1 do degrau.
+    const float increment_a = step_a * 500.0F / 5000.0F;
+    for (int index = 3; index <= 9; ++index)
+    {
+        clock_us += 500;
+        assert(driver.update(sample(), clock_us) == ESP_OK);
+        assert(std::abs((driver.get_applied_current_a() - first_a) - increment_a * (index - 1)) < 1e-4F);
+    }
+    clock_us += 500;
+    assert(driver.update(sample(), clock_us) == ESP_OK);
+    // Ao completar control_period_us a rampa converge ao alvo final.
+    assert(std::abs(driver.get_applied_current_a() - step_a) < 1e-5F);
+    // Alvo constante: nenhum atraso adicional depois de convergido.
+    clock_us += 500;
+    assert(driver.update(sample(), clock_us) == ESP_OK);
+    assert(driver.get_applied_current_a() == step_a);
+    // Novo alvo no meio da rampa parte do valor aplicado, sem degrau.
+    driver.set_torque(0.0F);
+    clock_us += 500;
+    assert(driver.update(sample(), clock_us) == ESP_OK);
+    assert(driver.get_applied_current_a() < step_a);
+    assert(driver.get_applied_current_a() > 0.5F * step_a);
+    // Desligar zera o valor aplicado na hora (segurança).
     driver.disable();
+    assert(driver.get_applied_current_a() == 0.0F);
     assert(!driver.is_enabled() && driver.get_target_current_a() == 0 && enable_level == 0);
     tracking = false;
     test_motion(driver, settings);

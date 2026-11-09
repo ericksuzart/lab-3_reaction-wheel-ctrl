@@ -490,6 +490,13 @@ também atua na aquisição I2C; o ângulo digital permanece direto.
 O FOC usa o ângulo **sem filtro**, com extrapolação pela
 velocidade das duas últimas amostras do motor. Limita o torque por `torque_limit`
 e `Kt * current_limit`; o PI de corrente tem limite vetorial de tensão.
+O alvo de corrente muda na cadência do controle (LQR ou PI manual, tipicamente
+5 ms), mas o FOC roda a cada tick. Para não repetir degraus de torque em
+200/400/600 Hz, o firmware interpola o alvo linearmente ao longo de
+`control_period_us` em cada tick: o PI e o feedforward R·Iq usam o valor
+suavizado (`applied_current_a`), enquanto `target_current_a` continua sendo o
+valor final publicado na telemetria. O atraso médio é o mesmo do ZOH anterior
+(meio período de controle), mas sem degraus; **Parar motor** zera a rampa na hora.
 
 O FOC é solicitado a cada 500 us no núcleo 1; o LQR começa em 5 ms. Aquisição
 fica no núcleo 0, com períodos iniciais de 5/10 ms para motor/haste. Esses períodos

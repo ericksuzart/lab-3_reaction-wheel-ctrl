@@ -45,6 +45,10 @@ class MotorDriver
     bool is_calibrating() const { return calibration_step != 0; }
     bool is_calibrated() const { return calibrated; }
     float get_target_current_a() const { return target_current_a; }
+    // Alvo efetivamente entregue ao PI neste tick, após a rampa entre as
+    // atualizações do controle (first-order hold). Diverge de
+    // get_target_current_a() durante a transição.
+    float get_applied_current_a() const { return applied_current_a; }
     float get_current_d_a() const { return current_d_a; }
     float get_current_q_a() const { return current_q_a; }
     const MotorIdentification & get_identification() const { return identification; }
@@ -97,6 +101,18 @@ class MotorDriver
     float electrical_zero_rad = 0.0F;
     float sensor_direction = 1.0F;
     float target_current_a = 0.0F;
+    // Rampa de corrente no tick do FOC: o alvo final (target_current_a) muda
+    // em degraus a cada control_period_us (200 Hz no padrão). O PI e o
+    // feedforward R·Iq usam applied_current_a, que interpola linearmente do
+    // valor anterior até o novo alvo ao longo desse período. O atraso médio
+    // (~meio período) é o mesmo do ZOH, mas sem degraus repetidos em 200 Hz.
+    float applied_current_a = 0.0F;
+    float ramp_from_current_a = 0.0F;
+    float ramp_target_current_a = 0.0F;
+    int64_t ramp_start_us = 0;
+    // 1/control_period_us: a fração da rampa usa multiplicação (o ESP32 não tem
+    // divisão float em hardware) e é recalculada em apply_settings.
+    float control_period_inverse_us = 1.0F / 5000.0F;
     float current_d_a = 0.0F;
     float current_q_a = 0.0F;
     float integral_d_v = 0.0F;

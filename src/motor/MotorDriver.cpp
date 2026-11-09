@@ -177,6 +177,8 @@ void MotorDriver::apply_settings(const BenchSettings & requested)
         pending_adc_calibration = nullptr;
     }
     settings = requested;
+    // A fração da rampa de corrente é calculada por multiplicação no tick.
+    control_period_inverse_us = 1.0F / static_cast<float>(settings.control_period_us);
     calibrated = false;
     previous_sample = {};
     raw_speed_rad_s = 0;
@@ -483,6 +485,8 @@ bool MotorDriver::measure_kv(const AngleSample & sample, int64_t now_us)
 bool MotorDriver::start_bridge()
 {
     integral_d_v = integral_q_v = target_current_a = 0;
+    applied_current_a = ramp_from_current_a = ramp_target_current_a = 0;
+    ramp_start_us = 0;
     previous_update_us = 0;
     const esp_err_t error = enable_bridge();
     if (error != ESP_OK)
@@ -526,6 +530,9 @@ void MotorDriver::disable()
     calibration_step = 0;
     skipped_samples = 0;
     target_current_a = integral_d_v = integral_q_v = 0;
+    // Segurança: desligar zera o valor aplicado imediatamente, sem rampa.
+    applied_current_a = ramp_from_current_a = ramp_target_current_a = 0;
+    ramp_start_us = 0;
     calibration_voltage_v = 0;
     applied_voltage_d_v = applied_voltage_q_v = 0;
     previous_update_us = 0;
@@ -626,6 +633,10 @@ void MotorDriver::set_torque(float torque_nm)
     if (!enabled || !std::isfinite(torque_nm) || settings.torque_constant_unm_a <= 0)
     {
         target_current_a = 0;
+        // Desligado (ou sem Kt): nada é entregue e a próxima habilitação
+        // começa do zero, sem herdar rampa antiga.
+        applied_current_a = ramp_from_current_a = ramp_target_current_a = 0;
+        ramp_start_us = 0;
         return;
     }
     const float torque_limit = static_cast<float>(settings.torque_limit_unm) / 1000000.0F;
@@ -1151,18 +1162,42 @@ esp_err_t MotorDriver::update(const AngleSample & sample, int64_t now_us)
                  ? error
                  : fail(error, MotorFault::PWM);
     }
+    // O alvo final (target_current_a, da telemetria) muda em degraus na
+    // cadência do controle: 200 Hz no padrão do LQR/manual. Reproduzir esse
+    // ZOH no FOC de 2 kHz injeta degraus de torque repetidos em 200/400/600 Hz,
+    // que são audíveis. Distribuir o degrau em uma rampa linear (first-order
+    // hold) ao longo de control_period_us suaviza a corrente: o atraso médio
+    // (~meio período) é o mesmo do ZOH, mas a corrente não salta. O avanço usa
+    // o tempo real (elapsed_us) de cada tick, não o período nominal.
+    if (ramp_target_current_a != target_current_a || ramp_start_us == 0)
+    {
+        // Novo alvo (ou primeiro tick habilitado): a rampa parte do valor já
+        // aplicado para não haver degrau, inclusive quando o alvo muda no meio.
+        ramp_from_current_a = applied_current_a;
+        ramp_target_current_a = target_current_a;
+        // O primeiro tick já avança dt/control_period: a rampa começa no tick
+        // anterior, como se o degrau tivesse chegado ao fim do período passado.
+        ramp_start_us = now_us - elapsed_us;
+    }
+    const float ramp_fraction = std::clamp(
+      static_cast<float>(now_us - ramp_start_us) * control_period_inverse_us, 0.0F, 1.0F);
+    applied_current_a =
+      ramp_from_current_a + (ramp_target_current_a - ramp_from_current_a) * ramp_fraction;
+
     const float dt_s = static_cast<float>(elapsed_us) / 1000000.0F;
     const float kp = static_cast<float>(settings.current_kp_milli) / 1000.0F;
     const float ki = static_cast<float>(settings.current_ki_milli) / 1000.0F;
     const float error_d = -current_d_a;
-    const float error_q = target_current_a - current_q_a;
+    // PI e feedforward usam o valor suavizado; o alvo final fica só na
+    // telemetria. Assim o torque acompanha a rampa nas duas parcelas.
+    const float error_q = applied_current_a - current_q_a;
     const float integral_d = integral_d_v + ki * error_d * dt_s;
     const float integral_q = integral_q_v + ki * error_q * dt_s;
     const float voltage_d = kp * error_d + integral_d;
     // Antecipar a queda resistiva medida evita esperar o integral construir R·Iq
     // a cada mudança de torque. O PI corrige o erro e a força contraeletromotriz.
     const float resistance_ohm = static_cast<float>(identification.resistance_mohm) / 1000.0F;
-    const float voltage_q = resistance_ohm * target_current_a + kp * error_q + integral_q;
+    const float voltage_q = resistance_ohm * applied_current_a + kp * error_q + integral_q;
     // Congela os integradores quando o vetor de tensão satura.
     if (std::sqrt(voltage_d * voltage_d + voltage_q * voltage_q) <=
         static_cast<float>(settings.motor_voltage_limit_mv) / 1000.0F)
