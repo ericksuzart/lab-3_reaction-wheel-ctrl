@@ -31,6 +31,11 @@ static constexpr uint32_t current_sample_frequency_hz = 20000;
 // (SOC_ADC_DIGI_RESULT_BYTES = 2 no ESP32). Dois canais fecham um frame de 4 B.
 static constexpr uint32_t adc_result_bytes = 2;
 static constexpr uint32_t adc_frame_bytes = 2 * adc_result_bytes;
+// O pattern do ADC contínuo alterna canal A e canal B; cada conversão ocupa
+// 1/sample_freq (50 us) e o frame de 4 B fecha na conversão do canal B. Para o
+// carimbo do pulso da identificação, o canal B é o instante da leitura e o
+// canal A fica uma conversão (50 us) antes — não o frame inteiro (100 us).
+static constexpr int64_t adc_conversion_period_us = 1000000 / current_sample_frequency_hz;
 // ~10 ms de amostras (20 kHz x 2 B/s) com margem: o tick drena a cada 500 us.
 static constexpr uint32_t adc_store_bytes = 512;
 // O adc_continuous_read do IDF converte timeout_ms em ticks com divisão inteira
@@ -257,6 +262,14 @@ esp_err_t MotorDriver::read_currents(float & phase_a, float & phase_b, bool offs
     // amostra de cada canal; termina quando o pool não tem mais frames.
     int raw[2] = {-1, -1};
     uint32_t total_results = 0;
+    // Posição de cada canal no stream drenado. O ADC alterna A, B, A, B..., então
+    // a diferença de posições entre o último resultado e o último de cada canal
+    // dá a idade relativa (normalmente uma conversão). O IDF entrega frames de
+    // 4 B (2 resultados; assert size % 4 == 0 no adc_continuous_read), então o
+    // dreno sempre termina em frame completo; a fórmula abaixo também fica
+    // correta se algum dia chegar uma contagem ímpar.
+    uint32_t last_result_index[2] = {0, 0};
+    uint32_t newest_index = 0;
     const auto drain_frames = [&]() {
         for (;;)
         {
@@ -279,6 +292,8 @@ esp_err_t MotorDriver::read_currents(float & phase_a, float & phase_b, bool offs
                 if (slot > 1)
                     continue;  // canal inesperado no pattern: descarta
                 raw[slot] = sample_raw;
+                last_result_index[slot] = total_results + offset;
+                newest_index = total_results + offset;
             }
             total_results += results;
             if (length == 0)
@@ -326,22 +341,27 @@ esp_err_t MotorDriver::read_currents(float & phase_a, float & phase_b, bool offs
         return drain_error;  // driver parado/sem memória: falha de ADC no chamador
 
     // Carimbo estimado de cada conversão. O frame mais novo terminou agora (a
-    // leitura bloqueante retorna na conclusão do frame), então as conversões
-    // anteriores ficam um período de amostragem antes uma da outra. As
-    // conversões usam o mesmo domínio de clock do esp_timer (PLL/APB).
+    // leitura bloqueante retorna na conclusão do frame); dentro do frame o
+    // pattern alterna A e B com uma conversão de defasagem. Premissa: a ordem
+    // do pattern (canal 0 do pattern = fase A, canal 1 = fase B) é a mesma de
+    // current_channels e o dreno mantém a ordem do DMA. Incerteza residual:
+    // até adc_wait_step_us (20 us) da espera em microssegundos + jitter do DMA.
     const int64_t now_us = esp_timer_get_time();
     const int64_t sample_period_us = 1000000 / static_cast<int64_t>(current_sample_frequency_hz);
     int64_t conversion_us[2] = {current_time_us[0], current_time_us[1]};
     if (fresh_sample)
     {
-        // O frame mais novo terminou nesta leitura; o carimbo é o instante da
-        // leitura (a amostragem assíncrona do DMA não expõe o instante exato da
-        // conversão dentro do frame; erro máximo de um período).
         for (unsigned index = 0; index < 2; ++index)
         {
-            conversion_us[index] = now_us;
+            // O último resultado drenado é o mais novo (now_us); o outro canal
+            // fica a diferença de posições vezes o período de uma conversão
+            // (normalmente 50 us). Antes os dois recebiam now_us e o canal A
+            // ficava com viés de +50 us (frame inteiro).
+            const uint32_t age_conversions = newest_index - last_result_index[index];
+            conversion_us[index] =
+              now_us - static_cast<int64_t>(age_conversions) * adc_conversion_period_us;
             current_raw[index] = raw[index];
-            current_time_us[index] = now_us;
+            current_time_us[index] = conversion_us[index];
         }
         adc_last_read_us = now_us;
         adc_last_sample_us = now_us;

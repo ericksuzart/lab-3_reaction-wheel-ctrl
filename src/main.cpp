@@ -265,6 +265,10 @@ static void control_task(void *)
         motor_driver.restore_alignment(initial_alignment);
     bool applying_settings = false;
     bool stop_inhibit = false;
+    // P7: a primeira leitura depois de aplicar ajustes pode esperar ~2 ms pelo
+    // primeiro frame do ADC contínuo. Esse pico não é trabalho do tick e não
+    // pode virar máximo do diagnóstico; ignorar a medição por 2 ticks.
+    unsigned work_measure_skip_ticks = 0;
     // Armar mantém a ponte ligada com alvo zero; o LQR só aplica torque quando habilitado.
     bool armed = false;
     EncoderSamples samples;
@@ -322,6 +326,11 @@ static void control_task(void *)
             if (driver_initialized)
                 driver_error = ESP_OK;
             applying_settings = false;
+            // Recomeça a janela de máxima: o pico da primeira leitura do ADC
+            // contínuo (até ~2 ms) não pertence ao regime de trabalho medido.
+            control_work_max_us.store(0, std::memory_order_relaxed);
+            foc_work_max_us.store(0, std::memory_order_relaxed);
+            work_measure_skip_ticks = 2;
             xQueueSend(settings_replies, &reply, 0);
         }
         if (!applying_settings)
@@ -471,9 +480,12 @@ static void control_task(void *)
             driver_error = motor_driver.update(samples.motor, now_us);
             const uint32_t foc_elapsed_us =
               static_cast<uint32_t>(esp_timer_get_time() - foc_started_us);
-            foc_work_us.store(foc_elapsed_us, std::memory_order_relaxed);
-            if (foc_elapsed_us > foc_work_max_us.load(std::memory_order_relaxed))
-                foc_work_max_us.store(foc_elapsed_us, std::memory_order_relaxed);
+            if (work_measure_skip_ticks == 0)
+            {
+                foc_work_us.store(foc_elapsed_us, std::memory_order_relaxed);
+                if (foc_elapsed_us > foc_work_max_us.load(std::memory_order_relaxed))
+                    foc_work_max_us.store(foc_elapsed_us, std::memory_order_relaxed);
+            }
             if (driver_error != ESP_OK)
             {
                 controller.trip(ControlFault::DRIVER);
@@ -554,11 +566,16 @@ static void control_task(void *)
             xQueueOverwrite(control_frames, &frame);
             next_telemetry_us = now_us + 50000;  // Estado e identificação a 20 Hz.
         }
-        const uint32_t control_elapsed_us =
-          static_cast<uint32_t>(esp_timer_get_time() - work_started_us);
-        control_work_us.store(control_elapsed_us, std::memory_order_relaxed);
-        if (control_elapsed_us > control_work_max_us.load(std::memory_order_relaxed))
-            control_work_max_us.store(control_elapsed_us, std::memory_order_relaxed);
+        if (work_measure_skip_ticks == 0)
+        {
+            const uint32_t control_elapsed_us =
+              static_cast<uint32_t>(esp_timer_get_time() - work_started_us);
+            control_work_us.store(control_elapsed_us, std::memory_order_relaxed);
+            if (control_elapsed_us > control_work_max_us.load(std::memory_order_relaxed))
+                control_work_max_us.store(control_elapsed_us, std::memory_order_relaxed);
+        }
+        else
+            --work_measure_skip_ticks;
         const uint32_t notifications = ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         if (notifications > 1)
         {

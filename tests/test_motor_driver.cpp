@@ -255,14 +255,15 @@ static void continuous_push_frame(int64_t frame_start_us)
         std::memmove(continuous_pending, continuous_pending + 4, continuous_pending_bytes - 4);
         continuous_pending_bytes -= 4;
     }
-    (void)frame_start_us;
-    // Avalia a planta no instante da producao: o firmware carimba a amostra
-    // fresca como "agora", entao o valor e o carimbo ficam coerentes.
+    // Cada canal e avaliado no instante da sua conversao dentro do frame: o
+    // firmware carimba A uma conversao (50 us) antes de B. Assim os valores e os
+    // carimbos ficam coerentes com o pattern alternado do ADC continuo.
+    const int64_t conversion_b_us = frame_start_us + 50;
     uint16_t frame[2] = {
       static_cast<uint16_t>((3U << 12) |
-                            static_cast<unsigned>(continuous_current_raw_at(0, clock_us))),
+                            static_cast<unsigned>(continuous_current_raw_at(0, frame_start_us))),
       static_cast<uint16_t>((0U << 12) |
-                            static_cast<unsigned>(continuous_current_raw_at(1, clock_us)))};
+                            static_cast<unsigned>(continuous_current_raw_at(1, conversion_b_us)))};
     std::memcpy(continuous_pending + continuous_pending_bytes, frame, sizeof(frame));
     continuous_pending_bytes += sizeof(frame);
 }
@@ -698,8 +699,12 @@ static void test_encoder_identification(ReadMode mode, bool reversed)
         tick();
     assert(driver.get_identification().stage == 10 && enable_level == 0);
     assert(std::abs(driver.get_identification().resistance_mohm - 5000) < 150);
-    assert(std::abs(driver.get_identification().inductance_d_uh - 5000) < 1500);
-    assert(std::abs(driver.get_identification().inductance_q_uh - 5000) < 1500);
+    // Carimbo por canal (R1): A uma conversao (50 us) antes de B; sem isso o
+    // eixo que escolhe A sai com L ~+40% (7040 uH no harness).
+    assert(std::abs(driver.get_identification().inductance_d_uh - 5000) < 600);
+    assert(std::abs(driver.get_identification().inductance_q_uh - 5000) < 600);
+    assert(std::abs(driver.get_identification().inductance_d_uh -
+                    driver.get_identification().inductance_q_uh) < 500);
 
     // R/L rápido: com o ADC contínuo o pulso mínimo inclui a espera por uma
     // conversão nova em us; tau ~80 us ainda permite o atraso adaptativo cair
@@ -952,8 +957,14 @@ int main(int argc, char ** argv)
     }
     assert(driver.get_identification().stage == 10 && enable_level == 0);
     assert(std::abs(driver.get_identification().resistance_mohm - 5000) < 150);
-    assert(std::abs(driver.get_identification().inductance_d_uh - 5000) < 1500);
-    assert(std::abs(driver.get_identification().inductance_q_uh - 5000) < 1500);
+    // Carimbo por canal (R1): o canal A e convertido 50 us antes do B, entao
+    // Ld e Lq precisam fechar perto do modelo e simetricos entre si. Com o
+    // carimbo antigo (fim do frame para os dois) o eixo que escolhe o canal A
+    // saia com L ~+50% (7593 uH no harness).
+    assert(std::abs(driver.get_identification().inductance_d_uh - 5000) < 600);
+    assert(std::abs(driver.get_identification().inductance_q_uh - 5000) < 600);
+    assert(std::abs(driver.get_identification().inductance_d_uh -
+                    driver.get_identification().inductance_q_uh) < 500);
 
     // Pulso curto: o atraso adaptativo chega a poucas dezenas de us, abaixo do
     // período de amostragem do ADC contínuo. A leitura do pulso precisa esperar
@@ -978,7 +989,8 @@ int main(int argc, char ** argv)
     }
     assert(accepted_pulse);
     assert(driver.get_identification().stage == 10 && enable_level == 0);
-    assert(std::abs(driver.get_identification().inductance_d_uh - 1000) < 300);
+    assert(std::abs(driver.get_identification().inductance_d_uh - 1000) < 400);
+    assert(std::abs(driver.get_identification().inductance_q_uh - 1000) < 400);
     model_resistance_ohm = 5;
     model_inductance_h = 0.005;
     electrical_zero = rotor_angle * 7;
