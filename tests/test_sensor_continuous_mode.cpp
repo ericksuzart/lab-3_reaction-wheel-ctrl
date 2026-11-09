@@ -1,7 +1,7 @@
 #define main legacy_motor_main
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wreturn-type"
-#include "../../tests/test_motor_driver.cpp"
+#include "test_motor_driver.cpp"
 #pragma GCC diagnostic pop
 #undef main
 

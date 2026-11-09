@@ -6,7 +6,7 @@ from itertools import count
 import math
 import statistics
 
-from . import TelemetrySample
+from .telemetry import TelemetrySample
 from .control import ControlStatus, FAULT_LABELS, MOTOR_FAULT_LABELS, MotorDiagnostic, MotorDriveDiagnostic, MotorResult
 from .lqr import design_settings, identify_pendulum, identify_wheel, tune_analog_lqr
 from .motion import MotorCommand, motor_command
@@ -451,7 +451,7 @@ class LqrCalibration:
                 raise ValueError("A haste não completou a queda livre; solte sem segurar")
         elif self.phase == "validate":
             if now_s - self.last_control_s > .2 or (elapsed > .25 and not self.validation_enabled_seen):
-                raise ValueError("Sem confirmação contínua do LQR habilitado durante a validação")
+                raise ValueError("Sem confirmação contínua do controle ativado durante a validação")
             if elapsed >= 25:
                 tail = [angle for host_s, angle in self.validation if host_s >= now_s - 10]
                 if len(tail) < 1000:

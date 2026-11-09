@@ -5,6 +5,8 @@ import json
 import math
 from pathlib import Path
 
+from .model import ActuatorModel, PlantModel
+
 
 def calibrate_stops(readings, zero_mdeg=0, reverse=0):
     """Mede um curso de 180°; exige permanência de 1 s em cada batente.
@@ -316,10 +318,17 @@ def identify_pendulum(readings, pulses, wheel, settings, held_angle_rad):
     if abs(equilibrium) > math.radians(12) or rmse > math.radians(0.5):
         raise ValueError("A soltura não identificou um equilíbrio próximo da vertical")
     inverse_inertia = abs(torque_coefficient)
-    inverse_wheel = 1 / wheel["inertia_kg_m2"]
     direction = -math.copysign(1, torque_coefficient)
     gravity = math.hypot(sine, cosine)
     damping = wheel["damping_nm_s"]
+    plant = PlantModel.from_measurements(
+        pendulum_inertia_kg_m2=1 / inverse_inertia,
+        wheel_inertia_kg_m2=wheel["inertia_kg_m2"],
+        gravity_torque_nm=gravity / inverse_inertia,
+        wheel_damping_nm_s=damping,
+        direction=int(direction),
+        equilibrium_offset_rad=equilibrium,
+    )
     zero_mdeg = round(settings.pendulum_zero_mdeg + (-1 if settings.pendulum_reverse else 1)
                       * math.degrees(held_angle_rad + equilibrium) * 1000) % 360000
     torque_nm = min(settings.torque_limit_unm / 1e6,
@@ -329,23 +338,32 @@ def identify_pendulum(readings, pulses, wheel, settings, held_angle_rad):
         raise ValueError("Kt, resistência e limite de tensão são necessários para calcular o LQR")
     wheel_scale = min(20, settings.wheel_limit_mrad_s / 4000)
     model = {
-        "a": [[0, 1, 0], [gravity, 0, direction * inverse_inertia * damping],
-              [-direction * gravity, 0, -(inverse_inertia + inverse_wheel) * damping]],
-        "b": [0, torque_coefficient, inverse_inertia + inverse_wheel],
+        "a": plant.matrix_a,
+        "b": plant.matrix_b,
         "control_period_us": settings.control_period_us,
         "state_weights": [1 / math.radians(5)**2, 1, 1 / wheel_scale**2],
         "torque_weight": 1 / torque_nm**2,
+        # O zero ajustado é o referencial deste modelo: o gêmeo confere se o
+        # registro comparado usa o mesmo zero. Mantém-se também a chave antiga.
+        "geometric_zero_mdeg": zero_mdeg,
         "pendulum_zero_mdeg": zero_mdeg,
-        "pendulum_inertia_kg_m2": 1 / inverse_inertia,
-        "wheel_inertia_kg_m2": wheel["inertia_kg_m2"],
-        "gravity_torque_nm": gravity / inverse_inertia,
+        "pendulum_inertia_kg_m2": plant.pendulum_inertia_kg_m2,
+        "wheel_inertia_kg_m2": plant.wheel_inertia_kg_m2,
+        "gravity_torque_nm": plant.gravity_torque_nm,
         "angle_rmse_rad": rmse,
     }
     return model
 
 
 def _simulate_feedback(model, settings, gains, initial_deg):
-    """Modelo não linear com amostragem, filtro, ruído ADC e limites de tensão."""
+    """Modelo não linear com amostragem, filtro, ruído ADC e limites de tensão.
+
+    A planta e o envelope vêm de PlantModel/ActuatorModel, as mesmas equações
+    usadas pelo gêmeo digital. A simulação não modela atrito do pivô, Coulomb
+    nem dinâmica L/R; os limites de torque, corrente e tensão são explícitos.
+    """
+    plant = PlantModel.from_mapping(model)
+    actuator = ActuatorModel.from_settings(settings)
     dt_s = .001
     theta, rate, wheel, wheel_angle = math.radians(initial_deg), 0.0, 0.0, 0.0
     measured = [theta, 0.0]
@@ -362,10 +380,7 @@ def _simulate_feedback(model, settings, gains, initial_deg):
     next_control = 0.0
     angles, torques, wheel_rates = [], [], []
     saturated = 0
-    kt = settings.torque_constant_unm_a / 1e6
-    resistance = settings.motor_resistance_mohm / 1000
-    voltage = settings.motor_voltage_limit_mv / 1000
-    limit = min(settings.torque_limit_unm / 1e6, kt * settings.current_limit_ma / 1000)
+    limit = actuator.current_torque_limit_nm
     for step in range(6000):
         t = step * dt_s
         for index, value in enumerate((theta, wheel_angle)):
@@ -393,13 +408,10 @@ def _simulate_feedback(model, settings, gains, initial_deg):
             next_control += settings.control_period_us / 1e6
             requested = -(gains[0] * measured[0] + gains[1] * speeds[0] + gains[2] * speeds[1])
             torque = max(-limit, min(limit, requested))
-        emf = kt / 1.5 * wheel
-        lower, upper = (-voltage - emf) / resistance * kt, (voltage - emf) / resistance * kt
-        delivered = max(lower, min(upper, torque))
+        delivered = actuator.limit_torque(torque, wheel)
         if step == 2500:
             rate += .3 if initial_deg >= 0 else -.3
-        acceleration = model['a'][1][0] * math.sin(theta) + model['a'][1][2] * wheel + model['b'][1] * delivered
-        wheel_acceleration = model['a'][2][0] * math.sin(theta) + model['a'][2][2] * wheel + model['b'][2] * delivered
+        acceleration, wheel_acceleration = plant.accelerations(theta, rate, wheel, delivered)
         theta += rate * dt_s
         rate += acceleration * dt_s
         wheel_angle += wheel * dt_s

@@ -203,17 +203,17 @@ static void test_nvs()
     calibration.motor_supply_mv = 24000;
     calibration.motor_filter_cutoff_hz = 30;
     calibration.pendulum_filter_cutoff_hz = 12;
-    assert(manager.save_blob("settings_v5", &calibration, sizeof(calibration)) ==
+    assert(manager.save_blob(settings_key, &calibration, sizeof(calibration)) ==
            ESP_ERR_INVALID_STATE);
     assert(manager.init() == ESP_OK);
     size_t length = sizeof(calibration);
     BenchSettings loaded;
     assert(manager.load_blob("missing", &loaded, length) == ESP_ERR_NVS_NOT_FOUND);
     assert(closes == 1);
-    assert(manager.save_blob("settings_v5", &calibration, sizeof(calibration)) == ESP_OK);
+    assert(manager.save_blob(settings_key, &calibration, sizeof(calibration)) == ESP_OK);
     NVSManager reboot("pendulum");
     assert(reboot.init() == ESP_OK);
-    assert(reboot.load_blob("settings_v5", &loaded, length) == ESP_OK);
+    assert(reboot.load_blob(settings_key, &loaded, length) == ESP_OK);
     assert(length == sizeof(calibration));
     assert(std::memcmp(&loaded, &calibration, length) == 0);
     assert(loaded.motor_supply_mv == 24000);
@@ -221,146 +221,104 @@ static void test_nvs()
     const auto saved = stored;
     calibration.motor_min_mv = 400;
     commit_error = ESP_FAIL;
-    assert(manager.save_blob("settings_v5", &calibration, sizeof(calibration)) == ESP_FAIL);
+    assert(manager.save_blob(settings_key, &calibration, sizeof(calibration)) == ESP_FAIL);
     assert(stored == saved && pending.empty());
     commit_error = ESP_OK;
     const int committed_before = commits;
     write_error = ESP_FAIL;
-    assert(manager.save_blob("settings_v5", &calibration, sizeof(calibration)) == ESP_FAIL);
+    assert(manager.save_blob(settings_key, &calibration, sizeof(calibration)) == ESP_FAIL);
     assert(commits == committed_before && pending.empty());
     write_error = ESP_OK;
     open_error = ESP_FAIL;
     const int closed_before = closes;
-    assert(manager.load_blob("settings_v5", &loaded, length) == ESP_FAIL);
-    assert(manager.save_blob("settings_v5", &calibration, sizeof(calibration)) == ESP_FAIL);
+    assert(manager.load_blob(settings_key, &loaded, length) == ESP_FAIL);
+    assert(manager.save_blob(settings_key, &calibration, sizeof(calibration)) == ESP_FAIL);
     assert(closes == closed_before);
     open_error = ESP_OK;
-    assert(manager.save_blob("settings_v5", nullptr, 2) == ESP_ERR_INVALID_ARG);
+    assert(manager.save_blob(settings_key, nullptr, 2) == ESP_ERR_INVALID_ARG);
     length = 1;
-    assert(manager.load_blob("settings_v5", &loaded, length) == ESP_ERR_NVS_INVALID_LENGTH);
+    assert(manager.load_blob(settings_key, &loaded, length) == ESP_ERR_NVS_INVALID_LENGTH);
     init_error = ESP_ERR_NVS_NEW_VERSION_FOUND;
     assert(reboot.init() == init_error);
-    assert(reboot.save_blob("settings_v5", &calibration, sizeof(calibration)) == init_error);
+    assert(reboot.save_blob(settings_key, &calibration, sizeof(calibration)) == init_error);
     assert(stored == saved);  // Falha de inicialização não apaga calibrações.
     init_error = ESP_OK;
     assert(manager.init() == ESP_OK);
-    const size_t legacy_size = offsetof(BenchSettings, filter_type);
-    assert(legacy_size == 72 && sizeof(BenchSettings) == 260);
-    assert(manager.save_blob("settings_v2", &loaded, legacy_size) == ESP_OK);
-    BenchSettings migrated;
-    length = legacy_size;
-    const int commits_before_migration = commits;
-    assert(manager.load_blob("settings_v2", &migrated, length) == ESP_OK);
-    migrated.pendulum_filter_cutoff_hz = migrated.motor_filter_cutoff_hz;
-    assert(migrated.motor_min_mv == 345 && migrated.motor_max_mv == 2930);
-    assert(migrated.pendulum_min_mv == 15 && migrated.pendulum_max_mv == 3280);
-    assert(migrated.filter_type == FilterType::IIR && migrated.filter_order == 1);
-    assert(migrated.motor_supply_mv == 12000);
-    assert(migrated.motor_filter_cutoff_hz == 30 && migrated.pendulum_filter_cutoff_hz == 30);
-    assert(valid_settings(migrated) && commits == commits_before_migration);
-    const size_t v3_size = offsetof(BenchSettings, motor_supply_mv);
-    assert(v3_size == 80);
-    assert(manager.save_blob("settings_v3", &loaded, v3_size) == ESP_OK);
-    migrated = {};
-    length = v3_size;
-    const int commits_before_v3 = commits;
-    assert(manager.load_blob("settings_v3", &migrated, length) == ESP_OK);
-    migrated.pendulum_filter_cutoff_hz = migrated.motor_filter_cutoff_hz;
-    assert(migrated.motor_min_mv == 345 && migrated.motor_max_mv == 2930);
-    assert(migrated.filter_type == FilterType::FIR && migrated.filter_order == 16);
-    assert(migrated.motor_supply_mv == 12000);
-    assert(migrated.motor_filter_cutoff_hz == 30 && migrated.pendulum_filter_cutoff_hz == 30);
-    assert(valid_settings(migrated) && commits == commits_before_v3);
-    const size_t v4_size = offsetof(BenchSettings, pendulum_filter_cutoff_hz);
-    assert(v4_size == 84);
-    assert(manager.save_blob("settings_v4", &loaded, v4_size) == ESP_OK);
-    migrated = {};
-    length = v4_size;
-    const int commits_before_v4 = commits;
-    assert(manager.load_blob("settings_v4", &migrated, length) == ESP_OK);
-    migrated.pendulum_filter_cutoff_hz = migrated.motor_filter_cutoff_hz;
-    assert(migrated.motor_filter_cutoff_hz == 30 && migrated.pendulum_filter_cutoff_hz == 30);
-    assert(migrated.motor_supply_mv == 24000);
-    assert(migrated.motor_min_mv == 345 && migrated.motor_max_mv == 2930);
-    assert(migrated.filter_type == FilterType::FIR && migrated.filter_order == 16);
-    assert(valid_settings(migrated) && commits == commits_before_v4);
+}
+
+static void assert_default_settings(const BenchSettings & settings)
+{
+    const BenchSettings defaults;
+    assert(settings.read_mode == defaults.read_mode);
+    assert(settings_values(settings) == settings_values(defaults));
+    assert(settings.motor_adc_correction_mv == defaults.motor_adc_correction_mv);
+    assert(settings.pendulum_adc_correction_mv == defaults.pendulum_adc_correction_mv);
 }
 
 static void test_settings_loader_and_signed_calibration()
 {
+    assert(std::strcmp(settings_key, "settings_v11") == 0);
     stored.clear();
     pending.clear();
     NVSManager manager("pendulum");
     assert(manager.init() == ESP_OK);
-    BenchSettings calibrated;
+    BenchSettings calibrated{};
     calibrated.motor_min_mv = -35;
     calibrated.motor_max_mv = 3350;
-    calibrated.pendulum_min_mv = -60;
-    calibrated.pendulum_max_mv = 3400;
+    calibrated.pendulum_min_mv = 330;
+    calibrated.pendulum_max_mv = 2970;
+    calibrated.pendulum_zero_mdeg = 32321;
+    calibrated.pendulum_reverse = 1;
     calibrated.motor_filter_cutoff_hz = 30;
     calibrated.pendulum_filter_cutoff_hz = 12;
+    for (unsigned index = 0; index < calibrated.pendulum_adc_correction_mv.size(); ++index)
+        calibrated.pendulum_adc_correction_mv[index] = 2 * std::min(index + 1, 31 - index);
     assert(valid_settings(calibrated));
     calibrated.motor_rate_cutoff_hz = 17;
     calibrated.pendulum_rate_cutoff_hz = 9;
-    assert(manager.save_blob("settings_v10", &calibrated, sizeof(calibrated)) == ESP_OK);
-    const int committed = commits;
+
+    // O registro atual conserva a faixa REDUCED e a tabela ADC da haste.
+    assert(manager.save_blob("settings_v11", &calibrated, sizeof(calibrated)) == ESP_OK);
+    const int committed_v11 = commits;
     auto loaded = load_settings();
     assert(std::memcmp(&loaded, &calibrated, sizeof(loaded)) == 0);
-    assert(commits == committed);  // Boot lê; o commit exige SAVE.
+    assert(commits == committed_v11);  // Boot lê; o commit exige SAVE.
+
+    // Registros de versões anteriores são ignorados no boot; não há migração.
     stored.clear();
-    assert(manager.save_blob("settings_v9", &calibrated,
-                             offsetof(BenchSettings, balance_adaptation_enabled)) == ESP_OK);
-    const int committed_v9 = commits;
+    auto older = calibrated;
+    assert(manager.save_blob("settings_v10", &older, sizeof(older)) == ESP_OK);
+    const int committed_legacy = commits;
     loaded = load_settings();
-    assert(loaded.motor_rate_cutoff_hz == 17 && loaded.pendulum_rate_cutoff_hz == 9);
-    assert(loaded.balance_adaptation_enabled == 0 && loaded.balance_adaptation_time_ms == 5000);
-    assert(loaded.pendulum_zero_mdeg == calibrated.pendulum_zero_mdeg);
-    assert(commits == committed_v9 && stored.count("settings_v10") == 0);
+    assert_default_settings(loaded);
+    assert(commits == committed_legacy);
+
+    // Blob truncado sob a chave atual também é rejeitado.
     stored.clear();
-    assert(manager.save_blob("settings_v8", &calibrated,
-                             offsetof(BenchSettings, motor_rate_cutoff_hz)) == ESP_OK);
-    const int committed_v8 = commits;
+    assert(manager.save_blob(settings_key, &calibrated,
+                             offsetof(BenchSettings, filter_type)) == ESP_OK);
+    const int committed_truncated = commits;
     loaded = load_settings();
-    assert(loaded.motor_rate_cutoff_hz == calibrated.motor_filter_cutoff_hz);
-    assert(loaded.pendulum_rate_cutoff_hz == calibrated.pendulum_filter_cutoff_hz);
-    assert(loaded.pendulum_zero_mdeg == calibrated.pendulum_zero_mdeg);
-    assert(loaded.pendulum_adc_correction_mv == calibrated.pendulum_adc_correction_mv);
-    assert(commits == committed_v8 && stored.count("settings_v10") == 0);
+    assert_default_settings(loaded);
+    assert(commits == committed_truncated);
+
+    // Blob do tamanho atual, mas fora das faixas, não substitui os defaults.
     stored.clear();
-    assert(manager.save_blob("settings_v7", &calibrated,
-                             offsetof(BenchSettings, motor_adc_correction_mv)) == ESP_OK);
-    const int committed_v7 = commits;
+    auto invalid = calibrated;
+    invalid.motor_min_mv = -501;
+    assert(!valid_settings(invalid));
+    assert(manager.save_blob(settings_key, &invalid, sizeof(invalid)) == ESP_OK);
+    const int committed_invalid = commits;
     loaded = load_settings();
-    assert(loaded.motor_min_mv == calibrated.motor_min_mv);
-    assert(loaded.motor_max_mv == calibrated.motor_max_mv);
-    assert(loaded.motor_adc_correction_mv == calibrated.motor_adc_correction_mv);
-    assert(commits == committed_v7 && stored.count("settings_v10") == 0);
+    assert_default_settings(loaded);
+    assert(commits == committed_invalid);
+
     auto bad = calibrated;
     bad.motor_min_mv = -501;
     assert(!valid_settings(bad));
     bad = calibrated;
     bad.pendulum_max_mv = 4001;
     assert(!valid_settings(bad));
-
-    stored.clear();
-    calibrated.motor_min_mv = 330;
-    calibrated.motor_max_mv = 2970;
-    calibrated.pendulum_min_mv = 0;
-    calibrated.pendulum_max_mv = 3300;
-    calibrated.motor_rate_cutoff_hz = calibrated.motor_filter_cutoff_hz;
-    calibrated.pendulum_rate_cutoff_hz = calibrated.pendulum_filter_cutoff_hz;
-    assert(manager.save_blob("settings_v5", &calibrated, offsetof(BenchSettings, control_period_us)) == ESP_OK);
-    const int committed_v5 = commits;
-    loaded = load_settings();
-    assert(std::memcmp(&loaded, &calibrated, sizeof(loaded)) == 0);
-    assert(loaded.motor_filter_cutoff_hz == 30 && loaded.pendulum_filter_cutoff_hz == 12);
-    assert(commits == committed_v5 && stored.count("settings_v7") == 0);
-
-    stored.clear();
-    const size_t size_v4 = offsetof(BenchSettings, pendulum_filter_cutoff_hz);
-    assert(manager.save_blob("settings_v4", &calibrated, size_v4) == ESP_OK);
-    loaded = load_settings();
-    assert(loaded.motor_filter_cutoff_hz == 30 && loaded.pendulum_filter_cutoff_hz == 30);
 }
 
 static void test_encoder_outputs()
@@ -373,7 +331,8 @@ static void test_encoder_outputs()
     assert(pendulum.init({15, 1, 19, 18}, &measured_mv, settings, false) == ESP_OK);
     assert(motor.read_angle().error == ESP_ERR_NOT_FINISHED);
     assert(pendulum.read_angle().error == ESP_ERR_NOT_FINISHED);
-    assert(devices[0].config == 0xdc && devices[1].config == 0xcc);
+    // Os dois encoders ficam em OUT REDUCED (10–90% VCC) no modo analógico.
+    assert(devices[0].config == 0xdc && devices[1].config == 0xdc);
     assert(adc_reads == 0);  // Espera estabilizar OUT antes de aceitar ADC.
     const auto sample = motor.read_angle();
     assert(sample.valid && std::abs(sample.angle_rad - full_turn_rad / 2) < 1e-6);
@@ -549,7 +508,7 @@ static void test_independent_encoder_cutoffs()
     devices[0] = {};
     devices[1] = {};
     devices[0].config = 0x10;
-    devices[1].config = 0x00;
+    devices[1].config = 0x10;
     assert(motor.init({13, 0, 23, 5}, &measured_mv, settings, true) == ESP_OK);
     assert(pendulum.init({15, 1, 19, 18}, &measured_mv, settings, false) == ESP_OK);
     for (const auto type : {FilterType::IIR, FilterType::FIR})
@@ -670,6 +629,67 @@ static void test_adc_curve()
     assert(!valid_settings(settings));  // Tabela que inverte uma faixa é rejeitada.
 }
 
+static void test_reduced_output_range()
+{
+    // A haste em OUT REDUCED (10–90% VCC) reproduz a volta inteira em
+    // 330..2970 mV. A tensão nominal fica abaixo do fundo de escala do ADC de
+    // 12 dB (~3,1 V), então raw 4095 só aparece com saturação real e é descartado.
+    AS5600_driver motor, pendulum;
+    BenchSettings settings;
+    devices[0] = {};
+    devices[1] = {};
+    devices[0].config = 0xcf;  // FULL antes da configuração do driver.
+    devices[1].config = 0xee;  // PWM antes da configuração do driver.
+    assert(motor.init({13, 0, 23, 5}, &measured_mv, settings, true) == ESP_OK);
+    assert(pendulum.init({15, 1, 19, 18}, &measured_mv, settings, false) == ESP_OK);
+    assert(settings.pendulum_min_mv == 330 && settings.pendulum_max_mv == 2970);
+    assert(motor.read_angle().error == ESP_ERR_NOT_FINISHED);
+    assert(pendulum.read_angle().error == ESP_ERR_NOT_FINISHED);
+    assert(devices[0].config == 0xdc && devices[1].config == 0xdc);  // REDUCED
+
+    settings.oversampling = 1;
+    assert(motor.prepare_settings(settings) == ESP_OK);
+    motor.commit_settings(settings);
+    measured_mv = (settings.pendulum_min_mv + settings.pendulum_max_mv) / 2;
+    auto sample = motor.read_angle();
+    assert(sample.valid);
+    assert(std::abs(sample.angle_rad - full_turn_rad / 2) < 1e-6);
+
+    // Extremos nominais da faixa: 330 mV = 0° e 2970 mV = 0° (uma volta).
+    motor.commit_settings(settings);
+    measured_mv = settings.pendulum_min_mv;
+    sample = motor.read_angle();
+    assert(sample.valid && std::abs(angle_difference(sample.raw_angle_rad, 0.0)) < 1e-6);
+    motor.commit_settings(settings);
+    measured_mv = settings.pendulum_max_mv;
+    sample = motor.read_angle();
+    assert(sample.valid && std::abs(angle_difference(sample.raw_angle_rad, 0.0)) < 1e-6);
+
+    // Com 12 dB, 3100 mV correspondem ao fundo de escala (~raw 4095).
+    const int nominal_raw = settings.pendulum_max_mv * 4095 / 3100;
+    assert(nominal_raw < 4095);
+
+    // Acima da faixa REDUCED a leitura falha por faixa, sem confundir com saturação.
+    motor.commit_settings(settings);
+    measured_mv = 3300;
+    sample = motor.read_angle();
+    assert(!sample.valid && std::strcmp(sample.stage, "ADC_RANGE") == 0);
+    measured_mv = 4095;
+    sample = motor.read_angle();
+    assert(!sample.valid && std::strcmp(sample.stage, "ADC_SATURATED") == 0);
+
+    // No modo I2C, OUT não é reconfigurado: a faixa analógica não é usada.
+    devices[0].status = 0x20;
+    devices[0].config = 0x20;  // FULL montado manualmente.
+    settings.read_mode = ReadMode::I2C;
+    assert(motor.prepare_settings(settings) == ESP_OK);
+    motor.commit_settings(settings);
+    sample = motor.read_angle();
+    assert(sample.valid && devices[0].config == 0x20);
+    devices[0].config = 0x10;
+    devices[0].status = 0;
+}
+
 int main()
 {
     test_nvs();
@@ -679,4 +699,5 @@ int main()
     test_independent_encoder_cutoffs();
     test_i2c_comparison();
     test_adc_curve();
+    test_reduced_output_range();
 }

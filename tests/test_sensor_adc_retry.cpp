@@ -3,7 +3,7 @@
 #define adc_oneshot_read baseline_adc_oneshot_read
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wreturn-type"
-#include "../../tests/test_motor_driver.cpp"
+#include "test_motor_driver.cpp"
 #pragma GCC diagnostic pop
 #undef adc_oneshot_read
 #undef main

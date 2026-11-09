@@ -58,7 +58,7 @@ message EncoderStatus {
 
 message AcquisitionSettings {
     uint8 read_mode = 1;
-    // Ordem de settings_values() em src/config/bench_settings.h (registro v10).
+    // Ordem de settings_values() em src/config/bench_settings.h (registro settings_v11).
     // Mínimos efetivos ADC podem ser negativos após a extrapolação.
     int32[48] values = 2;
     int8[31] motor_adc_correction_mv = 3;

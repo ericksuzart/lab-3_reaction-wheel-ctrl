@@ -3,6 +3,7 @@
 from contextlib import redirect_stdout
 import io
 from itertools import count
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -10,7 +11,8 @@ from unittest.mock import patch
 import serial
 
 from pendulum_bench.__main__ import discover_port, main, select_port
-from pendulum_bench.discovery import PortResult, list_candidate_ports, probe_port, scan_ports
+from pendulum_bench.discovery import (CHOOSE, CONNECT, RETRY, PortResult, list_candidate_ports,
+                                      probe_port, scan_decision, scan_ports)
 from pendulum_bench.serial_io import open_serial
 from serial_fixtures import parse_line, settings_values, binary_sample, telemetry_frame, settings_frame
 from pendulum_bench.settings import BenchSettings
@@ -143,12 +145,62 @@ class DiscoveryTests(unittest.TestCase):
             redirect_stdout(io.StringIO()),
         ):
             self.assertEqual(discover_port(115200), "COM4")
-        picker.assert_called_once_with(matching)
+        picker.assert_called_once_with(tuple(matching))
 
     def test_text_selection_uses_a_number_without_typing_port_name(self):
         matching = [PortResult("COM3", "First", "firmware"), PortResult("COM4", "Second", "firmware")]
         with patch("builtins.input", side_effect=["invalid", "0", "2"]), redirect_stdout(io.StringIO()):
             self.assertEqual(select_port(matching), "COM4")
+
+
+class ScanDecisionTests(unittest.TestCase):
+    def test_single_firmware_connects(self):
+        firmware = PortResult("COM3", "ESP32", "firmware")
+        decision, compatible = scan_decision([PortResult("COM2", "Other", "empty"), firmware])
+        self.assertEqual(decision, CONNECT)
+        self.assertEqual(compatible, (firmware,))
+
+    def test_multiple_boards_require_selection(self):
+        results = [PortResult("COM3", "First", "firmware"), PortResult("COM4", "Second", "firmware")]
+        decision, compatible = scan_decision([*results, PortResult("COM5", "Other", "empty")])
+        self.assertEqual(decision, CHOOSE)
+        self.assertEqual(compatible, tuple(results))
+
+    def test_no_firmware_retries_the_scan(self):
+        decision, compatible = scan_decision([PortResult("COM2", "Other", "empty")])
+        self.assertEqual(decision, RETRY)
+        self.assertEqual(compatible, ())
+
+
+class ScanStopTests(unittest.TestCase):
+    def test_stop_is_forwarded_to_probe_and_breaks_scan(self):
+        stop = threading.Event()
+        candidates = [("COM1", "One"), ("COM2", "Two")]
+        calls = []
+
+        def fake_probe(device, baud, stop=None):
+            calls.append((device, baud, stop))
+            stop.set()
+            return True
+
+        with (
+            patch("pendulum_bench.discovery.list_candidate_ports", return_value=candidates),
+            patch("pendulum_bench.discovery.probe_port", side_effect=fake_probe),
+        ):
+            results = scan_ports(115200, stop=stop)
+        self.assertEqual([result.device for result in results], ["COM1"])
+        self.assertEqual(calls, [("COM1", 115200, stop)])
+
+    def test_stop_before_scan_skips_probes(self):
+        stop = threading.Event()
+        stop.set()
+        with (
+            patch("pendulum_bench.discovery.list_candidate_ports", return_value=[("COM1", "One")]),
+            patch("pendulum_bench.discovery.probe_port") as probe,
+        ):
+            results = scan_ports(stop=stop)
+        self.assertEqual(results, [])
+        probe.assert_not_called()
 
 
 class CliDiscoveryTests(unittest.TestCase):

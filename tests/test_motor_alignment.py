@@ -2,13 +2,10 @@
 
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from dataclasses import replace
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from pendulum_bench.gui import BenchWindow
 from pendulum_bench.control import ControlStatus, MotorDriveDiagnostic
@@ -17,7 +14,7 @@ from pendulum_bench.settings import BenchSettings
 
 class MotorAlignmentTests(unittest.TestCase):
     def run_cpp_test(self, source_name):
-        root = Path(__file__).resolve().parents[2]
+        root = Path(__file__).resolve().parents[1]
         headers = ("esp_err.h", "esp_timer.h", "esp_rom_sys.h", "sdkconfig.h",
                    "driver/gpio.h", "driver/ledc.h", "esp_adc/adc_cali.h",
                    "esp_adc/adc_oneshot.h", "esp_adc/adc_cali_scheme.h", "driver/i2c_master.h")
@@ -31,7 +28,7 @@ class MotorAlignmentTests(unittest.TestCase):
             compiled = subprocess.run([
                 "g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
                 f"-I{folder}", f"-I{root / 'tests/fakes'}", f"-I{root / 'src'}",
-                str(root / "scripts/test" / source_name),
+                str(root / "tests" / source_name),
                 str(root / "src/motor/MotorDriver.cpp"), str(root / "src/encoders/AS5600_driver.cpp"),
                 str(root / "src/filters/low_pass_filter.cpp"), "-o", str(executable),
             ], capture_output=True, text=True)

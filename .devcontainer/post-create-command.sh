@@ -12,4 +12,4 @@ sudo chown -R "$(whoami)" /home/"$(whoami)"/.config/vscode-dev-containers
 
 sudo udevadm control --reload 2>/dev/null || true
 
-python3 scripts/test/render_architecture.py --format svg
+python3 scripts/render_architecture.py --format svg

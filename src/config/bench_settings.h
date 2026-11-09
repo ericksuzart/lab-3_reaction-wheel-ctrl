@@ -28,8 +28,9 @@ struct BenchSettings
     int32_t motor_max_mv = 2970;
     uint32_t motor_zero_mdeg = 0;
     uint32_t motor_reverse = 0;
-    int32_t pendulum_min_mv = 0;
-    int32_t pendulum_max_mv = 3300;
+    // A haste também usa OUT REDUCED (10–90% VCC) no modo analógico.
+    int32_t pendulum_min_mv = 330;
+    int32_t pendulum_max_mv = 2970;
     uint32_t pendulum_zero_mdeg = 0;
     uint32_t pendulum_reverse = 0;
     uint32_t telemetry_enabled = 1;
@@ -71,11 +72,7 @@ struct BenchSettings
 };
 
 static_assert(sizeof(BenchSettings) == 65 * sizeof(uint32_t),
-              "Atualizar a versão NVS ao mudar o registro");
-// Registros anteriores podem ser lidos no prefixo; os campos novos conservam seus defaults.
-static_assert(offsetof(BenchSettings, filter_type) == 18 * sizeof(uint32_t));
-static_assert(offsetof(BenchSettings, motor_supply_mv) == 20 * sizeof(uint32_t));
-static_assert(offsetof(BenchSettings, pendulum_filter_cutoff_hz) == 21 * sizeof(uint32_t));
+              "Mudanças de layout exigem uma nova chave NVS");
 
 inline std::array<int32_t, 48> settings_values(const BenchSettings & settings)
 {

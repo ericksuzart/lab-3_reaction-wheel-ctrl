@@ -1,8 +1,10 @@
-"""Acompanha os encoders em tempo real e registra os quadros recebidos em CSV."""
+"""Ponto de entrada da bancada: encontra a placa, abre a GUI e registra o CSV.
+
+Sem display ou com --no-plot, acompanha os encoders pelo terminal. A descoberta
+USB é a mesma usada pela sessão; --port e --list-ports encurtam o caminho.
+"""
 
 import argparse
-from contextlib import ExitStack
-import csv
 import math
 from pathlib import Path
 from queue import Empty, Queue
@@ -10,15 +12,16 @@ import sys
 import threading
 import time
 
-from . import CSV_COLUMNS
-from .discovery import SCAN_RETRY_S, scan_ports
+from .discovery import CHOOSE, CONNECT, SCAN_RETRY_S, scan_decision, scan_ports
 from .gui_process import run_gui
-from .serial_io import open_serial
 from .protocol import DEFAULT_BAUD
-from .stream import read_serial, status_text
+from .serial_io import open_serial
+from .session import BenchSession
+from .stream import put_latest, status_text
 
 
 def watch_text(pending: Queue):
+    """Consumidor de terminal; a sessão continua sendo a origem dos dados."""
     last_output = 0.0
     waiting_since = time.monotonic()
     while True:
@@ -36,6 +39,43 @@ def watch_text(pending: Queue):
         if waiting_since - last_output >= 0.5:
             print(status_text(sample, stats).replace("\n", " | "), flush=True)
             last_output = waiting_since
+
+
+def _feed_text(session: BenchSession, pending: Queue, stop: threading.Event):
+    last_sample = None
+    while not stop.is_set():
+        state = session.poll()
+        if state.link_error is not None:
+            put_latest(pending, RuntimeError(state.link_error))
+            return
+        if state.latest_sample is not None and state.latest_sample is not last_sample:
+            last_sample = state.latest_sample
+            put_latest(pending, (last_sample, state.stats))
+        stop.wait(0.02)
+
+
+def watch_session(session: BenchSession):
+    pending = Queue(maxsize=16)
+    stop = threading.Event()
+    feeder = threading.Thread(target=_feed_text, args=(session, pending, stop), daemon=True)
+    feeder.start()
+    try:
+        watch_text(pending)
+    finally:
+        stop.set()
+        feeder.join(timeout=0.5)
+
+
+def wait_connected(session: BenchSession, timeout_s: float = 5.0):
+    deadline_s = time.monotonic() + timeout_s
+    while time.monotonic() < deadline_s:
+        state = session.poll()
+        if state.connection == "connected":
+            return
+        if state.link_error is not None:
+            raise RuntimeError(state.link_error)
+        time.sleep(0.01)
+    raise RuntimeError("Tempo esgotado ao abrir a conexão serial")
 
 
 def print_ports(results):
@@ -69,10 +109,10 @@ def discover_port(baud: int):
         print("Procurando o firmware do pêndulo nas portas USB...", flush=True)
         results = scan_ports(baud)
         print_ports(results)
-        compatible = [result for result in results if result.status == "firmware"]
-        if len(compatible) == 1:
+        decision, compatible = scan_decision(results)
+        if decision == CONNECT:
             return compatible[0].device
-        if compatible:
+        if decision == CHOOSE:
             return select_port(compatible)
         print(
             "Conecte a placa com a telemetria habilitada e feche outros monitores seriais. "
@@ -108,25 +148,14 @@ def main(argv=None):
             return
         port = args.port or discover_port(args.baud)
         print(f"Conectando a {port}...", flush=True)
-        pending = Queue(maxsize=256)
-        stop = threading.Event()
-        with ExitStack() as stack:
-            csv_writer = None
-            if args.csv:
-                output = stack.enter_context(args.csv.open("x", newline="", encoding="utf-8", buffering=1))
-                csv_writer = csv.writer(output)
-                csv_writer.writerow(CSV_COLUMNS)
-            raw_log = stack.enter_context(args.raw_log.open("xb")) if args.raw_log else None
-            connection = stack.enter_context(open_serial(port, args.baud))
-            worker = threading.Thread(target=read_serial, args=(connection, pending, stop, csv_writer),
-                                      kwargs={"raw_log": raw_log}, daemon=True)
-            worker.start()
-            try:
-                watch_text(pending)
-            finally:
-                stop.set()
-                connection.close()
-                worker.join(timeout=0.3)
+        session = BenchSession(port=port, baud=args.baud, csv_path=args.csv,
+                               raw_log_path=args.raw_log, open_connection=open_serial)
+        try:
+            session.start()
+            wait_connected(session)
+            watch_session(session)
+        finally:
+            session.close()
     except KeyboardInterrupt:
         pass
     except (OSError, ValueError, RuntimeError) as error:

@@ -7,7 +7,7 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
-PROJECT_DIR = Path(__file__).resolve().parents[2]
+PROJECT_DIR = Path(__file__).resolve().parents[1]
 DIAGRAM_DIR = PROJECT_DIR / "docs" / "architecture" / "diagrams"
 PREVIEW_DIR = PROJECT_DIR / "docs" / "architecture" / "rendered"
 

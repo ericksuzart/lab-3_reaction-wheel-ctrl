@@ -2,11 +2,9 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
-#include <cstring>
 #include "control/Controller.h"
 #include "encoders/angle_math.h"
 #include "filters/low_pass_filter.h"
-#include "telemetry/serial_framing.h"
 
 static void recover(ReadMode mode, double real_balance_deg, bool reversed, bool noisy = false, uint32_t window_ms = 15000)
 {
@@ -255,13 +253,6 @@ int main()
     check_fast_recovery_and_reversal(ReadMode::I2C);
     check_fast_recovery_and_reversal(ReadMode::ANALOG,true);
     check_fast_recovery_and_reversal(ReadMode::I2C,true);
-    uint8_t payload[BYTES_LENGTH_SETTINGS_SNAPSHOT];
-    std::memset(payload,1,sizeof(payload));
-    const auto packet = frame_message(MSG_SETTINGS,payload,sizeof(payload));
-    assert(packet.length>256 && packet.length<=serial_packet_capacity);
-    uint8_t decoded[serial_packet_capacity]{};
-    assert(unframe_message(packet.data+1,packet.length-2,decoded)==sizeof(payload));
-    assert(std::memcmp(decoded+4,payload,sizeof(payload))==0);
     for (const auto mode : {ReadMode::ANALOG,ReadMode::I2C})
         for (double offset : {-.5,.5})
             for (bool reversed : {false,true})

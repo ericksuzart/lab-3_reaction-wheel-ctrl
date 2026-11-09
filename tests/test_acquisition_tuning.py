@@ -2,11 +2,7 @@
 
 from dataclasses import replace
 import math
-from pathlib import Path
-import sys
 import unittest
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from pendulum_bench import TelemetrySample
 from pendulum_bench.calibration import EncoderCalibration
@@ -42,16 +38,17 @@ class AcquisitionTuningTests(unittest.TestCase):
             list(tune_analog_lqr(model, replace(settings, filter_order=3)))
 
     def local_capture(self, span_deg=16, both_directions=True):
-        settings = replace(BenchSettings(), pendulum_zero_mdeg=32321,
-                           pendulum_min_mv=25, pendulum_max_mv=3372)
+        # A faixa REDUCED (330..2970 mV) é a inicial da haste desde a v11.
+        settings = replace(BenchSettings(), pendulum_zero_mdeg=32321)
         calibration = EncoderCalibration('pendulum', settings, near_center=True)
+        span_mv = settings.pendulum_max_mv - settings.pendulum_min_mv
         for index in range(13001 if both_directions else 6501):
             fraction_of_stroke = index / 6500 if index <= 6500 else (13000 - index) / 6500
             angle = math.radians(32.321 - span_deg + 2 * span_deg * fraction_of_stroke)
             fraction = angle / math.tau
             # Desvio local suave e ruído de conversão, sem alterar os extremos.
-            voltage = round(25 + 3347 * fraction + 3 + 5 * (fraction - .09)
-                            + .5 * math.sin(index * 1.31))
+            voltage = round(settings.pendulum_min_mv + span_mv * fraction + 3
+                            + 5 * (fraction - .09) + .5 * math.sin(index * 1.31))
             adjusted = (angle - math.radians(32.321)) % math.tau
             timestamp = 1000000 + index * 5000
             sample = TelemetrySample(index, index, timestamp + 100, 'ANALOG',
@@ -65,7 +62,9 @@ class AcquisitionTuningTests(unittest.TestCase):
         self.assertTrue(calibration.progress()[2])
         minimum, maximum, residual = calibration.calculate()
         self.assertEqual((minimum, maximum), (settings.pendulum_min_mv, settings.pendulum_max_mv))
-        self.assertLess(math.degrees(residual), .06)
+        # Com a faixa REDUCED (2640 mV) 1 mV vale mais graus que na antiga FULL;
+        # a tolerância acompanha a escala da conversão.
+        self.assertLess(math.degrees(residual), .08)
         self.assertLess(calibration.validation['after_rmse_deg'], calibration.validation['before_rmse_deg'] / 3)
         for index, correction in enumerate(calibration.correction_mv, 1):
             if index not in (2, 3, 4):

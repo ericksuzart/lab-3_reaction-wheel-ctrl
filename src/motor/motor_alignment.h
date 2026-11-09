@@ -2,7 +2,8 @@
 
 #include <cstdint>
 
-// Registro separado mantém os ajustes v8 e o protocolo existentes compatíveis.
+// Registro separado evita que mudanças nos ajustes invalidem o alinhamento;
+// o protocolo existente permanece compatível.
 // Os offsets de corrente são medidos novamente, sempre com a ponte desligada.
 struct MotorAlignment
 {

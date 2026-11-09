@@ -13,12 +13,15 @@ import unittest
 from unittest.mock import patch
 
 from pendulum_bench import parse_telemetry
-from pendulum_bench.control import parse_control, parse_motor, parse_motor_diagnostic, motor_diagnostic_text, parse_motor_drive, motor_drive_text
+from pendulum_bench.control import (
+    parse_control, parse_motor, parse_motor_diagnostic, motor_diagnostic_text,
+    parse_motor_drive, motor_drive_text,
+)
 from pendulum_bench.control import parse_current_sense, parse_inductance, inductance_text
 from pendulum_bench.diagnostics import parse_encoder_status, parse_system_diagnostic, system_diagnostic_text
 from pendulum_bench.protocol import FrameDecoder, MSG_TELEMETRY, TELEMETRY, MOTOR_DIAGNOSTIC, MOTOR_DRIVE, frame_message
 from pendulum_bench.protocol import CURRENT_SENSE, INDUCTANCE, COMMAND, SET_COMMAND, MSG_COMMAND
-from pendulum_bench.stream import read_serial
+from serial_fixtures import read_serial
 from pendulum_bench.serial_io import read_events
 from pendulum_bench.settings import BenchSettings, parse_snapshot, settings_command
 from pendulum_bench.motion import MotorCommand, motor_command, parse_motion, validate_motor_command
@@ -182,7 +185,7 @@ class BinaryProtocolTests(unittest.TestCase):
         _, frames = self.emitted_frames()
         diagnostic = parse_motor_drive(frames[6][1])
         pending, messages = Queue(), Queue()
-        with patch("pendulum_bench.stream.read_events", return_value=iter([diagnostic])):
+        with patch("pendulum_bench.session.read_events", return_value=iter([diagnostic])):
             read_serial(None, pending, Event(), messages=messages)
         self.assertEqual(messages.get_nowait(), ("motor_drive", diagnostic))
         self.assertTrue(pending.empty())
@@ -213,7 +216,7 @@ class BinaryProtocolTests(unittest.TestCase):
         self.assertIn("watchdog de interrupção", system_diagnostic_text(diagnostic))
         self.assertIsNone(parse_system_diagnostic(bytes(10)))
         pending, messages = Queue(), Queue()
-        with patch("pendulum_bench.stream.read_events", return_value=iter([diagnostic])):
+        with patch("pendulum_bench.session.read_events", return_value=iter([diagnostic])):
             read_serial(None, pending, Event(), messages=messages)
         self.assertEqual(messages.get_nowait(), ("system_diagnostic", diagnostic))
         self.assertTrue(pending.empty())
@@ -230,7 +233,7 @@ class BinaryProtocolTests(unittest.TestCase):
             changed[index] = value
             self.assertIsNone(parse_current_sense(CURRENT_SENSE.pack(*changed)))
         pending, messages = Queue(), Queue()
-        with patch("pendulum_bench.stream.read_events", return_value=iter([diagnostic])):
+        with patch("pendulum_bench.session.read_events", return_value=iter([diagnostic])):
             read_serial(None, pending, Event(), messages=messages)
         self.assertEqual(messages.get_nowait(), ("current_sense", diagnostic))
 
@@ -251,7 +254,7 @@ class BinaryProtocolTests(unittest.TestCase):
             changed[index] = value
             self.assertIsNone(parse_inductance(INDUCTANCE.pack(*changed)))
         pending, messages = Queue(), Queue()
-        with patch("pendulum_bench.stream.read_events", return_value=iter([pulse])):
+        with patch("pendulum_bench.session.read_events", return_value=iter([pulse])):
             read_serial(None, pending, Event(), messages=messages)
         self.assertEqual(messages.get_nowait(), ("inductance", pulse))
         self.assertTrue(pending.empty())
@@ -284,7 +287,9 @@ class BinaryProtocolTests(unittest.TestCase):
             pendulum_min_mv=-35,
             pendulum_max_mv=3360,
         )
-        for action in ("GET", "SET", "SAVE", "ENABLE", "DISABLE", "CALIBRATE", "HEARTBEAT", "MEASURE_RL", "MEASURE_KV", "TEST_DRIVE", "ARM", "SPIN"):
+        actions = ("GET", "SET", "SAVE", "ENABLE", "DISABLE", "CALIBRATE", "HEARTBEAT",
+                   "MEASURE_RL", "MEASURE_KV", "TEST_DRIVE", "ARM", "SPIN")
+        for action in actions:
             wire = settings_command(0xFFFFFFFF, action, wanted if action == "SET" else None)
             output = subprocess.run([str(self.executable), "echo"], input=wire, check=True, capture_output=True).stdout
             reply = parse_snapshot(FrameDecoder().feed(output)[0][1])

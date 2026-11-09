@@ -2,153 +2,68 @@
 
 import json
 import math
+import re
 import sys
-import threading
 import time
 from collections import deque
 from dataclasses import replace
 from pathlib import Path
-from queue import Empty, Full, Queue
 from types import SimpleNamespace
 
 import dearpygui.dearpygui as dpg
 
-from .control import FAULT_LABELS, STAGE_LABELS, motor_diagnostic_text, motor_drive_text, current_sense_text, inductance_text
+from .control import (FAULT_LABELS, STAGE_LABELS, motor_diagnostic_text, motor_drive_text,
+                     current_sense_text, inductance_text)
 from .calibration import EncoderCalibration
 from .lqr import calibrate_stops
-from .lqr_calibration import CANCEL_LQR_CALIBRATION, START_LQR_CALIBRATION
 from .diagnostics import diagnostic_summary, diagnostic_text, magnet_warning, system_diagnostic_text
-from .settings import SETTING_LIMITS, SETTINGS_FIELDS, BenchSettings, settings_command, validate_settings
-from .stream import run_session, status_text
-from .motion import (MODE_LABELS as MOTOR_MODE_LABELS, MotorCommand, motor_command, motion_text,
+from .settings import SETTING_LIMITS, BenchSettings, validate_settings
+from .stream import status_text
+from .session import CONNECTION_DISCONNECTED, BenchSession, BenchState
+from .plot_data import curves_data
+from .settings_view import (SETTING_LABELS, SETTING_SCALES, SETTING_STEPS, DRIVER_SETTINGS,
+                            FILTER_TYPE_LABELS, LQR_SETTINGS, MOTOR_SETTINGS, READ_MODE_LABELS,
+                            settings_to_form, form_to_settings)
+from .twin_panel import TwinPanel
+from .motion import (MODE_LABELS as MOTOR_MODE_LABELS, MotorCommand, motion_text,
                      dial_point, dial_angle, dial_target_position, available_torque_unm, validate_motor_command)
 
-MODE_LABELS = {"Analógico": "ANALOG", "I2C": "I2C"}
-FILTER_LABELS = {"IIR · Butterworth": 0, "FIR · Hamming": 1}
 CURVE_LABELS = {"raw_curve": "Antes do filtro", "curve": "Após o filtro", "i2c_curve": "I2C"}
-COMMAND_TIMEOUT_S = 3.0
-SETTING_LABELS = {
-    "balance_adaptation_enabled": "Ajustar equilíbrio para reduzir a rotação da roda",
-    "balance_adaptation_time_ms": "Tempo de compensação do giro (s)",
-    "balance_max_offset_mdeg": "Deslocamento máximo do equilíbrio (°)",
-    "balance_max_rate_mdeg_s": "Velocidade máxima do ajuste (°/s)",
-    "motor_period_us": "Intervalo do motor (ms)",
-    "pendulum_period_us": "Intervalo da haste (ms)",
-    "i2c_hz": "Velocidade I2C (kHz)",
-    "i2c_timeout_ms": "I2C: timeout (ms)",
-    "oversampling": "Conversões ADC por amostra",
-    "motor_filter_cutoff_hz": "Corte do motor (Hz)",
-    "pendulum_filter_cutoff_hz": "Corte da haste (Hz)",
-    "filter_type": "Tipo de filtro",
-    "filter_order": "Ordem",
-    "motor_rate_cutoff_hz": "Filtro de velocidade do motor (Hz)",
-    "pendulum_rate_cutoff_hz": "Filtro de velocidade da haste (Hz)",
-    "adc_vref_mv": "Referência ADC de reserva (V)",
-    "motor_min_mv": "ADC a 0° (V)",
-    "motor_max_mv": "ADC a 360° (V)",
-    "motor_zero_mdeg": "Zero do ângulo (°)",
-    "motor_reverse": "Inverter sentido",
-    "pendulum_min_mv": "ADC a 0° (V)",
-    "pendulum_max_mv": "ADC a 360° (V)",
-    "pendulum_zero_mdeg": "Zero do ângulo (°)",
-    "pendulum_reverse": "Inverter sentido",
-    "telemetry_enabled": "Enviar leituras pela serial",
-    "telemetry_period_ms": "Intervalo de envio (ms)",
-    "motor_supply_mv": "Tensão da fonte do motor (V)",
-    "control_period_us": "Período do LQR (ms)",
-    "sample_timeout_us": "Idade máxima da amostra (ms)",
-    "sample_skew_us": "Diferença máxima entre sensores (ms)",
-    "pendulum_limit_mdeg": "Ângulo máximo da haste (°)",
-    "wheel_limit_mrad_s": "Velocidade máxima da roda (rad/s)",
-    "lqr_angle_gain_micro": "Ganho do ângulo (N·m/rad)",
-    "lqr_pendulum_rate_gain_micro": "Ganho da velocidade da haste (N·m·s/rad)",
-    "lqr_wheel_rate_gain_micro": "Ganho da velocidade da roda (N·m·s/rad)",
-    "torque_limit_unm": "Teto de torque do motor (N·m)",
-    "torque_constant_unm_a": "Constante de torque Kt (N·m/A)",
-    "current_limit_ma": "Limite de corrente de fase (A)",
-    "motor_voltage_limit_mv": "Limite de tensão de fase (V de pico)",
-    "alignment_voltage_mv": "Tensão de alinhamento (V)",
-    "current_kp_milli": "PI de corrente: Kp (V/A)",
-    "current_ki_milli": "PI de corrente: Ki (V/A/s)",
-    "command_timeout_ms": "Timeout da conexão (ms)",
-    "motor_pole_pairs": "Pares de polos identificados",
-    "motor_resistance_mohm": "Resistência de fase (Ω)",
-    "motor_inductance_d_uh": "Indutância d (mH)",
-    "motor_inductance_q_uh": "Indutância q (mH)",
-    "motor_kv_milli": "KV em relação a Vq (rpm/V)",
-}
-# A interface usa ms, V e graus; o protocolo conserva us, mV e milésimos de grau.
-SETTING_SCALES = {name: 1000 for name in SETTINGS_FIELDS if name.endswith(("_us", "_mv", "_mdeg")) or name == "i2c_hz"}
+CURVE_SERIES = (("raw_curve", "raw"), ("curve", "filtered"), ("i2c_curve", "i2c"))
 
-SETTING_SCALES.update({'control_period_us': 1000, 'sample_timeout_us': 1000, 'sample_skew_us': 1000, 'pendulum_limit_mdeg': 1000, 'wheel_limit_mrad_s': 1000, 'lqr_angle_gain_micro': 1000000, 'lqr_pendulum_rate_gain_micro': 1000000, 'lqr_wheel_rate_gain_micro': 1000000, 'torque_limit_unm': 1000000, 'torque_constant_unm_a': 1000000, 'current_limit_ma': 1000, 'motor_voltage_limit_mv': 1000, 'alignment_voltage_mv': 1000, 'current_kp_milli': 1000, 'current_ki_milli': 1000, 'command_timeout_ms': 1})
-SETTING_SCALES.update(balance_adaptation_time_ms=1000, balance_max_rate_mdeg_s=1000)
-SETTING_SCALES.update({"motor_resistance_mohm": 1000, "motor_inductance_d_uh": 1000, "motor_inductance_q_uh": 1000, "motor_kv_milli": 1000})
-# A aba Motor reúne os limites compartilhados; o LQR conserva seus ganhos e limites da haste.
-DRIVER_SETTINGS = ('sample_timeout_us', 'current_limit_ma', 'motor_voltage_limit_mv',
-                   'alignment_voltage_mv', 'current_kp_milli', 'current_ki_milli',
-                   'torque_constant_unm_a', 'torque_limit_unm')
-LQR_SETTINGS = ('control_period_us', 'lqr_angle_gain_micro', 'lqr_pendulum_rate_gain_micro',
-                'lqr_wheel_rate_gain_micro', 'pendulum_limit_mdeg',
-                'wheel_limit_mrad_s', 'sample_skew_us', 'command_timeout_ms')
-
-MOTOR_SETTINGS = ('motor_pole_pairs', 'motor_resistance_mohm', 'motor_inductance_d_uh', 'motor_inductance_q_uh', 'motor_kv_milli')
+_LINK_ERROR_PREFIX = re.compile(r"^[\w.]+(?:Error|Exception):\s*")
 
 
-def curve_data(history, name, source="filtered"):
-    """Quebra a curva em falhas, mudanças de modo e passagens por uma volta."""
-    times, angles = [], []
-    previous_time_us = None
-    previous_angle_rad = None
-    previous_mode = None
-    prefix = f"{name}_i2c" if source == "i2c" else name
-    angle_field = "raw_angle" if source == "raw" else "angle"
-    for point in history:
-        time_us = getattr(point, f"{prefix}_time_us")
-        if source == "i2c" and time_us == 0:
-            continue
-        if time_us == previous_time_us and point.read_mode == previous_mode:
-            continue
-        angle_rad = getattr(point, f"{prefix}_{angle_field}_rad")
-        valid = getattr(point, f"{prefix}_valid") and angle_rad is not None
-        if previous_mode is not None and (
-            point.read_mode != previous_mode
-            or (previous_angle_rad is not None and valid and abs(angle_rad - previous_angle_rad) > math.pi)
-        ):
-            times.append(time_us / 1e6)
-            angles.append(math.nan)
-        times.append(time_us / 1e6)
-        angles.append(angle_rad if valid else math.nan)
-        previous_time_us = time_us
-        previous_angle_rad = angle_rad if valid else None
-        previous_mode = point.read_mode
-    return [times, angles]
+def link_error_text(message):
+    """Remove o tipo da exceção para o operador ver apenas a causa."""
+    cause = _LINK_ERROR_PREFIX.sub("", message or "").strip()
+    return cause or "erro desconhecido"
 
 
 class BenchWindow:
     """Controles e histórico da bancada."""
 
-    def __init__(self, args):
+    def __init__(self, args, session=None):
         self.args = args
-        self.pending = Queue(maxsize=256)
-        self.commands = Queue(maxsize=1)
-        self.messages = Queue()
-        self.selected_port = Queue()
-        self.stop = threading.Event()
+        self.session = session if session is not None else BenchSession(
+            port=getattr(args, "port", None), baud=getattr(args, "baud", 921600),
+            csv_path=getattr(args, "csv", None), raw_log_path=getattr(args, "raw_log", None))
+        self.presented_state = BenchState()
+        self.twin_panel = TwinPanel()
         self.history = deque(maxlen=60000)  # 300 s com envio a cada 5 ms.
         self.latest = None
         self.last_received_s = time.monotonic()
         self.last_plot_s = 0.0
         self.connected = False
         self.paused = False
-        self.request_id = 0
         self.request_action = None
         self.active_settings = None
-        self.request_deadline_s = 0.0
         self.dirty = False
         self.axes_to_release = {}
         self.last_diagnostic_s = 0.0
         self.diagnostics = {}
         self.layout_size = (0, 0)
+        self.header_wraps = None
         self.calibration = None
         self.calibration_stage = None
         self.calibration_deadline_s = 0.0
@@ -162,14 +77,16 @@ class BenchWindow:
         self.motor_result = None
         self.motor_diagnostic = None
         self.motor_drive_diagnostic = None
-        self.pending_save = False
         self.discarded_changes = False
         self.spin_calibration = False
         self.spin_finished = False
         self.center_capture_start_us = None
         self.lqr_calibrating = False
         self.lqr_enable_confirmed = False
+        self.alignment_calibration_pending = False
+        self.alignment_save_active = False
         self.balance_status = None
+        self.visible_plots = set()
 
     def build(self):
         # A fonte inclui acentos e símbolos usados nos rótulos em português.
@@ -178,45 +95,60 @@ class BenchWindow:
             with dpg.font_registry():
                 font = dpg.add_font(str(font_path), 16)
             dpg.bind_font(font)
-        with dpg.window(tag="bench", label="pendulum_bench"):
+        with dpg.window(tag="bench", label="pendulum_bench", no_scrollbar=True, no_scroll_with_mouse=True):
             # Ações que leem e gravam na placa ficam no topo, fora das abas.
-            with dpg.group(horizontal=True, tag="top_bar"):
-                with dpg.group(horizontal=True, tag="top_status"):
-                    dpg.add_text("Procurando a placa...", tag="connection_status", wrap=1050)
-                    dpg.add_text("Leitura: aguardando", tag="active_mode", color=(170, 180, 195))
-                dpg.add_spacer(tag="toolbar_spacer", width=0)
-                with dpg.group(horizontal=True, tag="board_toolbar"):
-                    dpg.add_button(label="Aplicar alterações", tag="apply_settings",
-                                   callback=self.apply_settings, enabled=False)
-                    dpg.add_button(label="Salvar na placa", tag="save_settings",
-                                   callback=self.save_settings, enabled=False)
-                    dpg.add_button(label="Recarregar da placa", tag="get_settings",
-                                   callback=self.get_settings, enabled=False)
+            # A coluna da esquerda mostra status, gravação dos ajustes e dicas;
+            # a da direita concentra os comandos do motor, perto do polegar.
+            with dpg.group(tag="top_bar"):
+                with dpg.table(tag="top_bar_table", header_row=False,
+                               policy=dpg.mvTable_SizingStretchProp,
+                               borders_innerH=False, borders_innerV=False):
+                    dpg.add_table_column(init_width_or_weight=1.0)
+                    dpg.add_table_column(width_fixed=True, init_width_or_weight=140)
+                    with dpg.table_row(tag="top_bar_row"):
+                        with dpg.group(tag="top_bar_left"):
+                            with dpg.group(horizontal=True, tag="top_status"):
+                                dpg.add_text("Procurando a placa...", tag="connection_status", wrap=0)
+                                dpg.add_text("Leitura: aguardando", tag="active_mode",
+                                             color=(170, 180, 195))
+                            with dpg.group(horizontal=True, tag="board_toolbar"):
+                                dpg.add_button(label="Aplicar alterações", tag="apply_settings",
+                                               callback=self.apply_settings, enabled=False)
+                                dpg.add_button(label="Salvar na placa", tag="save_settings",
+                                               callback=self.save_settings, enabled=False)
+                                dpg.add_button(label="Recarregar da placa", tag="get_settings",
+                                               callback=self.get_settings, enabled=False)
+                                dpg.add_button(label="Reconectar", tag="reconnect",
+                                               callback=self.reconnect, enabled=False)
+                                dpg.add_text("", tag="toolbar_hint", wrap=0,
+                                             color=(245, 140, 120))
+                            with dpg.group(horizontal=True, tag="top_hints"):
+                                dpg.add_text("", tag="quick_hint", wrap=0,
+                                             color=(245, 140, 120))
+                                dpg.add_text("", tag="save_hint", color=(170, 180, 195), wrap=0)
+                            dpg.add_text("Aguardando a placa.", tag="command_status", wrap=0,
+                                         color=(170, 180, 195))
+                        with dpg.group(tag="command_bar"):
+                            dpg.add_button(label="Parar motor", tag="stop_motor", width=130,
+                                           enabled=False,
+                                           callback=lambda: self.send_request("DISABLE"))
+                            dpg.add_button(label="Armar motor", tag="quick_arm", width=130,
+                                           enabled=False,
+                                           callback=lambda: self.send_request("ARM"))
+                            dpg.add_button(label="Ativar controle", tag="quick_enable", width=130,
+                                           enabled=False,
+                                           callback=lambda: self.send_request("ENABLE"))
             with dpg.group(tag="ports"):
                 pass
-            with dpg.group(horizontal=True, tag="command_bar"):
-                dpg.add_button(label="Parar motor", tag="stop_motor", width=120, enabled=False,
-                               callback=lambda: self.send_request("DISABLE"))
-                dpg.add_text("Aguardando a placa.", tag="command_status", wrap=900, color=(170, 180, 195))
-            dpg.add_text(
-                "Aplicar vale nesta sessão e não grava na placa. Salvar aplica o formulário "
-                "e mantém os ajustes após reiniciar a placa.",
-                tag="save_hint",
-                color=(170, 180, 195),
-                wrap=1050,
-            )
-            dpg.add_separator()
-            with dpg.tab_bar(tag="bench_tabs"):
-                with dpg.tab(label="Monitor", tag="monitor_tab"):
-                    self.build_monitor_tab()
-                with dpg.tab(label="Encoders", tag="encoders_tab"):
-                    self.build_encoders_tab()
-                with dpg.tab(label="Motor", tag="motor_tab"):
-                    self.build_motor_tab()
-                with dpg.tab(label="LQR", tag="lqr_tab"):
-                    self.build_lqr_tab()
-                with dpg.tab(label="Diagnóstico", tag="diagnostics_tab"):
-                    self.build_diagnostics_tab()
+            with dpg.child_window(tag="workspace_content", border=False, width=-1, height=-1,
+                                  no_scrollbar=True, no_scroll_with_mouse=True):
+                with dpg.tab_bar(tag="bench_tabs"):
+                    with dpg.tab(label="1. Bancada", tag="monitor_tab"):
+                        self.build_monitor_tab()
+                    with dpg.tab(label="2. Configuração e calibração", tag="config_tab"):
+                        self.build_config_tab()
+                    with dpg.tab(label="3. Diagnóstico", tag="diagnostics_tab"):
+                        self.build_diagnostics_tab()
         with dpg.handler_registry(tag="bench_handlers"):
             dpg.add_mouse_wheel_handler(callback=self.manual_view)
             dpg.add_mouse_down_handler(callback=self.manual_view)
@@ -244,69 +176,100 @@ class BenchWindow:
 
     def build_monitor_tab(self):
         with dpg.child_window(tag="monitor_content", border=False, width=-1, height=-1):
-            with dpg.table(header_row=False, policy=dpg.mvTable_SizingStretchSame):
-                dpg.add_table_column()
-                dpg.add_table_column()
-                with dpg.table_row():
-                    for name, label in (("pendulum", "Haste"), ("motor", "Motor")):
-                        with dpg.group():
-                            dpg.add_text(label, color=(170, 180, 195))
-                            dpg.add_text("— rad", tag=f"{name}_reading")
-                            dpg.add_text("Aguardando leitura", tag=f"{name}_state", color=(170, 180, 195))
-                            dpg.add_text("I2C: aguardando leitura", tag=f"{name}_i2c_state", color=(170, 180, 195))
-            dpg.add_separator()
-            with dpg.group(horizontal=True):
-                dpg.add_button(label="Pausar gráfico", tag="pause", callback=self.toggle_pause)
-                dpg.add_checkbox(label="Seguir tempo", tag="follow", default_value=True, callback=self.change_follow)
-                dpg.add_input_float(
-                    label="Janela (s)",
-                    tag="window_s",
-                    default_value=self.args.window,
-                    min_value=0.1,
-                    max_value=300,
-                    min_clamped=True,
-                    max_clamped=True,
-                    width=105,
-                    callback=self.change_window,
-                )
-                dpg.add_button(label="Restaurar", callback=self.reset_view)
-                dpg.add_button(label="Limpar", callback=self.clear_history)
-            with dpg.collapsing_header(label="Escala e zoom", tag="plot_options"):
-                with dpg.group(horizontal=True):
-                    dpg.add_checkbox(label="Y automático: haste", tag="pendulum_auto_y", default_value=False,
-                                     callback=self.change_y_scale)
-                    dpg.add_checkbox(label="Y automático: motor", tag="motor_auto_y", default_value=True,
-                                     callback=self.change_y_scale)
-                with dpg.group(horizontal=True):
-                    dpg.add_input_float(label="Mín. (rad)", tag="y_min", default_value=-0.15, width=110)
-                    dpg.add_input_float(label="Máx. (rad)", tag="y_max", default_value=math.tau + 0.15, width=110)
-                    dpg.add_button(label="Aplicar aos dois", callback=self.apply_y_range)
-                    dpg.add_button(label="Zoom +", callback=self.zoom, user_data=0.5)
-                    dpg.add_button(label="Zoom -", callback=self.zoom, user_data=2.0)
-            dpg.add_text(
-                "Pausar congela o gráfico; a aquisição e o registro continuam.",
-                tag="monitor_notice",
-                color=(170, 180, 195),
-                wrap=1050,
-            )
+            # A área útil fica toda nas duas colunas: o status dos encoders fica
+            # acima do gêmeo, e a altura das colunas é calculada em resize_layout.
+            with dpg.group(tag="monitor_main"):
+                with dpg.child_window(tag="monitor_twin_column", border=False, width=620,
+                                      height=520):
+                    self.build_sensor_summary()
+                    self.twin_panel.build()
+                with dpg.child_window(tag="monitor_plot_column", border=False, width=-1,
+                                      height=520):
+                    with dpg.group(tag="monitor_plot_controls"):
+                        with dpg.group(horizontal=True):
+                            dpg.add_button(label="Pausar gráfico", tag="pause",
+                                           callback=self.toggle_pause)
+                            dpg.add_checkbox(label="Seguir tempo", tag="follow", default_value=True,
+                                             callback=self.change_follow)
+                        with dpg.group(horizontal=True):
+                            dpg.add_input_float(
+                                label="Janela (s)",
+                                tag="window_s",
+                                default_value=self.args.window,
+                                min_value=0.1,
+                                max_value=300,
+                                min_clamped=True,
+                                max_clamped=True,
+                                width=105,
+                                callback=self.change_window,
+                            )
+                            dpg.add_button(label="Restaurar", callback=self.reset_view)
+                            dpg.add_button(label="Limpar", callback=self.clear_history)
+                    with dpg.group(tag="monitor_curve_toggles"):
+                        for name, label in (("pendulum", "Haste"), ("motor", "Motor")):
+                            with dpg.group(horizontal=True):
+                                dpg.add_text(f"{label} · exibir:")
+                                for suffix, curve_label in CURVE_LABELS.items():
+                                    dpg.add_checkbox(
+                                        label=curve_label,
+                                        tag=f"{name}_show_{suffix}",
+                                        default_value=True,
+                                        callback=self.toggle_curve,
+                                        user_data=f"{name}_{suffix}",
+                                    )
+                    with dpg.group(horizontal=True, tag="monitor_plot_pair"):
+                        for name, label in (("pendulum", "Haste"), ("motor", "Motor")):
+                            with dpg.plot(label=label, tag=f"{name}_plot", height=200, width=-1):
+                                # Fora da área do gráfico, acima dela: não cobre as curvas.
+                                dpg.add_plot_legend(no_buttons=True, outside=True,
+                                                    horizontal=True,
+                                                    location=dpg.mvPlot_Location_North,
+                                                    tag=f"{name}_legend")
+                                dpg.add_plot_axis(dpg.mvXAxis, label="Tempo (s)",
+                                                  tag=f"{name}_x", no_initial_fit=True)
+                                dpg.add_plot_axis(
+                                    dpg.mvYAxis,
+                                    label=("Ângulo (rad)" if name == "pendulum"
+                                           else "Velocidade (rad/s)"),
+                                    tag=f"{name}_y", no_initial_fit=True)
+                                for suffix, curve_label in CURVE_LABELS.items():
+                                    dpg.add_line_series([], [], label=curve_label,
+                                                        tag=f"{name}_{suffix}", parent=f"{name}_y")
+                    with dpg.collapsing_header(label="Escala e zoom", tag="plot_options"):
+                        dpg.add_text(
+                            "Use a roda do mouse para zoom e arraste para deslocar.",
+                            tag="plot_options_hint", color=(170, 180, 195), wrap=0,
+                        )
+                        with dpg.group(horizontal=True):
+                            dpg.add_checkbox(label="Y automático: haste", tag="pendulum_auto_y",
+                                             default_value=False, callback=self.change_y_scale)
+                            dpg.add_checkbox(label="Y automático: motor", tag="motor_auto_y",
+                                             default_value=True, callback=self.change_y_scale)
+                        with dpg.group(horizontal=True):
+                            dpg.add_input_float(label="Mín.", tag="y_min",
+                                                default_value=-math.pi, width=110)
+                            dpg.add_input_float(label="Máx.", tag="y_max",
+                                                default_value=math.pi, width=110)
+                        with dpg.group(horizontal=True):
+                            dpg.add_button(label="Aplicar aos dois", callback=self.apply_y_range)
+                            dpg.add_button(label="Zoom +", callback=self.zoom, user_data=0.5)
+                            dpg.add_button(label="Zoom -", callback=self.zoom, user_data=2.0)
+                        self.indent_header_content("plot_options")
+            dpg.add_text("", tag="monitor_notice", color=(170, 180, 195), wrap=0)
+
+    def build_sensor_summary(self):
+        """Uma linha por encoder: leitura, estado, idade e referência I2C."""
+        with dpg.group(tag="sensor_summary"):
             for name, label in (("pendulum", "Haste"), ("motor", "Motor")):
                 with dpg.group(horizontal=True):
-                    dpg.add_text(f"{label} · exibir:")
-                    for suffix, curve_label in CURVE_LABELS.items():
-                        dpg.add_checkbox(
-                            label=curve_label,
-                            tag=f"{name}_show_{suffix}",
-                            default_value=True,
-                            callback=self.toggle_curve,
-                            user_data=f"{name}_{suffix}",
-                        )
-                with dpg.plot(label=label, tag=f"{name}_plot", height=230, width=-1):
-                    dpg.add_plot_legend(no_buttons=True)
-                    dpg.add_plot_axis(dpg.mvXAxis, label="Tempo (s)", tag=f"{name}_x", no_initial_fit=True)
-                    dpg.add_plot_axis(dpg.mvYAxis, label="Ângulo (rad)", tag=f"{name}_y", no_initial_fit=True)
-                    for suffix, curve_label in CURVE_LABELS.items():
-                        dpg.add_line_series([], [], label=curve_label, tag=f"{name}_{suffix}", parent=f"{name}_y")
-            dpg.add_text("Use a roda do mouse para zoom e arraste para deslocar.", color=(170, 180, 195))
+                    dpg.add_text(label, color=(170, 180, 195))
+                    dpg.add_text("— rad", tag=f"{name}_reading")
+                    dpg.add_text("Aguardando leitura", tag=f"{name}_state",
+                                 color=(170, 180, 195))
+                    dpg.add_text("Idade da amostra: —", tag=f"{name}_age",
+                                 color=(170, 180, 195))
+                    dpg.add_text("I2C: aguardando", tag=f"{name}_i2c_state",
+                                 color=(170, 180, 195))
 
     def build_setting(self, name):
         default = getattr(BenchSettings(), name)
@@ -314,9 +277,9 @@ class BenchWindow:
         tag = f"setting_{name}"
         if name == "filter_type":
             dpg.add_combo(
-                list(FILTER_LABELS),
+                list(FILTER_TYPE_LABELS),
                 tag=tag,
-                default_value=next(iter(FILTER_LABELS)),
+                default_value=next(iter(FILTER_TYPE_LABELS)),
                 label=label,
                 width=200,
                 callback=self.change_filter_type,
@@ -329,8 +292,8 @@ class BenchWindow:
         if name == "filter_order":
             upper = 3
         scale = SETTING_SCALES.get(name, 1)
+        step = SETTING_STEPS[name]
         if scale != 1:
-            step = 0.0001 if scale == 1000000 else (0.01 if name.endswith(("_mv", "_ma")) else 1)
             dpg.add_input_float(
                 label=label,
                 tag=tag,
@@ -355,117 +318,169 @@ class BenchWindow:
                 max_value=upper,
                 min_clamped=True,
                 max_clamped=True,
+                step=step,
+                step_fast=step * 10,
                 callback=self.update_filter_hint if "filter_" in name else None,
             )
 
-    def build_encoders_tab(self):
-        with dpg.child_window(border=False, width=-1, height=-1):
-            dpg.add_text("Ajustes ativos ainda não recebidos.", tag="settings_status", wrap=1050)
-            dpg.add_separator()
-            self.build_setting("motor_supply_mv")
+    def indent_header_content(self, header_tag, indent=18):
+        """Recua o conteúdo de um cabeçalho recolhível e dos cabeçalhos aninhados.
+
+        Os textos e controles acompanham a hierarquia da tag; um cabeçalho
+        aninhado mantém o próprio nível e recua o conteúdo dele um nível mais.
+        """
+        for child in dpg.get_item_children(header_tag, 1) or ():
+            if dpg.get_item_type(child) == "mvAppItemType::mvCollapsingHeader":
+                self.indent_header_content(child, indent)
+            elif "indent" in dpg.get_item_configuration(child):
+                try:
+                    dpg.configure_item(child, indent=indent)
+                except SystemError:
+                    pass
+                self._indent_nested_headers(child, indent)
+
+    def _indent_nested_headers(self, container, indent):
+        """Encontra cabeçalhos dentro de grupos, tabelas e painéis aninhados."""
+        for child in dpg.get_item_children(container, 1) or ():
+            if dpg.get_item_type(child) == "mvAppItemType::mvCollapsingHeader":
+                self.indent_header_content(child, indent)
+            else:
+                self._indent_nested_headers(child, indent)
+
+    def build_config_tab(self):
+        with dpg.child_window(tag="config_content", border=False, width=-1, height=-1):
+            dpg.add_text("Ajustes ativos ainda não recebidos.", tag="settings_status", wrap=0)
+            with dpg.collapsing_header(label="Sensores e calibração", tag="config_sensors_section",
+                                       default_open=True):
+                self.build_acquisition_section()
+                dpg.add_separator()
+                self.build_encoders_section()
+                self.indent_header_content("config_sensors_section")
+            with dpg.collapsing_header(label="Motor e operação", tag="motor_section"):
+                self.build_motor_section()
+                self.indent_header_content("motor_section")
+            with dpg.collapsing_header(label="Equilíbrio LQR", tag="lqr_section"):
+                self.build_lqr_section()
+                self.indent_header_content("lqr_section")
+
+    def build_acquisition_section(self):
+        self.build_setting("motor_supply_mv")
+        dpg.add_text(
+            "Informe a tensão da fonte da MKS (12–24 V). O driver usa esse valor para calcular o PWM.",
+            tag="supply_hint",
+            wrap=0,
+            color=(170, 180, 195),
+        )
+        dpg.add_spacer(height=8)
+        dpg.add_text("Aquisição")
+        dpg.add_combo(
+            list(READ_MODE_LABELS),
+            default_value="Analógico",
+            tag="mode",
+            label="Leitura do ângulo",
+            width=150,
+            callback=self.update_filter_hint,
+        )
+        self.build_setting("motor_period_us")
+        self.build_setting("pendulum_period_us")
+        dpg.add_spacer(height=8)
+        with dpg.collapsing_header(label="Filtro analógico", tag="filter_panel", indent=18):
+            for name in ("filter_type", "filter_order", "motor_filter_cutoff_hz",
+                         "pendulum_filter_cutoff_hz"):
+                self.build_setting(name)
             dpg.add_text(
-                "Informe a tensão da fonte da MKS (12–24 V). O driver usa esse valor para calcular o PWM.",
-                tag="supply_hint",
-                wrap=1050,
+                "Tipo e ordem comuns aos encoders; cortes independentes.",
+                tag="filter_hint",
+                wrap=0,
                 color=(170, 180, 195),
             )
-            dpg.add_spacer(height=8)
-            dpg.add_text("Aquisição")
-            dpg.add_combo(
-                list(MODE_LABELS),
-                default_value="Analógico",
-                tag="mode",
-                label="Leitura do ângulo",
-                width=150,
-                callback=self.update_filter_hint,
-            )
-            self.build_setting("motor_period_us")
-            self.build_setting("pendulum_period_us")
-            dpg.add_spacer(height=8)
-            with dpg.collapsing_header(label="Filtro analógico", tag="filter_panel"):
-                for name in ("filter_type", "filter_order", "motor_filter_cutoff_hz", "pendulum_filter_cutoff_hz"):
-                    self.build_setting(name)
-                dpg.add_text(
-                    "Tipo e ordem comuns aos encoders; cortes independentes.",
-                    tag="filter_hint",
-                    wrap=1050,
-                    color=(170, 180, 195),
-                )
-                dpg.add_text("", tag="filter_validation", wrap=1050)
-            with dpg.collapsing_header(label="Estimativa de velocidade"):
-                for name in ("motor_rate_cutoff_hz", "pendulum_rate_cutoff_hz"):
-                    self.build_setting(name)
-                dpg.add_text("Cortes independentes do filtro angular. Valem para analógico e I2C.", wrap=1050)
-            dpg.add_spacer(height=8)
-            with dpg.collapsing_header(label="Calibração", tag="calibration_panel"):
-                dpg.add_text(
-                    "No motor, a calibração gira o rotor pelo próprio acionamento. "
-                    "Na haste, percorra devagar os 180°. "
-                    "A calibração corrige a curva do ADC e salva na placa.",
-                    tag="calibration_hint", wrap=1050
-                )
-                with dpg.table(header_row=True, policy=dpg.mvTable_SizingStretchSame, borders_innerV=True):
-                    dpg.add_table_column(label="Motor · REDUCED (10–90% VCC)")
-                    dpg.add_table_column(label="Haste · FULL (0–100% VCC)")
-                    with dpg.table_row():
-                        for name in ("motor", "pendulum"):
-                            with dpg.group():
-                                with dpg.group(horizontal=True):
-                                    if name == "motor":
-                                        dpg.add_button(label="Calibrar com o motor e salvar",
-                                                       tag=f"{name}_calibrate",
-                                                       callback=self.start_motor_spin_calibration,
-                                                       enabled=False)
-                                    else:
-                                        dpg.add_button(label="Calibrar e salvar", tag=f"{name}_calibrate",
-                                                       callback=self.start_calibration, user_data=name,
-                                                       enabled=False)
-                                    dpg.add_button(label="Cancelar coleta", tag=f"{name}_cancel_calibration",
-                                                   callback=self.cancel_calibration, enabled=False)
-                                dpg.add_text("Aguardando calibração.", tag=f"{name}_calibration_status", wrap=500)
-                                dpg.add_text("", tag=f"{name}_adc_correction_status", wrap=500)
-                                if name == "pendulum":
-                                    dpg.add_button(label="Refinar perto do centro e salvar", tag="pendulum_calibrate_center",
-                                                   callback=self.start_center_adc_calibration, enabled=False)
-                                    dpg.add_text("Motor desligado: percorra devagar de −16° a +16°, nos dois sentidos. "
-                                                 "Refina a curva ADC sem alterar o zero ou os extremos.", wrap=500)
-                                if name == "motor":
-                                    dpg.add_text("Gira 1,25 volta em malha aberta e coleta a curva do ADC. "
-                                                 "Mantenha a haste presa e a roda livre; exige leitura "
-                                                 "analógica e telemetria.",
-                                                 wrap=500, color=(170, 180, 195))
-                                for field in ("min_mv", "max_mv", "zero_mdeg", "reverse"):
-                                    self.build_setting(f"{name}_{field}")
-            dpg.add_spacer(height=8)
-            with dpg.collapsing_header(label="Ajustes avançados", tag="settings_panel"):
-                with dpg.table(header_row=True, policy=dpg.mvTable_SizingStretchSame):
-                    dpg.add_table_column(label="Leitura analógica")
-                    dpg.add_table_column(label="Comunicação")
-                    with dpg.table_row():
-                        with dpg.group():
-                            for name in ("oversampling", "adc_vref_mv"):
-                                self.build_setting(name)
-                            dpg.add_text("Mais conversões exigem mais tempo. Se houver períodos perdidos, "
-                                         "reduza as conversões ou aumente os intervalos de aquisição. "
-                                         "Lacunas reiniciam o filtro.", wrap=500, color=(170, 180, 195))
-                        with dpg.group():
-                            for name in ("i2c_hz", "i2c_timeout_ms", "telemetry_period_ms", "telemetry_enabled"):
-                                self.build_setting(name)
+            dpg.add_text("", tag="filter_validation", wrap=0)
+        with dpg.collapsing_header(label="Estimativa de velocidade", indent=18,
+                                   tag="rate_filter_panel"):
+            for name in ("motor_rate_cutoff_hz", "pendulum_rate_cutoff_hz"):
+                self.build_setting(name)
+            dpg.add_text("Cortes independentes do filtro angular. Valem para analógico e I2C.",
+                         wrap=0)
+        dpg.add_spacer(height=8)
+        with dpg.collapsing_header(label="Ajustes avançados", tag="settings_panel", indent=18):
+            with dpg.table(header_row=True, policy=dpg.mvTable_SizingStretchSame):
+                dpg.add_table_column(label="Leitura analógica")
+                dpg.add_table_column(label="Comunicação")
+                with dpg.table_row():
+                    with dpg.group():
+                        for name in ("oversampling", "adc_vref_mv"):
+                            self.build_setting(name)
+                        dpg.add_text("Mais conversões exigem mais tempo. Se houver períodos perdidos, "
+                                     "reduza as conversões ou aumente os intervalos de aquisição. "
+                                     "Lacunas reiniciam o filtro.", wrap=0, color=(170, 180, 195))
+                    with dpg.group():
+                        for name in ("i2c_hz", "i2c_timeout_ms", "telemetry_period_ms",
+                                     "telemetry_enabled"):
+                            self.build_setting(name)
 
-    def build_motor_tab(self):
+    def build_encoders_section(self):
+        dpg.add_text(
+            "No motor, a calibração gira o rotor pelo próprio acionamento. "
+            "Na haste, percorra devagar os 180°. "
+            "A calibração corrige a curva do ADC e salva na placa.",
+            tag="calibration_hint", wrap=0
+        )
+        with dpg.table(header_row=True, policy=dpg.mvTable_SizingStretchSame, borders_innerV=True):
+            dpg.add_table_column(label="Motor · REDUCED (10–90% VCC)", tag="motor_adc_column")
+            dpg.add_table_column(label="Haste · REDUCED (10–90% VCC)", tag="pendulum_adc_column")
+            with dpg.table_row():
+                for name in ("motor", "pendulum"):
+                    with dpg.group():
+                        with dpg.group(horizontal=True):
+                            if name == "motor":
+                                dpg.add_button(label="Calibrar com o motor e salvar",
+                                               tag=f"{name}_calibrate",
+                                               callback=self.start_motor_spin_calibration,
+                                               enabled=False)
+                            else:
+                                dpg.add_button(label="Calibrar e salvar", tag=f"{name}_calibrate",
+                                               callback=self.start_calibration, user_data=name,
+                                               enabled=False)
+                            dpg.add_button(label="Cancelar coleta", tag=f"{name}_cancel_calibration",
+                                           callback=self.cancel_calibration, enabled=False)
+                        dpg.add_text("Aguardando calibração.", tag=f"{name}_calibration_status", wrap=0)
+                        dpg.add_text("", tag=f"{name}_adc_correction_status", wrap=0)
+                        if name == "pendulum":
+                            dpg.add_button(label="Refinar perto do centro e salvar",
+                                           tag="pendulum_calibrate_center",
+                                           callback=self.start_center_adc_calibration, enabled=False)
+                            dpg.add_text("Motor desligado: percorra devagar de −16° a +16°, "
+                                         "nos dois sentidos. Refina a curva ADC sem alterar o zero "
+                                         "ou os extremos.", wrap=0)
+                        if name == "motor":
+                            dpg.add_text("Gira 1,25 volta em malha aberta e coleta a curva do ADC. "
+                                         "Mantenha a haste presa e a roda livre; exige leitura "
+                                         "analógica e telemetria.",
+                                         wrap=0, color=(170, 180, 195))
+                        for field in ("min_mv", "max_mv", "zero_mdeg", "reverse"):
+                            self.build_setting(f"{name}_{field}")
+
+    def build_motor_section(self):
         with dpg.group(horizontal=True):
             self.build_motor_parameters()
-            with dpg.child_window(tag="motor_dial_panel", width=332, height=-1, border=True):
+            with dpg.child_window(tag="motor_dial_panel", width=332, height=560, border=True):
                 dpg.add_text("Motor em tempo real", color=(170, 200, 235))
                 self.build_motor_dial()
-                dpg.add_text("Azul · ângulo medido", color=(70, 170, 255))
-                dpg.add_text("Laranja · posição alvo", tag="motor_dial_target_legend", color=(255, 180, 70))
-                dpg.add_separator()
-                dpg.add_text("Arraste o marcador para escolher a posição.\nConfirme no botão à esquerda.", wrap=300)
-                dpg.add_text("Aguardando leitura.", tag="motor_dial_summary", wrap=300)
+                with dpg.group(horizontal=True):
+                    dpg.add_text("Azul · medido", color=(70, 170, 255))
+                    dpg.add_text("Laranja · alvo", tag="motor_dial_target_legend",
+                                 color=(255, 180, 70))
+                dpg.add_button(label="Aplicar comando", tag="motion_start", width=200,
+                               enabled=False, callback=self.send_motion)
+                dpg.add_text("Arraste o marcador para escolher a posição.\n"
+                             "Confirme no botão acima.", tag="motor_dial_hint", wrap=0)
+                dpg.add_text("Aguardando leitura.", tag="motor_dial_summary", wrap=0)
+        with dpg.tooltip("motor_dial_panel"):
+            dpg.add_text("Arraste o marcador para escolher a posição. "
+                         "Confirme no botão Aplicar comando, abaixo do dial.", wrap=300)
 
     def build_motor_parameters(self):
-        with dpg.child_window(tag="motor_parameters_panel", border=False, width=-344, height=-1):
+        with dpg.child_window(tag="motor_parameters_panel", border=False, width=-344, height=560):
             dpg.add_text("Controle manual", color=(170, 200, 235))
             dpg.add_combo(list(MOTOR_MODE_LABELS), label="Modo", default_value="Posição", tag="motion_mode", width=180,
                           callback=self.configure_motion_fields)
@@ -473,7 +488,7 @@ class BenchWindow:
                                  default_value=0, width=180, format="%.5f", step=0.0001, step_fast=0.001,
                                  min_value=0.000001, min_clamped=True, max_value=0.001, max_clamped=True,
                                  callback=self.configure_settings_buttons)
-            dpg.add_text("", tag="motion_available_torque", color=(170, 180, 195), wrap=520)
+            dpg.add_text("", tag="motion_available_torque", color=(170, 180, 195), wrap=0)
             dpg.add_input_double(label="Torque direto (N·m)", tag="motion_torque",
                                  default_value=0, width=180, format="%.5f", step=0.0001, show=False,
                                  callback=self.configure_settings_buttons)
@@ -489,26 +504,29 @@ class BenchWindow:
             dpg.add_input_double(label="Limite de velocidade (rad/s)", tag="motion_speed_limit",
                                  default_value=10, width=180, min_value=0.001, min_clamped=True, step=0.1,
                                  callback=self.configure_settings_buttons)
-            with dpg.collapsing_header(label="Ganhos do controle manual"):
+            with dpg.collapsing_header(label="Ganhos do controle manual", indent=18,
+                                       tag="manual_gains_panel"):
                 dpg.add_input_double(label="Kp velocidade (N·m por rad/s)", tag="motion_velocity_kp",
-                                     default_value=0.005, width=180, format="%.6f", callback=self.configure_settings_buttons)
+                                     default_value=0.005, width=180, format="%.6f",
+                                     callback=self.configure_settings_buttons)
                 dpg.add_input_double(label="Ki velocidade (N·m por rad)", tag="motion_velocity_ki",
-                                     default_value=0.01, width=180, format="%.6f", callback=self.configure_settings_buttons)
+                                     default_value=0.01, width=180, format="%.6f",
+                                     callback=self.configure_settings_buttons)
                 dpg.add_input_double(label="Kp posição (1/s)", tag="motion_position_kp",
-                                     default_value=2, width=180, format="%.3f", callback=self.configure_settings_buttons)
-            dpg.add_text("Aguardando ajustes da placa.", tag="motion_input_hint", wrap=520)
-            dpg.add_button(label="Aplicar comando", tag="motion_start", enabled=False,
-                           callback=self.send_motion)
-            dpg.add_text("Aguardando estado do controle manual.", tag="motion_status", wrap=520)
-            dpg.add_text("Referências e ganhos manuais valem nesta sessão.", color=(170, 180, 195), wrap=520)
+                                     default_value=2, width=180, format="%.3f",
+                                     callback=self.configure_settings_buttons)
+            dpg.add_text("Aguardando ajustes da placa.", tag="motion_input_hint", wrap=0)
+            dpg.add_text("Aguardando estado do controle manual.", tag="motion_status", wrap=0)
+            dpg.add_text("Referências e ganhos manuais valem nesta sessão.", color=(170, 180, 195), wrap=0)
             dpg.add_separator()
             dpg.add_text("Preparação e calibração", color=(170, 200, 235))
             dpg.add_button(label="Armar com torque zero", tag="arm_control", enabled=False,
                            callback=lambda: self.send_request("ARM"))
-            dpg.add_text("Aplicar comando arma automaticamente após o alinhamento.", wrap=520)
+            dpg.add_text("", tag="arm_hint", wrap=0, color=(245, 140, 120), show=False)
+            dpg.add_text("Aplicar comando arma automaticamente após o alinhamento.", wrap=0)
             dpg.add_separator()
             dpg.add_text("Identificação pelo ESP32")
-            dpg.add_text("Haste presa. Polos/KV: roda livre. R/L: rotor travado mecanicamente.", wrap=520)
+            dpg.add_text("Haste presa. Polos/KV: roda livre. R/L: rotor travado mecanicamente.", wrap=0)
             with dpg.group():
                 for tag, label, action in (
                     ("calibrate_motor", "1. Identificar polos e alinhar", "CALIBRATE"),
@@ -520,24 +538,27 @@ class BenchWindow:
                                    callback=lambda sender, app_data, user_data: self.send_request(user_data))
             dpg.add_button(label="Testar acionamento · 3 s · sem encoder", tag="test_drive", enabled=False,
                            callback=lambda: self.send_request("TEST_DRIVE"))
-            dpg.add_text("O teste sem encoder para em 3 s e exige novo alinhamento.", wrap=520)
-            dpg.add_text("Aguardando estado do alinhamento.", tag="motor_test_hint", wrap=520)
-            dpg.add_text("Aguardando ensaio.", tag="motor_test_status", wrap=520)
+            dpg.add_text("O teste sem encoder para em 3 s e exige novo alinhamento.", wrap=0)
+            dpg.add_text("Aguardando estado do alinhamento.", tag="motor_test_hint", wrap=0)
+            dpg.add_text("Aguardando ensaio.", tag="motor_test_status", wrap=0)
             dpg.add_button(label="Copiar resultados para os ajustes", tag="adopt_motor_result",
                            enabled=False, callback=self.adopt_motor_result)
-            dpg.add_text("Revise, aplique e salve no topo. O alinhamento compatível também é conservado.", wrap=520)
-            with dpg.collapsing_header(label="Diagnóstico do acionamento", tag="motor_diagnostics_panel"):
-                dpg.add_text("Aguardando diagnóstico do driver.", tag="motor_driver_diagnostic", wrap=520)
-                dpg.add_text("Aguardando EN, PWM e ângulos do acionamento.", tag="motor_drive_diagnostic", wrap=520)
-                dpg.add_text("Aguardando ADC e offsets de corrente.", tag="current_sense", wrap=520)
-                dpg.add_text("Aguardando pulsos do ensaio de indutância.", tag="inductance", wrap=520)
-            with dpg.collapsing_header(label="Parâmetros identificados"):
-                dpg.add_text("", tag="motor_parameters_hint", wrap=520, color=(170, 180, 195))
+            dpg.add_text("Revise, aplique e salve no topo. O alinhamento compatível também é conservado.", wrap=0)
+            with dpg.collapsing_header(label="Diagnóstico do acionamento",
+                                       tag="motor_diagnostics_panel", indent=18):
+                dpg.add_text("Aguardando diagnóstico do driver.", tag="motor_driver_diagnostic", wrap=0)
+                dpg.add_text("Aguardando EN, PWM e ângulos do acionamento.", tag="motor_drive_diagnostic", wrap=0)
+                dpg.add_text("Aguardando ADC e offsets de corrente.", tag="current_sense", wrap=0)
+                dpg.add_text("Aguardando pulsos do ensaio de indutância.", tag="inductance", wrap=0)
+            with dpg.collapsing_header(label="Parâmetros identificados", indent=18,
+                                       tag="motor_identified_panel"):
+                dpg.add_text("", tag="motor_parameters_hint", wrap=0, color=(170, 180, 195))
                 for name in MOTOR_SETTINGS:
                     self.build_setting(name)
-            with dpg.collapsing_header(label="Ajustes do acionamento"):
+            with dpg.collapsing_header(label="Ajustes do acionamento", indent=18,
+                                       tag="motor_drive_settings_panel"):
                 dpg.add_text("Corrente, tensão e tempos do FOC, do alinhamento e da aquisição de ângulo.",
-                             wrap=520)
+                             wrap=0)
                 for name in DRIVER_SETTINGS:
                     self.build_setting(name)
                     if name == "motor_voltage_limit_mv":
@@ -656,57 +677,67 @@ class BenchWindow:
         self.update_motor_dial()
         self.configure_settings_buttons()
 
-    def build_lqr_tab(self):
-        with dpg.child_window(border=False, width=-1, height=-1):
-            dpg.add_text("Aguardando estado do controle.", tag="control_status", wrap=1050)
+    def build_lqr_section(self):
+        with dpg.group():
+            dpg.add_text("Aguardando estado do controle.", tag="control_status", wrap=0)
             with dpg.group(horizontal=True):
-                dpg.add_button(label="Habilitar LQR", tag="enable_control", enabled=False,
+                dpg.add_button(label="Ativar controle", tag="enable_control", enabled=False,
                                callback=lambda: self.send_request("ENABLE"))
-            dpg.add_text("Aguardando estado da placa.", tag="lqr_ready_hint", wrap=1050)
-            dpg.add_text("Habilitar fecha a malha sobre o motor alinhado e exige Kt e ganhos diferentes de zero; "
-                         "sem armar antes, a placa liga a ponte junto. Parar desarma e interrompe ensaios.",
-                         wrap=1050)
-            dpg.add_text("Habilitar LQR mantém o equilíbrio continuamente, sem limite de duração. "
-                         "A validação de 25 s pertence somente à calibração.", wrap=1050)
+            dpg.add_text("Aguardando estado da placa.", tag="lqr_ready_hint", wrap=0)
+            dpg.add_text("Ativar controle fecha a malha sobre o motor alinhado e exige Kt e ganhos "
+                         "diferentes de zero; sem armar antes, a placa liga a ponte junto. "
+                         "Parar desarma e interrompe ensaios.", wrap=0)
+            dpg.add_text("Ativar controle mantém o equilíbrio continuamente, sem limite de duração. "
+                         "A validação de 25 s pertence somente à calibração.", wrap=0)
             dpg.add_separator()
-            with dpg.collapsing_header(label="Equilíbrio adaptativo", default_open=True):
+            with dpg.collapsing_header(label="Equilíbrio adaptativo", default_open=True,
+                                       indent=18, tag="balance_adaptation_panel"):
                 for name in ("balance_adaptation_enabled", "balance_adaptation_time_ms",
                              "balance_max_offset_mdeg", "balance_max_rate_mdeg_s"):
                     self.build_setting(name)
-                dpg.add_text("Ajusta a referência para reduzir o giro sustentado da roda, preservando o zero geométrico. "
-                             "A referência validada é salva ao parar o motor.", wrap=1050)
-                dpg.add_text("Aguardando estado do equilíbrio.", tag="balance_status", wrap=1050)
-            with dpg.collapsing_header(label="Calibração automática do LQR", default_open=True):
-                dpg.add_text("Inicie com a haste apoiada no batente e a roda livre.", wrap=1050)
-                dpg.add_text("Quando indicado, leve a haste perto da vertical e solte: uma vez para identificar "
-                             "e outra para validar. O motor atual não consegue fazer essa subida sozinho.", wrap=1050)
-                dpg.add_text("Usa a fonte selecionada em Encoders e ajusta os filtros e períodos de aquisição. "
-                             "Conserva os limites de corrente, tensão e torque. Parar motor cancela a rotina.", wrap=1050)
+                dpg.add_text("Ajusta a referência para reduzir o giro sustentado da roda, "
+                             "preservando o zero geométrico. "
+                             "A referência validada é salva ao parar o motor.", wrap=0)
+                dpg.add_text("Aguardando estado do equilíbrio.", tag="balance_status", wrap=0)
+            with dpg.collapsing_header(label="Calibração automática do LQR",
+                                       default_open=True, indent=18,
+                                       tag="lqr_calibration_panel"):
+                dpg.add_text("Inicie com a haste apoiada no batente e a roda livre.", wrap=0)
+                dpg.add_text("Quando indicado, leve a haste perto da vertical e solte: uma vez "
+                             "para identificar e outra para validar. O motor atual não consegue "
+                             "fazer essa subida sozinho.", wrap=0)
+                dpg.add_text("Usa a fonte selecionada em Aquisição e filtros e ajusta os filtros "
+                             "e períodos de aquisição. Conserva os limites de corrente, tensão e "
+                             "torque. Parar motor cancela a rotina.", wrap=0)
                 with dpg.group(horizontal=True):
-                    dpg.add_button(label="Calibrar e salvar LQR", tag="start_lqr_calibration", enabled=False,
-                                   callback=self.start_lqr_calibration)
-                    dpg.add_button(label="Cancelar calibração", tag="cancel_lqr_calibration", enabled=False,
-                                   callback=self.cancel_lqr_calibration)
+                    dpg.add_button(label="Calibrar e salvar LQR", tag="start_lqr_calibration",
+                                   enabled=False, callback=self.start_lqr_calibration)
+                    dpg.add_button(label="Cancelar calibração", tag="cancel_lqr_calibration",
+                                   enabled=False, callback=self.cancel_lqr_calibration)
                 dpg.add_progress_bar(tag="lqr_calibration_progress", default_value=0, width=-1)
-                dpg.add_text("Aguardando início. A calibração só é salva na NVS após passar na validação de 25 s.",
-                             tag="lqr_calibration_status", wrap=1050)
-                dpg.add_text("", tag="lqr_calibration_result", wrap=1050)
-            with dpg.collapsing_header(label="Centro pelos batentes", default_open=False):
+                dpg.add_text("Aguardando início. A calibração só é salva na NVS após passar na "
+                             "validação de 25 s.", tag="lqr_calibration_status", wrap=0)
+                dpg.add_text("", tag="lqr_calibration_result", wrap=0)
+            with dpg.collapsing_header(label="Centro pelos batentes", default_open=False,
+                                       indent=18, tag="center_stops_panel"):
                 dpg.add_text("Com o motor parado, percorra lentamente o curso de 180° e permaneça "
-                             "2 s em cada batente. O ponto médio vai para o zero da haste.", wrap=1050)
+                             "2 s em cada batente. O ponto médio vai para o zero da haste.", wrap=0)
                 with dpg.group(horizontal=True):
-                    dpg.add_button(label="Iniciar medição dos batentes", tag="start_center_calibration",
-                                   enabled=False, callback=self.start_center_calibration)
+                    dpg.add_button(label="Iniciar medição dos batentes",
+                                   tag="start_center_calibration", enabled=False,
+                                   callback=self.start_center_calibration)
                     dpg.add_button(label="Concluir medição", tag="finish_center_calibration",
                                    enabled=False, callback=self.finish_center_calibration)
                     dpg.add_button(label="Cancelar", tag="cancel_center_calibration", enabled=False,
                                    callback=lambda: self.end_center_calibration("Medição cancelada."))
                 dpg.add_text("A medição usa a referência I2C e altera somente o formulário. "
-                             "Aplicar e Salvar na placa continuam explícitos.", tag="center_calibration_status",
-                             wrap=1050)
-            with dpg.collapsing_header(label="Ganhos e limites do LQR", default_open=False):
-                dpg.add_text("Zero da haste = vertical superior. Estado: ângulo da haste, velocidade "
-                             "da haste e velocidade da roda relativa à haste. u = −Kx, em N·m.", wrap=1050)
+                             "Aplicar e Salvar na placa continuam explícitos.",
+                             tag="center_calibration_status", wrap=0)
+            with dpg.collapsing_header(label="Ganhos e limites do LQR", default_open=False,
+                                       indent=18, tag="lqr_gains_panel"):
+                dpg.add_text("Zero da haste = vertical superior. Estado: ângulo da haste, "
+                             "velocidade da haste e velocidade da roda relativa à haste. "
+                             "u = −Kx, em N·m.", wrap=0)
                 for name in LQR_SETTINGS:
                     self.build_setting(name)
 
@@ -720,7 +751,10 @@ class BenchWindow:
             dpg.set_value("lqr_calibration_status", "Conecte a placa, pare o motor e aguarde o diagnóstico.")
             return False
         if self.active_settings.torque_constant_unm_a <= 0 or self.active_settings.motor_resistance_mohm <= 0:
-            dpg.set_value("lqr_calibration_status", "Identifique Kt e resistência na aba Motor antes de iniciar.")
+            dpg.set_value(
+                "lqr_calibration_status",
+                "Identifique Kt e resistência em Motor e operação antes de iniciar.",
+            )
             return False
         try:
             if self.read_settings_form() != self.active_settings:
@@ -729,8 +763,8 @@ class BenchWindow:
             dpg.set_value("lqr_calibration_status", str(error))
             return False
         try:
-            self.commands.put_nowait(START_LQR_CALIBRATION)
-        except Full:
+            self.session.start_lqr_calibration()
+        except (ValueError, RuntimeError):
             dpg.set_value("lqr_calibration_status", "Aguarde o comando pendente antes de iniciar.")
             return False
         self.lqr_calibrating = True
@@ -741,18 +775,27 @@ class BenchWindow:
         return True
 
     def lock_lqr_calibration_form(self, locked):
-        for name in SETTING_LABELS:
+        for name in self.setting_fields():
             dpg.configure_item(f"setting_{name}", enabled=not locked)
         dpg.configure_item("mode", enabled=not locked)
+
+    def reset_lqr_calibration_display(self, message):
+        """Limpa progresso, resultado e trava quando a rotina é interrompida fora da sessão."""
+        self.lqr_calibrating = False
+        self.lock_lqr_calibration_form(False)
+        dpg.set_value("lqr_calibration_progress", 0)
+        dpg.set_value("lqr_calibration_status", message)
+        dpg.set_value("lqr_calibration_result", "")
 
     def cancel_lqr_calibration(self):
         if not self.lqr_calibrating:
             return False
         try:
-            self.commands.get_nowait()
-        except Empty:
-            pass
-        self.commands.put_nowait(CANCEL_LQR_CALIBRATION)
+            self.session.send_request("DISABLE")
+            self.sync_pending_request()
+        except RuntimeError as error:
+            dpg.set_value("lqr_calibration_status", str(error))
+            return False
         dpg.set_value("lqr_calibration_status", "Parada solicitada; aguardando a placa.")
         return True
 
@@ -824,6 +867,20 @@ class BenchWindow:
                 copied = True
         return copied
 
+    def start_alignment_save(self):
+        """Grava o alinhamento na NVS sem aplicar o formulário: SET do conjunto ativo + SAVE."""
+        if self.active_settings is None or not self.connected:
+            return False
+        if not self.send_request("SAVE", self.active_settings):
+            dpg.set_value(
+                "command_status",
+                "Alinhamento concluído; use Salvar na placa para gravar o alinhamento.",
+            )
+            return False
+        self.alignment_save_active = True
+        dpg.set_value("command_status", "Alinhamento concluído; gravando na NVS...")
+        return True
+
     def adopt_motor_result(self):
         if self.copy_identified_values():
             dpg.set_value("command_status", "Resultados copiados. Revise e aplique; nada foi salvo na placa.")
@@ -854,73 +911,123 @@ class BenchWindow:
 
     def build_diagnostics_tab(self):
         with dpg.child_window(border=False, width=-1, height=-1):
-            dpg.add_text("ESP32: aguardando motivo do reset e margens de memória.", tag="system_diagnostic", wrap=1050)
+            dpg.add_text("ESP32: aguardando motivo do reset e margens de memória.", tag="system_diagnostic", wrap=0)
             dpg.add_separator()
             dpg.add_text("Saúde dos sensores")
-            dpg.add_text("Motor: aguardando diagnóstico da placa.", tag="motor_diagnostic", wrap=1050)
-            dpg.add_text("Haste: aguardando diagnóstico da placa.", tag="pendulum_diagnostic", wrap=1050)
+            dpg.add_text("Motor: aguardando diagnóstico da placa.", tag="motor_diagnostic", wrap=0)
+            dpg.add_text("Haste: aguardando diagnóstico da placa.", tag="pendulum_diagnostic", wrap=0)
             dpg.add_separator()
             dpg.add_text("Aquisição e conexão")
-            dpg.add_text("Aguardando leituras...", tag="sample_status", wrap=1050)
+            dpg.add_text("Aguardando leituras...", tag="sample_status", wrap=0)
+            dpg.add_text("Descartes da apresentação: 0", tag="dropped_samples", wrap=0)
             dpg.add_separator()
-            dpg.add_text(f"Registro CSV: {self.args.csv or 'desativado'}", tag="csv_status", wrap=1050)
+            dpg.add_text(f"Registro CSV: {self.args.csv or 'desativado'}", tag="csv_status", wrap=0)
 
-    def place_toolbar(self, viewport_width):
-        # A barra de gravação fica à direita; as larguras só existem após a renderização.
-        toolbar_width = dpg.get_item_rect_size("board_toolbar")[0]
-        status_width = dpg.get_item_rect_size("top_status")[0]
-        if toolbar_width > 0:
-            spacer = max(0, viewport_width - 32 - status_width - toolbar_width)
-            if dpg.get_item_configuration("toolbar_spacer")["width"] != spacer:
-                dpg.configure_item("toolbar_spacer", width=spacer)
-        return (toolbar_width, status_width)
+    def resize_header(self, viewport_width):
+        """Mantém as dicas do cabeçalho em uma linha, quebrando só quando preciso."""
+        buttons = sum(dpg.get_item_rect_size(tag)[0] for tag in
+                      ("apply_settings", "save_settings", "get_settings", "reconnect"))
+        if buttons <= 0:
+            buttons = 560
+        command = dpg.get_item_rect_size("stop_motor")[0] or 140
+        active = dpg.get_item_rect_size("active_mode")[0]
+        left_width = max(360, viewport_width - command - 40)
+        wraps = (max(220, left_width - active - 24),
+                 max(180, left_width - buttons - 24),
+                 max(180, left_width - 24),
+                 max(150, (left_width - 24) // 2))
+        if wraps == self.header_wraps:
+            return
+        self.header_wraps = wraps
+        for tag, wrap in zip(("connection_status", "toolbar_hint", "command_status",
+                              "quick_hint"), wraps):
+            dpg.configure_item(tag, wrap=wrap)
+        dpg.configure_item("save_hint", wrap=wraps[3])
 
     def resize_layout(self):
-        viewport_width, viewport_height = dpg.get_viewport_client_width(), dpg.get_viewport_client_height()
-        size = (viewport_width, viewport_height, dpg.get_value("plot_options"))
-        measured = self.place_toolbar(viewport_width)
-        if size + measured == self.layout_size:
+        viewport_width, viewport_height = (dpg.get_viewport_client_width(),
+                                           dpg.get_viewport_client_height())
+        self.resize_header(viewport_width)
+        content_height = dpg.get_item_rect_size("monitor_content")[1]
+        notice_height = dpg.get_item_rect_size("monitor_notice")[1]
+        config_height = dpg.get_item_rect_size("config_content")[1] or content_height
+        size = (viewport_width, viewport_height, dpg.get_value("plot_options"),
+                dpg.get_value("bench_tabs"), content_height, notice_height, config_height)
+        if size == self.layout_size:
             return
-        self.layout_size = size + measured
-        width = max(350, size[0] - 48)
-        for tag in (
-            "connection_status",
-            "settings_status",
-            "monitor_notice",
-            "save_hint",
-            "calibration_hint",
-            "filter_hint",
-            "filter_validation",
-            "supply_hint",
-            "system_diagnostic",
-            "motor_diagnostic",
-            "pendulum_diagnostic",
-            "sample_status",
-            "csv_status",
-        ):
-            dpg.configure_item(tag, wrap=width)
-        dpg.configure_item("command_status", wrap=max(250, viewport_width - 200))
-        motor_width = max(300, viewport_width - 400)
-        for tag in ("current_sense", "inductance", "motor_driver_diagnostic", "motor_drive_diagnostic",
-                    "motor_test_hint", "motor_test_status", "motion_status", "motion_available_torque",
-                    "motor_parameters_hint", "motion_input_hint"):
-            dpg.configure_item(tag, wrap=motor_width)
-        for name in ("motor", "pendulum"):
-            dpg.configure_item(f"{name}_calibration_status", wrap=max(300, width // 2))
-        # Reserva espaço para as leituras ADC/I2C e os controles acima dos gráficos.
-        controls_height = 425 if size[2] else 375
-        plot_height = max(160, (size[1] - controls_height) // 2)
+        self.layout_size = size
+        if viewport_width >= 1500:
+            mode = "wide"
+        elif viewport_width >= 1100:
+            mode = "medium"
+        else:
+            mode = "narrow"
+        dpg.configure_item("monitor_main", horizontal=mode != "narrow")
+        dpg.configure_item("monitor_plot_pair", horizontal=mode == "wide")
+        # Sobra para as colunas: a área da aba menos o aviso do rodapé e margens.
+        main_height = max(320, content_height - notice_height - 12)
+        # Controles, toggles e "Escala e zoom" não são gráficos. Com a seção
+        # aberta (dica e três linhas extras), os gráficos encolhem para as
+        # opções caberem sem rolagem.
+        plot_fixed = 164 + (74 if dpg.get_value("plot_options") else 0)
+        if mode == "wide":
+            twin_width = max(720, int(viewport_width * 0.36))
+            plot_column_width = viewport_width - twin_width - 80
+            plot_width = max(300, (plot_column_width - 40) // 2)
+            plot_height = max(160, min(620, main_height - plot_fixed))
+            twin_height = main_height
+            plot_column_height = main_height
+        elif mode == "medium":
+            # Gêmeo à esquerda com legenda ao lado e gráficos empilhados à direita.
+            twin_width = min(720, max(520, viewport_width - 520))
+            plot_column_width = viewport_width - twin_width - 80
+            plot_width = max(280, plot_column_width - 30)
+            plot_height = max(118, (main_height - plot_fixed) // 2)
+            twin_height = main_height
+            plot_column_height = main_height
+        else:
+            twin_width = -1
+            plot_width = max(280, viewport_width - 110)
+            plot_height = max(130, (main_height - 260) // 3)
+            plot_column_height = plot_fixed + 2 * plot_height + 12
+            # Em 900x650 a coluna do gêmeo rola na vertical (documentado): o
+            # conteúdo (desenho, 13 linhas de status e modelo) não cabe inteiro.
+            twin_height = max(300, main_height - plot_column_height - 8)
+        dpg.configure_item("monitor_twin_column", width=twin_width, height=twin_height)
+        dpg.configure_item("monitor_plot_column",
+                           width=-1 if mode == "narrow" else plot_column_width,
+                           height=plot_column_height)
         for name in ("pendulum", "motor"):
-            dpg.configure_item(f"{name}_plot", height=plot_height)
+            dpg.configure_item(f"{name}_plot", height=plot_height, width=plot_width)
+        panel_width = max(300, twin_width if twin_width > 0 else viewport_width - 70)
+        self.twin_panel.resize(panel_width, twin_height)
+        # Avisos de sensor (ímã, erro I2C) são longos: quebram dentro da coluna
+        # em vez de esticar a linha do resumo.
+        sensor_wrap = max(110, (panel_width - 425) // 2)
+        for name in ("pendulum", "motor"):
+            dpg.configure_item(f"{name}_state", wrap=sensor_wrap)
+            dpg.configure_item(f"{name}_i2c_state", wrap=sensor_wrap)
+            dpg.configure_item(f"{name}_age", wrap=max(160, panel_width - 440))
+        hint_width = plot_column_width if mode != "narrow" else viewport_width - 70
+        dpg.configure_item("plot_options_hint", wrap=max(200, hint_width - 40))
+        # Controle manual e dial dividem a altura da aba de configuração.
+        # Em janelas baixas o painel cresce para caber o dial e o botão; a aba
+        # passa a rolar em vez de esconder o botão.
+        motor_min_height = 450 if mode == "narrow" else 380
+        motor_height = max(motor_min_height, config_height - 108) if config_height > 0 else 480
+        for tag in ("motor_parameters_panel", "motor_dial_panel"):
+            dpg.configure_item(tag, height=motor_height)
+        # Com pouco espaço, a instrução do dial fica no tooltip.
+        dpg.configure_item("motor_dial_hint", show=motor_height >= 470)
 
     def change_filter_type(self):
-        fir = FILTER_LABELS[dpg.get_value("setting_filter_type")] == 1
+        fir = FILTER_TYPE_LABELS[dpg.get_value("setting_filter_type")] == 1
         dpg.configure_item("setting_filter_order", min_value=2 if fir else 1, max_value=64 if fir else 3)
         dpg.set_value("setting_filter_order", 16 if fir else 1)
         self.update_filter_hint()
 
     def update_filter_hint(self):
-        fir = FILTER_LABELS[dpg.get_value("setting_filter_type")] == 1
+        fir = FILTER_TYPE_LABELS[dpg.get_value("setting_filter_type")] == 1
         order = dpg.get_value("setting_filter_order")
         if fir:
             motor_ms = dpg.get_value("setting_motor_period_us") * order / 2
@@ -974,12 +1081,23 @@ class BenchWindow:
                 if warning:
                     i2c_state += f" · aviso: {warning.lower()}"
             elif sample is None or getattr(sample, f"{name}_i2c_time_us") == 0:
-                i2c_state = "I2C: aguardando leitura"
+                i2c_state = "I2C: aguardando"
             else:
-                i2c_state = f"I2C: indisponível (erro 0x{getattr(sample, f'{name}_i2c_error'):x})"
+                i2c_state = f"I2C: erro 0x{getattr(sample, f'{name}_i2c_error'):x}"
             dpg.set_value(f"{name}_i2c_state", i2c_state)
             i2c_color = (245, 180, 105) if warning and i2c_valid else (100, 220, 135) if i2c_valid else (170, 180, 195)
             dpg.configure_item(f"{name}_i2c_state", color=i2c_color)
+            if sample is None:
+                age_text, age_color = "Idade da amostra: —", (170, 180, 195)
+            else:
+                age_ms = getattr(sample, f"{name}_age_ms")
+                limit_ms = (self.active_settings.sample_timeout_us / 1000
+                            if self.active_settings is not None else 30)
+                stale = age_ms > limit_ms
+                age_text = f"Idade da amostra: {age_ms:.1f} ms" + (" · antiga" if stale else "")
+                age_color = (245, 180, 105) if stale else (170, 180, 195)
+            dpg.set_value(f"{name}_age", age_text)
+            dpg.configure_item(f"{name}_age", color=age_color)
 
     def change_follow(self, sender=None, app_data=None):
         if not dpg.get_value("follow"):
@@ -998,7 +1116,7 @@ class BenchWindow:
     def toggle_pause(self):
         self.paused = not self.paused
         dpg.configure_item("pause", label="Retomar gráfico" if self.paused else "Pausar gráfico")
-        message = "Gráfico pausado; recepção e CSV continuam." if self.paused else "Gráfico retomado."
+        message = "Gráfico pausado; recepção e CSV continuam." if self.paused else ""
         dpg.set_value("monitor_notice", message)
         self.dirty = True
 
@@ -1012,8 +1130,8 @@ class BenchWindow:
 
     def reset_view(self):
         dpg.set_value("follow", True)
-        dpg.set_value("y_min", -0.15)
-        dpg.set_value("y_max", math.tau + 0.15)
+        dpg.set_value("y_min", -math.pi)
+        dpg.set_value("y_max", math.pi)
         self.apply_y_range()
         dpg.set_value("motor_auto_y", True)
         self.dirty = True
@@ -1049,6 +1167,10 @@ class BenchWindow:
                 self.axes_to_release[f"{name}_{axis}"] = 2
 
     def after_render(self):
+        visible = {name for name in ("pendulum", "motor") if dpg.is_item_visible(f"{name}_plot")}
+        if visible - self.visible_plots:
+            self.dirty = True
+        self.visible_plots = visible
         # ImPlot cria os eixos no primeiro desenho; manter limites por dois quadros.
         for axis, frames in list(self.axes_to_release.items()):
             if frames == 1:
@@ -1060,11 +1182,14 @@ class BenchWindow:
     def clear_history(self):
         self.history.clear()
         for name in ("pendulum", "motor"):
-            dpg.set_value(f"{name}_curve", [[], []])
+            for suffix in ("curve", "raw_curve", "i2c_curve"):
+                dpg.set_value(f"{name}_{suffix}", [[], []])
         self.dirty = True
 
     def start_calibration(self, sender, app_data, name):
         try:
+            if self.motor_powered:
+                raise ValueError("Desarme o motor antes de calibrar o encoder")
             if (not self.connected or self.active_settings is None or self.request_action is not None
                     or self.calibration is not None or self.lqr_calibrating):
                 raise ValueError("Aguarde a conexão e a confirmação dos ajustes")
@@ -1183,41 +1308,29 @@ class BenchWindow:
         if not self.send_request("SET", proposed):
             self.end_calibration("Não foi possível enviar a calibração à placa.")
 
+    @staticmethod
+    def setting_fields():
+        return tuple(name for name in SETTING_LABELS
+                     if name != "read_mode" and not name.endswith("_adc_correction_mv"))
+
     def write_settings_form(self, settings):
         self.form_settings = settings
+        form = settings_to_form(settings)
+        dpg.set_value("mode", form["read_mode"])
+        for name in self.setting_fields():
+            dpg.set_value(f"setting_{name}", form[name])
         for name in ("motor", "pendulum"):
             nonlinear = any(getattr(settings, f"{name}_adc_correction_mv"))
             dpg.set_value(f"{name}_adc_correction_status",
                           "ADC: correção por 32 faixas." if nonlinear else "ADC: conversão linear.")
-        label = next(label for label, mode in MODE_LABELS.items() if mode == settings.read_mode)
-        dpg.set_value("mode", label)
-        for name in SETTING_LABELS:
-            value = getattr(settings, name)
-            if name == "filter_type":
-                value = next(label for label, kind in FILTER_LABELS.items() if kind == value)
-            elif name.endswith("_reverse") or name in ("telemetry_enabled", "balance_adaptation_enabled"):
-                value = bool(value)
-            elif name in SETTING_SCALES:
-                value /= SETTING_SCALES[name]
-            dpg.set_value(f"setting_{name}", value)
         fir = settings.filter_type == 1
         dpg.configure_item("setting_filter_order", min_value=2 if fir else 1, max_value=64 if fir else 3)
         self.update_filter_hint()
 
     def read_settings_form(self):
-        values = {}
-        for name in SETTING_LABELS:
-            value = dpg.get_value(f"setting_{name}")
-            if name == "filter_type":
-                values[name] = FILTER_LABELS[value]
-                continue
-            if not math.isfinite(value):
-                raise ValueError(f"{SETTING_LABELS[name]}: informe um valor finito")
-            values[name] = int(round(value * SETTING_SCALES.get(name, 1)))
-        settings = replace(self.form_settings,
-                           read_mode=MODE_LABELS[dpg.get_value("mode")], **values)
-        validate_settings(settings)
-        return settings
+        form = {name: dpg.get_value(f"setting_{name}") for name in self.setting_fields()}
+        form["read_mode"] = dpg.get_value("mode")
+        return form_to_settings(form, base=getattr(self, "form_settings", self.active_settings))
 
     @property
     def motor_powered(self):
@@ -1238,7 +1351,7 @@ class BenchWindow:
         if self.control_status is None:
             return "aguardando estado do controle"
         if self.control_status.enabled:
-            return "LQR habilitado"
+            return "Controle ativado"
         if self.motion_status is not None and self.motion_status.mode:
             return "manual: " + ("", "torque", "velocidade", "posição")[self.motion_status.mode]
         if self.control_status.calibrating:
@@ -1304,13 +1417,28 @@ class BenchWindow:
         if reason is not None:
             return reason
         if self.active_settings is None or not self.control_status.state_ready:
-            return "Aguardando leituras válidas dos dois encoders para habilitar o LQR."
+            return "Aguardando leituras válidas dos dois encoders para ativar o controle."
         limit_deg = self.active_settings.pendulum_limit_mdeg / 1000
         angle_deg = math.degrees(self.control_status.pendulum_angle_urad / 1e6)
         if abs(angle_deg) > limit_deg:
-            return (f"Leve a haste perto da vertical para habilitar o LQR. "
+            return (f"Leve a haste perto da vertical para ativar o controle. "
                     f"Ângulo atual {angle_deg:.1f}°; limite ±{limit_deg:g}°. "
                     "O motor pode ser armado com a haste no batente.")
+        return None
+
+    def settings_block_reason(self):
+        """Motivo pelo qual Aplicar/Salvar estão indisponíveis, mostrado junto da barra."""
+        if not self.connected:
+            return "Conecte a placa para aplicar ou salvar ajustes."
+        if self.request_action is not None:
+            return "Aguarde a confirmação da placa antes de aplicar ou salvar."
+        if (self.calibration is not None or self.center_capture_start_us is not None
+                or self.lqr_calibrating):
+            return "Aguarde a calibração terminar para aplicar ou salvar ajustes."
+        if self.active_settings is None:
+            return "Aguarde os ajustes confirmados da placa."
+        if self.motor_powered:
+            return "Desarme o motor para aplicar ou salvar ajustes."
         return None
 
     def configure_settings_buttons(self):
@@ -1319,6 +1447,8 @@ class BenchWindow:
                 and not center_collecting and not self.lqr_calibrating)
         dpg.configure_item("get_settings", enabled=idle)
         dpg.configure_item("stop_motor", enabled=self.connected)
+        dpg.configure_item("reconnect",
+                           enabled=self.session.state.connection == CONNECTION_DISCONNECTED)
         active_test = self.control_status is not None and self.control_status.calibrating
         dpg.configure_item("start_lqr_calibration", enabled=idle and not self.motor_powered
                            and not active_test and self.active_settings is not None)
@@ -1331,6 +1461,8 @@ class BenchWindow:
                         or (self.motor_diagnostic is not None and self.motor_diagnostic.fault != 0))
         available = (idle and self.active_settings is not None and not active_test and not driver_fault
                      and (self.balance_status is None or self.balance_status.save_state != 3))
+        block_reason = self.settings_block_reason()
+        dpg.set_value("toolbar_hint", block_reason or "")
         command = None
         reason = "Conecte a placa." if not self.connected else None
         if self.connected:
@@ -1359,10 +1491,31 @@ class BenchWindow:
                            enabled=available and not powered and self.motor_drive_diagnostic is not None)
         calibrated = self.control_status is not None and bool(self.control_status.calibrated)
         # Armar só depende do alinhamento; o LQR tem o próprio botão e exige Kt e ganhos.
-        dpg.configure_item("arm_control", enabled=available and not powered and self.arm_block_reason() is None)
+        quick_arm_enabled = available and not powered and self.arm_block_reason() is None
+        dpg.configure_item("arm_control", enabled=quick_arm_enabled)
+        arm_reason = self.arm_block_reason()
+        if powered:
+            arm_reason = "Motor energizado; use Parar motor antes de armar."
+        elif arm_reason is None and self.request_action is not None:
+            arm_reason = "Aguarde a confirmação da placa."
+        elif arm_reason is None and not available:
+            arm_reason = "Aguarde a calibração ou os ajustes da placa."
+        dpg.set_value("arm_hint", arm_reason or "")
+        dpg.configure_item("arm_hint", show=bool(arm_reason))
         lqr_reason = self.lqr_block_reason()
-        dpg.configure_item("enable_control", enabled=available and calibrated and lqr_reason is None)
-        dpg.set_value("lqr_ready_hint", lqr_reason or "Pronto para habilitar o LQR perto do centro.")
+        quick_enable_enabled = available and calibrated and lqr_reason is None
+        dpg.configure_item("enable_control", enabled=quick_enable_enabled)
+        dpg.set_value("lqr_ready_hint", lqr_reason or "Pronto para ativar o controle perto do centro.")
+        dpg.configure_item("quick_arm", enabled=quick_arm_enabled)
+        dpg.configure_item("quick_enable", enabled=quick_enable_enabled)
+        if not quick_arm_enabled:
+            quick_reason = "Armar motor: " + (arm_reason or block_reason
+                                              or "aguarde as condições da placa.")
+        elif not quick_enable_enabled:
+            quick_reason = "Ativar controle: " + (lqr_reason or "aguarde as condições da placa.")
+        else:
+            quick_reason = ""
+        dpg.set_value("quick_hint", quick_reason)
         dpg.configure_item("calibrate_motor", enabled=available and not powered)
         for tag, action in (("measure_rl", "MEASURE_RL"), ("measure_kv", "MEASURE_KV")):
             dpg.configure_item(tag, enabled=available and self.motor_test_block_reason(action) is None)
@@ -1377,13 +1530,18 @@ class BenchWindow:
                     if self.motor_armed
                     else f"{self.motor_state_text()}: pare o motor antes de iniciar um ensaio ou aplicar ajustes.")
         else:
-            hint = self.motor_test_block_reason("MEASURE_KV") or "Pronto para KV: mantenha a haste presa e a roda livre."
+            hint = (self.motor_test_block_reason("MEASURE_KV")
+                    or "Pronto para KV: mantenha a haste presa e a roda livre.")
         dpg.set_value("motor_test_hint", hint)
-        dpg.configure_item("adopt_motor_result", enabled=available and self.motor_result is not None and self.motor_result.stage in (5, 10))
+        dpg.configure_item(
+            "adopt_motor_result",
+            enabled=available and self.motor_result is not None
+            and self.motor_result.stage in (5, 10),
+        )
         for tag in ("apply_settings", "save_settings"):
             dpg.configure_item(tag, enabled=idle and self.active_settings is not None and not powered)
         dpg.configure_item("motor_calibrate", enabled=available and not powered)
-        dpg.configure_item("pendulum_calibrate", enabled=idle and self.active_settings is not None)
+        dpg.configure_item("pendulum_calibrate", enabled=available and not powered)
         dpg.configure_item("pendulum_calibrate_center", enabled=available and not powered)
         for name in ("motor", "pendulum"):
             collecting = (self.calibration is not None and self.calibration.name == name
@@ -1444,7 +1602,8 @@ class BenchWindow:
             if action != "DISABLE":
                 return False
             self.end_center_calibration("Medição dos batentes interrompida por Parar motor.")
-        if not self.connected or (action != "DISABLE" and (self.request_action is not None or self.calibration_stage == "collect")):
+        if not self.connected or (action != "DISABLE" and (
+                self.request_action is not None or self.calibration_stage == "collect")):
             return False
         if action in ("MEASURE_RL", "MEASURE_KV"):
             reason = self.motor_test_block_reason(action)
@@ -1456,32 +1615,19 @@ class BenchWindow:
             if reason is not None:
                 dpg.set_value("command_status", reason)
                 return False
-        # O bit alto pertence aos comandos internos da calibração automática.
-        request_id = (self.request_id + 1) & 0x7FFFFFFF
         try:
-            if action == "DISABLE":
-                # A fila tem um item: a parada substitui um pedido ainda não transmitido.
-                try:
-                    self.commands.get_nowait()
-                except Empty:
-                    pass
-            packet = (motor_command(request_id, motor, self.active_settings) if action == "MOTOR"
-                      else settings_command(request_id, action, settings))
-            self.commands.put_nowait(packet)
-        except (Full, ValueError) as error:
+            self.session.send_request(action, settings=settings, motor=motor)
+        except (ValueError, RuntimeError) as error:
             dpg.set_value("command_status", f"Pedido não enviado: {error}")
             return False
-        self.request_id = request_id
-        self.request_action = action
-        timeout_s = COMMAND_TIMEOUT_S
-        if action == "SET":
-            # OUTS: até três transações por sensor; I2C lê também STATUS e ANGLE.
-            transactions = 10 if settings.read_mode == "I2C" else 6
-            timeout_s = max(timeout_s, transactions * settings.i2c_timeout_ms / 1000 + 1)
-        self.request_deadline_s = time.monotonic() + timeout_s
+        self.sync_pending_request()
         self.configure_settings_buttons()
-        dpg.set_value("command_status", "Aguardando confirmação da placa...")
+        dpg.set_value("command_status", "Pedido enviado à sessão; aguardando transmissão e confirmação.")
         return True
+
+    def sync_pending_request(self):
+        request = self.session.state.pending_request
+        self.request_action = request.action if request is not None else None
 
     def get_settings(self):
         try:
@@ -1517,12 +1663,10 @@ class BenchWindow:
             return
         # A placa grava o conjunto aplicado. Aplicar o formulário antes evita que
         # valores recém-medidos fiquem só na tela e pareçam salvos.
-        if self.send_request("SET", settings):
-            self.pending_save = True
+        self.send_request("SAVE", settings)
 
     def finish_request(self, message):
         self.request_action = None
-        self.pending_save = False
         self.discarded_changes = False
         dpg.set_value("command_status", message)
         self.configure_settings_buttons()
@@ -1537,15 +1681,6 @@ class BenchWindow:
             self.history.clear()
             self.latest = None
             self.update_sensor_summary()
-            # Descarta cópias anteriores à confirmação; o CSV permanece completo.
-            while True:
-                try:
-                    item = self.pending.get_nowait()
-                except Empty:
-                    break
-                if isinstance(item, Exception):
-                    self.pending.put_nowait(item)
-                    break
             self.dirty = True
         self.active_settings = settings
         torque_nm = available_torque_unm(settings) / 1e6
@@ -1585,10 +1720,12 @@ class BenchWindow:
         )
         if not settings.telemetry_enabled:
             dpg.set_value(
-                "monitor_notice", "Envio de leituras desativado na placa. Reative nos ajustes avançados de Encoders."
+                "monitor_notice",
+                "Envio de leituras desativado na placa. Reative em Aquisição e filtros, "
+                "Ajustes avançados."
             )
         elif not self.paused:
-            dpg.set_value("monitor_notice", "Pausar congela o gráfico; a aquisição e o registro continuam.")
+            dpg.set_value("monitor_notice", "")
         self.configure_settings_buttons()
 
     def clear_diagnostics(self):
@@ -1629,64 +1766,218 @@ class BenchWindow:
 
     def choose_port(self, sender, app_data, device):
         if not self.connected:
-            self.selected_port.put(device)
+            self.session.choose_port(device)
             dpg.delete_item("ports", children_only=True)
+
+    def reconnect(self, sender=None, app_data=None):
+        """Retoma a sessão depois de uma queda; a busca continua se não houver porta."""
+        if self.session.state.connection != CONNECTION_DISCONNECTED:
+            return False
+        try:
+            self.session.start()
+        except (OSError, ValueError, RuntimeError) as error:
+            dpg.set_value("command_status", f"Não foi possível reconectar: {link_error_text(str(error))}")
+            return False
+        dpg.set_value("connection_status", "Reconectando à placa...")
+        dpg.set_value("command_status", "Reconectando à placa...")
+        self.configure_settings_buttons()
+        return True
+
+    def present_request_outcome(self, outcome):
+        action = outcome.action
+        calibration_reply = self.calibration is not None and self.calibration_stage == action
+        if outcome.status == "OK":
+            messages = {
+                "GET": "Ajustes lidos da placa.", "SET": "Ajustes confirmados pela placa.",
+                "SAVE": "Ajustes salvos na placa.", "ARM": "Motor armado: ponte ligada com torque zero.",
+                "ENABLE": "Controle ativado pela placa.", "DISABLE": "Motor parado.",
+                "MOTOR": "Comando manual confirmado pela placa; acompanhe o movimento.",
+                "CALIBRATE": "Identificação iniciada; acompanhe o progresso.",
+                "MEASURE_RL": "Ensaio de R/L iniciado; acompanhe o progresso.",
+                "MEASURE_KV": "Ensaio de KV iniciado; acompanhe o progresso.",
+                "TEST_DRIVE": "Teste de acionamento iniciado; depois refaça o alinhamento.",
+                "SPIN": "Giro de calibração do encoder iniciado.",
+            }
+            message = messages.get(action, outcome.message)
+            if action == "CALIBRATE":
+                self.alignment_calibration_pending = True
+            elif action in ("MEASURE_RL", "MEASURE_KV", "TEST_DRIVE"):
+                self.alignment_calibration_pending = False
+            if self.alignment_save_active:
+                if action == "SET":
+                    message = ("Alinhamento: conjunto ativo confirmado; "
+                               "aguardando gravação na NVS...")
+                elif action == "SAVE":
+                    message = ("Alinhamento concluído e salvo na placa. Polos copiados para o "
+                               "formulário; revise os demais parâmetros e use Salvar para "
+                               "persistir R/L/KV/Kt.")
+                    self.alignment_save_active = False
+            if action == "GET":
+                if self.session.state.active_settings is not None:
+                    self.write_settings_form(self.session.state.active_settings)
+                if self.discarded_changes:
+                    message = "Ajustes lidos da placa; alterações não aplicadas foram descartadas."
+            dpg.set_value("command_status", message)
+            if action == "ENABLE":
+                self.lqr_enable_confirmed = True
+            if calibration_reply:
+                if action == "SET":
+                    self.calibration_stage = "SAVE"
+                    dpg.set_value(f"{self.calibration.name}_calibration_status",
+                                  "Limites aplicados; aguardando gravação na NVS...")
+                    if not self.send_request("SAVE"):
+                        self.end_calibration("Limites aplicados; use Salvar na placa para gravar.")
+                elif action == "SAVE":
+                    minimum_mv, maximum_mv, residual_rad = self.calibration.calculate()
+                    result = (f"Salvo na NVS: {minimum_mv / 1000:.3f}–{maximum_mv / 1000:.3f} V · "
+                              f"resíduo do ajuste {residual_rad:.4f} rad.")
+                    if self.calibration.validation is not None:
+                        metrics = self.calibration.validation
+                        result += (f" Erro RMS local {metrics['before_rmse_deg']:.3f}° → "
+                                   f"{metrics['after_rmse_deg']:.3f}°. Zero conservado.")
+                    if self.calibration.warning:
+                        result += " Referência I2C com aviso magnético."
+                    self.end_calibration(result)
+        else:
+            messages = {
+                "BUSY": "Placa ocupada. Tente novamente.",
+                "INVALID": "A placa rejeitou os ajustes; confira faixas e tensões mínima/máxima.",
+                "ERROR": "A placa rejeitou a operação; confira o diagnóstico.",
+                "error": f"Falha na comunicação: {link_error_text(outcome.message)}. Use Reconectar.",
+                "timeout": "Sem confirmação da placa. Confira a conexão e o firmware.",
+            }
+            message = messages.get(outcome.status, outcome.message)
+            if outcome.action == "CALIBRATE":
+                self.alignment_calibration_pending = False
+            if self.alignment_save_active and outcome.action in ("SET", "SAVE"):
+                message = ("Não foi possível salvar o alinhamento automaticamente. "
+                           "Use Salvar na placa com o motor parado para gravar o alinhamento.")
+                self.alignment_save_active = False
+            dpg.set_value("command_status", message)
+            if calibration_reply or (action == "SPIN" and self.spin_calibration):
+                prefix = ("Limites aplicados; falha ao salvar: " if action == "SAVE" else
+                          "Giro não iniciado: " if action == "SPIN" else "Falha ao aplicar: ")
+                self.end_calibration(prefix + message)
+        self.discarded_changes = False
+
+    def update_settings_state(self, state):
+        try:
+            edited = state.active_settings is not None and self.read_settings_form() != state.active_settings
+        except ValueError:
+            edited = True
+        if state.pending_request is not None:
+            phase = "enviado; aguardando confirmação" if state.pending_request.transmitted else "aguardando transmissão"
+            text = f"{state.pending_request.action}: {phase}."
+        elif edited:
+            text = "Editado no formulário; ainda não enviado à placa."
+        elif state.active_settings is None:
+            text = "Aguardando ajustes confirmados da placa."
+        elif state.saved_settings == state.active_settings:
+            text = "Confirmado e salvo na placa nesta sessão."
+        else:
+            text = "Confirmado na placa; persistência ainda não confirmada nesta sessão."
+        dpg.set_value("save_hint", text)
 
     def update(self):
         self.resize_layout()
         now_s = time.monotonic()
-        while True:
-            try:
-                kind, value = self.messages.get_nowait()
-            except Empty:
-                break
-            if kind == "search":
-                dpg.set_value("connection_status", value)
-            elif kind == "ports":
-                self.show_ports(value)
-            elif kind == "connected":
-                self.connected = True
-                self.balance_status = None
-                self.lqr_enable_confirmed = False
-                self.lqr_calibrating = False
-                self.motion_status = None
-                self.control_status = None
-                self.motor_result = None
-                self.motor_diagnostic = None
-                self.motor_drive_diagnostic = None
-                dpg.set_value("current_sense", "Aguardando ADC e offsets de corrente.")
-                dpg.set_value("inductance", "Aguardando pulsos do ensaio de indutância.")
-                dpg.set_value("motor_drive_diagnostic", "Aguardando EN, PWM e ângulos do acionamento.")
-                dpg.set_value("motor_driver_diagnostic", "Aguardando diagnóstico do driver.")
-                self.clear_diagnostics()
-                self.last_received_s = now_s
+        previous = self.presented_state
+        state = self.session.poll(now_s)
+        self.connected = state.connected
+        self.sync_pending_request()
+        if state.connection != previous.connection or state.port != previous.port:
+            if state.connected:
+                dpg.set_value("connection_status", f"Conectado: {state.port}")
                 dpg.delete_item("ports", children_only=True)
-                dpg.set_value("connection_status", f"Conectado: {value}")
-                self.get_settings()
-            elif kind == "lqr_calibration":
-                self.lqr_calibrating = value["active"]
-                dpg.set_value("lqr_calibration_progress", value["progress"])
-                dpg.set_value("lqr_calibration_status", value["message"])
-                if not value["active"]:
-                    self.lock_lqr_calibration_form(False)
-                    model = value.get("model")
-                    if model is not None:
-                        validation = model["validation"]
-                        gains = value["settings"]
-                        dpg.set_value("lqr_calibration_result",
-                                      f"Zero: {gains.pendulum_zero_mdeg / 1000:.3f}° · "
-                                      f"K: {gains.lqr_angle_gain_micro / 1e6:.6f}, "
-                                      f"{gains.lqr_pendulum_rate_gain_micro / 1e6:.6f}, "
-                                      f"{gains.lqr_wheel_rate_gain_micro / 1e6:.6f}\n"
-                                      f"Validação: {validation['duration_s']:.1f} s · "
-                                      f"ângulo médio {validation['mean_angle_deg']:.3f}° · "
-                                      f"desvio {validation['standard_deviation_deg']:.3f}°\n"
-                                      f"Pico de corrente: {validation['current_peak_a']:.3f} A · "
-                                      f"tensão saturada em "
-                                      f"{100 * validation['voltage_saturated_samples'] / max(1, validation['voltage_samples']):.1f}% "
-                                      "das leituras de validação")
-                self.configure_settings_buttons()
-            elif kind == "diagnostic":
+            elif state.connection == CONNECTION_DISCONNECTED:
+                message = f"Conexão encerrada: {link_error_text(state.link_error)}. Use Reconectar."
+                dpg.set_value("connection_status", message)
+                dpg.set_value("command_status", message)
+            else:
+                dpg.set_value("connection_status", state.search_message or "Aguardando conexão.")
+        if state.ports != previous.ports:
+            self.show_ports(state.ports)
+        if state.search_message != previous.search_message and not state.connected:
+            dpg.set_value("connection_status", state.search_message or "Procurando a placa...")
+        if state.board_reset_count != previous.board_reset_count:
+            self.history.clear()
+            self.latest = None
+            if self.center_capture_start_us is not None:
+                self.end_center_calibration("Placa reiniciada; medição dos batentes descartada.")
+            self.end_calibration("Placa reiniciada; calibração interrompida.")
+            self.clear_diagnostics()
+            self.control_status = self.motion_status = self.motor_result = None
+            self.motor_diagnostic = self.motor_drive_diagnostic = self.balance_status = None
+            self.lqr_enable_confirmed = False
+            self.alignment_calibration_pending = False
+            self.alignment_save_active = False
+            if self.lqr_calibrating:
+                self.reset_lqr_calibration_display("Placa reiniciada; calibração do LQR interrompida.")
+            dpg.set_value("motor_drive_diagnostic", "A placa reiniciou; a ponte volta desligada.")
+        if state.settings_generation != previous.settings_generation:
+            if state.active_settings is not None:
+                reply = state.last_reply
+                show_form = (self.active_settings is None or state.active_settings != self.active_settings
+                             or (reply is not None and reply.action == "GET"))
+                self.receive_settings(state.active_settings, show_form)
+            else:
+                self.active_settings = None
+            self.twin_panel.reset_live()
+        outcome = state.request_outcome
+        if outcome is not None and outcome != previous.request_outcome:
+            self.present_request_outcome(outcome)
+        if state.lqr_calibration != previous.lqr_calibration and state.lqr_calibration is not None:
+            update = state.lqr_calibration
+            self.lqr_calibrating = update.active
+            self.lock_lqr_calibration_form(update.active)
+            dpg.set_value("lqr_calibration_progress", update.progress)
+            dpg.set_value("lqr_calibration_status", update.message)
+            if update.model is not None and update.settings is not None:
+                validation = update.model.get("validation")
+                if validation is not None:
+                    gains = update.settings
+                    saturated = (100 * validation["voltage_saturated_samples"]
+                                 / max(1, validation["voltage_samples"]))
+                    dpg.set_value("lqr_calibration_result",
+                                  f"Zero: {gains.pendulum_zero_mdeg / 1000:.3f}° · "
+                                  f"K: {gains.lqr_angle_gain_micro / 1e6:.6f}, "
+                                  f"{gains.lqr_pendulum_rate_gain_micro / 1e6:.6f}, "
+                                  f"{gains.lqr_wheel_rate_gain_micro / 1e6:.6f}\n"
+                                  f"Validação: {validation['duration_s']:.1f} s · "
+                                  f"ângulo médio {validation['mean_angle_deg']:.3f}° · "
+                                  f"desvio {validation['standard_deviation_deg']:.3f}°\n"
+                                  f"Pico de corrente: {validation['current_peak_a']:.3f} A · "
+                                  f"tensão saturada em {saturated:.1f}% das leituras de validação")
+        if not state.connected and previous.connected:
+            self.end_calibration("Calibração interrompida: conexão encerrada.")
+            if self.center_capture_start_us is not None:
+                self.end_center_calibration("Conexão encerrada; medição descartada.")
+            self.latest = None
+            self.alignment_calibration_pending = False
+            self.alignment_save_active = False
+            if self.lqr_calibrating:
+                self.reset_lqr_calibration_display("Conexão encerrada; calibração do LQR interrompida.")
+            else:
+                self.lock_lqr_calibration_form(False)
+            self.control_status = self.motion_status = self.motor_result = None
+            self.motor_diagnostic = self.motor_drive_diagnostic = self.balance_status = None
+            self.clear_diagnostics()
+            dpg.set_value("active_mode", "Leitura: desconectada")
+            dpg.set_value("command_status",
+                          f"Conexão encerrada: {link_error_text(state.link_error)}. Use Reconectar.")
+        events = []
+        for kind, field in (("diagnostic", "motor_encoder_diagnostic"),
+                            ("diagnostic", "pendulum_encoder_diagnostic"),
+                            ("motor_drive", "motor_drive"), ("motion", "motion_status"),
+                            ("control", "control_status"), ("balance", "balance_status"),
+                            ("motor", "motor_result"), ("motor_diagnostic", "motor_diagnostic"),
+                            ("inductance", "inductance"), ("current_sense", "current_sense"),
+                            ("system_diagnostic", "system_diagnostic")):
+            value = getattr(state, field)
+            if value is not None and value != getattr(previous, field):
+                events.append((kind, value))
+        for kind, value in events:
+            if kind == "diagnostic":
                 if self.active_settings is None or value.read_mode == self.active_settings.read_mode:
                     self.last_diagnostic_s = now_s
                     self.diagnostics[value.sensor.lower()] = value
@@ -1734,8 +2025,10 @@ class BenchWindow:
                 self.configure_settings_buttons()
             elif kind == "balance":
                 self.balance_status = value
-                phases = ("desligado", "medindo rotação inicial", "ajustando", "validado", "limite do ajuste", "pausado")
-                saves = ("sem referência validada", "salvo na NVS", "salvará ao parar", "gravando na NVS", "falha ao salvar")
+                phases = ("desligado", "medindo rotação inicial", "ajustando", "validado",
+                          "limite do ajuste", "pausado")
+                saves = ("sem referência validada", "salvo na NVS", "salvará ao parar",
+                         "gravando na NVS", "falha ao salvar")
                 text = (f"Referência {math.degrees(value.reference_urad / 1e6):+.3f}° · {phases[value.phase]}\n"
                         f"Melhor referência confirmada: {math.degrees(value.validated_reference_urad / 1e6):+.3f}°\n"
                         f"Roda: média {value.wheel_mean_urad_s / 1e6:+.2f} rad/s · "
@@ -1749,8 +2042,8 @@ class BenchWindow:
                 self.control_status = value
                 if ((was_enabled or self.lqr_enable_confirmed) and not value.enabled
                         and not self.lqr_calibrating):
-                    message = ("LQR interrompido: " + FAULT_LABELS[value.fault] + "."
-                               if value.fault else "LQR desabilitado pela placa.")
+                    message = ("Controle interrompido: " + FAULT_LABELS[value.fault] + "."
+                               if value.fault else "Controle desativado pela placa.")
                     dpg.set_value("command_status", message)
                 self.lqr_enable_confirmed = bool(value.enabled)
                 if (value.enabled or value.calibrating) and self.center_capture_start_us is not None:
@@ -1790,6 +2083,22 @@ class BenchWindow:
                     else:
                         message = "Ensaio concluído. Confira os resultados antes de aplicar ou salvar."
                     dpg.set_value("command_status", message)
+                if (value.stage == 5
+                        and (previous_motor_result is None or previous_motor_result.stage != 5)
+                        and self.alignment_calibration_pending):
+                    self.alignment_calibration_pending = False
+                    if (self.request_action is not None or self.lqr_calibrating
+                            or not self.connected or self.calibration is not None
+                            or self.motor_powered):
+                        dpg.set_value(
+                            "command_status",
+                            "Alinhamento concluído; aguarde e use Salvar na placa "
+                            "para gravar o alinhamento.",
+                        )
+                    else:
+                        self.start_alignment_save()
+                elif value.stage == 14:
+                    self.alignment_calibration_pending = False
                 dpg.set_value("motor_test_status", (
                     f"{STAGE_LABELS[value.stage]} · {value.progress}% · erro 0x{value.error:x}\n"
                     f"pares de polos {value.pole_pairs} · R {value.resistance_mohm / 1000:.3f} Ω · "
@@ -1798,158 +2107,46 @@ class BenchWindow:
                     f"Kt estimado {value.torque_constant_unm_a / 1e6:.5f} N·m/A"
                 ))
                 self.configure_settings_buttons()
-            elif kind == "reply":
-                if value.action == "STATUS":
-                    if self.request_action is None or self.active_settings is None:
-                        show_form = self.active_settings is None or value.settings != self.active_settings
-                        self.receive_settings(value.settings, show_form)
-                elif value.request_id == self.request_id and value.action == self.request_action:
-                    calibration_reply = self.calibration is not None and self.calibration_stage == value.action
-                    save_after_apply = value.action == "SET" and self.pending_save
-                    discarded_changes = value.action == "GET" and self.discarded_changes
-                    if value.status == "OK":
-                        if value.action == "ENABLE":
-                            self.lqr_enable_confirmed = True
-                        if value.action in ("SET", "CALIBRATE", "TEST_DRIVE") and self.control_status is not None:
-                            self.control_status = replace(self.control_status, calibrated=0)
-                        if value.action == "SET":
-                            self.motor_result = None
-                        if value.action in ("CALIBRATE", "MEASURE_RL", "MEASURE_KV", "TEST_DRIVE"):
-                            self.motor_result = None
-                        self.receive_settings(value.settings, True)
-                        message = {
-                            "GET": "Ajustes lidos da placa.",
-                            "SET": "Ajustes confirmados pela placa.",
-                            "SAVE": "Ajustes salvos na placa.",
-                            "ENABLE": "LQR habilitado pela placa.",
-                            "ARM": "Motor armado: ponte ligada com torque zero. O LQR continua desligado.",
-                            "DISABLE": "Motor parado.",
-                            "CALIBRATE": "Identificação de polos iniciada; acompanhe o progresso.",
-                            "MEASURE_RL": "Ensaio de R/L iniciado; acompanhe o progresso.",
-                            "MEASURE_KV": "Ensaio de KV iniciado; acompanhe o progresso.",
-                            "TEST_DRIVE": "Teste de acionamento iniciado; parada automática em 3 s. Depois, refaça o alinhamento.",
-                            "SPIN": "Giro de calibração do encoder iniciado.",
-                            "MOTOR": "Comando manual confirmado pela placa; acompanhe posição, velocidade e torque.",
-                        }[value.action]
-                        if discarded_changes:
-                            message = ("Ajustes lidos da placa; as alterações não aplicadas do "
-                                       "formulário foram descartadas.")
-                        self.finish_request(message)
-                        if save_after_apply:
-                            if self.send_request("SAVE"):
-                                dpg.set_value("command_status", "Ajustes aplicados; gravando na placa...")
-                            else:
-                                dpg.set_value("command_status", "Ajustes aplicados, mas a gravação não foi "
-                                                               "enviada. Use Salvar na placa.")
-                        if calibration_reply:
-                            if value.action == "SET":
-                                self.calibration_stage = "SAVE"
-                                dpg.set_value(f"{self.calibration.name}_calibration_status",
-                                              "Limites aplicados; aguardando gravação na NVS...")
-                                if not self.send_request("SAVE"):
-                                    self.end_calibration(
-                                        "Limites aplicados; salvamento não enviado. Use Salvar na placa.")
-                            elif value.action == "SAVE":
-                                minimum_mv, maximum_mv, residual_rad = self.calibration.calculate()
-                                result = (f"Salvo na NVS: {minimum_mv / 1000:.3f}–{maximum_mv / 1000:.3f} V · "
-                                          f"resíduo do ajuste {residual_rad:.4f} rad.")
-                                if self.calibration.validation is not None:
-                                    metrics = self.calibration.validation
-                                    result += (f" Erro RMS local {metrics['before_rmse_deg']:.3f}° → "
-                                               f"{metrics['after_rmse_deg']:.3f}°. Zero conservado.")
-                                if self.calibration.warning:
-                                    result += " Referência I2C com aviso magnético."
-                                self.end_calibration(result)
-                    else:
-                        message = {
-                            "BUSY": "Placa ocupada. Tente novamente.",
-                            "INVALID": "A placa rejeitou os ajustes; confira faixas e tensões mínima/máxima.",
-                            "ERROR": "A placa rejeitou a operação. Confira o estado do motor, os sensores e os parâmetros.",
-                        }
-                        self.finish_request(message[value.status])
-                        if value.action == "SPIN" and self.spin_calibration:
-                            self.end_calibration("Giro não iniciado: " + message[value.status])
-                        elif calibration_reply:
-                            prefix = ("Limites aplicados; falha ao salvar: "
-                                      if value.action == "SAVE" else "Falha ao aplicar: ")
-                            self.end_calibration(prefix + message[value.status])
-        previous_latest = self.latest
-        while True:
-            try:
-                item = self.pending.get_nowait()
-            except Empty:
-                break
-            if isinstance(item, Exception):
-                self.connected = False
-                if self.lqr_calibrating:
-                    self.lqr_calibrating = False
-                    self.lock_lqr_calibration_form(False)
-                    dpg.set_value("lqr_calibration_status", "Conexão encerrada; calibração interrompida.")
-                if self.center_capture_start_us is not None:
-                    self.end_center_calibration("Conexão encerrada; medição dos batentes descartada.")
-                self.control_status = None
-                self.motor_result = None
-                self.latest = None
-                self.lqr_enable_confirmed = False
-                self.motor_diagnostic = None
-                self.motor_drive_diagnostic = None
-                dpg.set_value("motor_drive_diagnostic", "Acionamento indisponível: conexão encerrada.")
-                dpg.set_value("current_sense", "ADC de corrente indisponível: conexão encerrada.")
-                dpg.set_value("inductance", "Indutância indisponível: conexão encerrada.")
-                dpg.set_value("motor_driver_diagnostic", "Diagnóstico do driver indisponível: conexão encerrada.")
-                self.clear_diagnostics()
-                self.end_calibration("Calibração interrompida: conexão encerrada.")
-                self.finish_request(f"Falha na bancada: {item}")
-                dpg.set_value("connection_status", "Conexão encerrada.")
-                dpg.set_value("active_mode", "Leitura: desconectada")
-                dpg.set_value("monitor_notice", "Conexão encerrada. Reabra a bancada para conectar novamente.")
+        # Somente a geração atual entra nos gráficos. O contexto do gêmeo acompanha
+        # cada amostra para nunca correlacionar um controle que veio do futuro.
+        for record in state.samples:
+            if record.settings_generation != state.settings_generation:
                 continue
-            sample, stats = item
+            sample = record.sample
             if self.latest and sample.time_us < self.latest[0].time_us:
-                if self.center_capture_start_us is not None:
-                    self.end_center_calibration("Placa reiniciada; medição dos batentes descartada.")
                 self.history.clear()
-                self.clear_diagnostics()
-                self.end_calibration("Calibração interrompida: placa reiniciada.")
-                self.active_settings = None
-                self.control_status = None
-                self.lqr_enable_confirmed = False
-                self.motor_result = None
-                # No boot o firmware mantém EN baixo; não exibir ponte armada antiga.
-                self.motor_drive_diagnostic = None
-                dpg.set_value("motor_drive_diagnostic", "A placa reiniciou; a ponte volta desligada.")
-                self.finish_request("A placa reiniciou. Relendo os ajustes salvos...")
-                self.get_settings()
-            self.latest = item
+                self.end_calibration("Placa reiniciada; calibração interrompida.")
+            self.latest = (sample, record.stats)
             self.history.append(sample)
+            self.twin_panel.feed(record, now_s)
             if self.calibration_stage == "collect":
                 self.calibration.add(sample)
             self.last_received_s = now_s
             self.dirty = True
-        if self.latest is not None and self.latest is not previous_latest:
-            sample, stats = self.latest
-            self.update_sensor_summary(sample)
-            dpg.set_value("sample_status", status_text(sample, stats))
-        if self.request_action is not None and now_s >= self.request_deadline_s:
-            self.finish_request("Sem confirmação da placa. Confira a conexão e a versão do firmware.")
-            self.end_calibration(
-                "Calibração sem confirmação da placa; confira os ajustes ativos antes de tentar novamente.")
+        if state.samples and self.latest is not None:
+            self.update_sensor_summary(self.latest[0])
+            dpg.set_value("sample_status", status_text(*self.latest))
+        dpg.set_value("dropped_samples",
+                      f"Descartes da apresentação: {state.dropped_samples}")
         self.update_motor_dial()
         self.update_calibration(now_s)
         if self.last_diagnostic_s and now_s - self.last_diagnostic_s > 3:
             self.clear_diagnostics()
         if self.active_settings is not None and not self.active_settings.telemetry_enabled:
             dpg.set_value("sample_status", "Transmissão de ângulos desativada. Aquisição e comandos continuam ativos.")
-        if (
-            self.connected
-            and now_s - self.last_received_s > 2
-            and (self.active_settings is None or self.active_settings.telemetry_enabled)
-            and now_s - self.last_received_s
-            > (self.active_settings.telemetry_period_ms / 1000 + 2 if self.active_settings else 2)
-        ):
-            dpg.set_value("sample_status", "Sem telemetria válida há mais de 2 s. Verifique a placa e a conexão.")
+        elif self.connected and now_s - self.last_received_s > 2:
+            dpg.set_value("sample_status", "Sem telemetria recente; verifique a placa e a conexão.")
             self.update_sensor_summary()
-            dpg.set_value("monitor_notice", "Sem leituras recentes. Verifique a placa e a conexão.")
+        self.configure_settings_buttons()
+        self.update_settings_state(state)
+        self.twin_panel.update(now_s, state)
+        self.control_status = state.control_status
+        self.motion_status = state.motion_status
+        self.motor_result = state.motor_result
+        self.motor_diagnostic = state.motor_diagnostic
+        self.motor_drive_diagnostic = state.motor_drive
+        self.balance_status = state.balance_status
+        self.presented_state = state
         if self.dirty and not self.paused and now_s - self.last_plot_s >= 1 / 60:
             following = self.latest is not None and dpg.get_value("follow")
             if following:
@@ -1971,11 +2168,14 @@ class BenchWindow:
                     if point.time_us / 1e6 <= end_s:
                         visible.append(point)
                 visible.reverse()
+                sources = tuple(source for suffix, source in CURVE_SERIES
+                                if dpg.get_value(f"{name}_show_{suffix}"))
+                data_by_source = curves_data(visible, (name,), sources)
                 curves = []
-                for suffix, source in (("curve", "filtered"), ("raw_curve", "raw"), ("i2c_curve", "i2c")):
-                    if not dpg.get_value(f"{name}_show_{suffix}"):
+                for suffix, source in CURVE_SERIES:
+                    if source not in sources:
                         continue
-                    data = curve_data(visible, name, source=source)
+                    data = data_by_source[(name, source)]
                     dpg.set_value(f"{name}_{suffix}", data)
                     curves.append(data)
                 if dpg.get_value(f"{name}_auto_y"):
@@ -1992,11 +2192,6 @@ class BenchWindow:
 def watch_gui(args):
     dpg.create_context()
     bench = BenchWindow(args)
-    worker = threading.Thread(
-        target=run_session,
-        args=(args, bench.pending, bench.commands, bench.messages, bench.selected_port, bench.stop),
-        daemon=True,
-    )
     try:
         # Callbacks e histórico usam a mesma thread.
         dpg.configure_app(manual_callback_management=True)
@@ -2015,17 +2210,16 @@ def watch_gui(args):
         dpg.render_dearpygui_frame()
         bench.after_render()
         print("Interface aberta. Feche a janela ou use Ctrl+C para encerrar.", flush=True)
-        worker.start()
+        bench.session.start()
         while dpg.is_dearpygui_running():
             dpg.run_callbacks(dpg.get_callback_queue())
             bench.update()
             dpg.render_dearpygui_frame()
             bench.after_render()
-            bench.stop.wait(0.001)
+            time.sleep(0.001)
     finally:
-        bench.stop.set()
-        if worker.ident is not None:
-            worker.join(timeout=2)
+        bench.twin_panel.close()
+        bench.session.close()
         dpg.destroy_context()
 
 

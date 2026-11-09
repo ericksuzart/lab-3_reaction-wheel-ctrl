@@ -1,8 +1,11 @@
+"""Supervisão do processo da GUI sem prender o Ctrl+C no processo pai."""
+
 import subprocess
 import time
 
 
 def wait_process(process, timeout_s=None):
+    """Espera o processo terminar em passos curtos e devolve o código de saída."""
     deadline = time.monotonic() + timeout_s if timeout_s is not None else None
     while process.poll() is None:
         if deadline is not None and time.monotonic() >= deadline:
@@ -13,6 +16,7 @@ def wait_process(process, timeout_s=None):
 
 
 def stop_process(process):
+    """Encerra o processo com terminate e escala para kill se ele não sair no prazo."""
     if process.poll() is not None:
         return
     process.terminate()

@@ -42,7 +42,9 @@ static const char *settings_key = "test";
 static const char *alignment_key = "motor_align_v1";
 static std::atomic<uint32_t> balance_save_completed{0};
 static std::atomic<esp_err_t> balance_save_error{ESP_OK};
-static const char * balance_key(ReadMode mode) { return mode == ReadMode::ANALOG ? "balance_adc_v1" : "balance_i2c_v1"; }
+static const char * balance_key(ReadMode mode) {
+    return mode == ReadMode::ANALOG ? "balance_adc_v1" : "balance_i2c_v1";
+}
 
 struct Storage { int save_blob(const char *, const void *, size_t) { return ESP_OK; } };
 static Storage nvs_manager;

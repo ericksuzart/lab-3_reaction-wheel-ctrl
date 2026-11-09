@@ -2,7 +2,6 @@
 
 import math
 from pathlib import Path
-import sys
 import subprocess
 import tempfile
 import time
@@ -10,12 +9,11 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-
 from pendulum_bench.lqr import calibrate_stops, design_settings, discretize, solve_lqr
 from pendulum_bench.gui import BenchWindow
 from pendulum_bench.settings import BenchSettings
-from pendulum_bench.lqr_calibration import CANCEL_LQR_CALIBRATION, START_LQR_CALIBRATION
+from pendulum_bench.lqr_calibration import START_LQR_CALIBRATION
+from pendulum_bench.session import CONNECTION_CONNECTED
 from dataclasses import replace
 
 
@@ -29,7 +27,7 @@ def stroke(start_deg=350, span_deg=180, reverse=False):
 
 class LqrTests(unittest.TestCase):
     def test_real_controller_with_quantized_sensors_and_voltage_saturation(self):
-        root = Path(__file__).resolve().parents[2]
+        root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
             (folder / "esp_err.h").write_text('#include "esp_idf.h"\n')
@@ -37,7 +35,7 @@ class LqrTests(unittest.TestCase):
             subprocess.run([
                 "g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
                 f"-I{folder}", f"-I{root / 'tests/fakes'}", f"-I{root / 'src'}",
-                str(root / "scripts/test/test_lqr_closed_loop.cpp"),
+                str(root / "tests/test_lqr_closed_loop.cpp"),
                 str(root / "src/control/Controller.cpp"), str(root / "src/filters/low_pass_filter.cpp"),
                 "-o", str(executable),
             ], check=True, capture_output=True, text=True)
@@ -117,6 +115,9 @@ class CenterGuiTests(unittest.TestCase):
         self.window = BenchWindow(SimpleNamespace())
         self.window.connected = True
         self.window.active_settings = BenchSettings()
+        self.window.session._state = replace(self.window.session.state, connection=CONNECTION_CONNECTED,
+                                             active_settings=self.window.active_settings)
+        self.addCleanup(self.window.twin_panel.close)
         self.window.control_status = SimpleNamespace(calibrating=False, driver_error=0)
         self.window.motor_drive_diagnostic = SimpleNamespace(enable_requested=False)
         self.window.last_received_s = self.window.last_motor_drive_s = time.monotonic()
@@ -136,7 +137,7 @@ class CenterGuiTests(unittest.TestCase):
         self.window.finish_center_calibration()
         self.set_value.assert_any_call("setting_pendulum_zero_mdeg", 80.0)
         self.assertEqual(self.window.active_settings.pendulum_zero_mdeg, 0)
-        self.assertTrue(self.window.commands.empty())
+        self.assertTrue(not self.window.session._commands)
         self.assertIsNone(self.window.center_capture_start_us)
 
     def test_failure_rejects_calibration_without_changing_zero(self):
@@ -160,7 +161,7 @@ class CenterGuiTests(unittest.TestCase):
         self.window.start_center_calibration()
         self.assertTrue(self.window.send_request("DISABLE"))
         self.assertIsNone(self.window.center_capture_start_us)
-        self.assertFalse(self.window.commands.empty())
+        self.assertFalse(not self.window.session._commands)
 
 
 class AutomaticGuiTests(unittest.TestCase):
@@ -169,6 +170,9 @@ class AutomaticGuiTests(unittest.TestCase):
         self.window.connected = True
         self.window.active_settings = replace(BenchSettings(), torque_constant_unm_a=125737,
                                                motor_resistance_mohm=11278)
+        self.window.session._state = replace(self.window.session.state, connection=CONNECTION_CONNECTED,
+                                             active_settings=self.window.active_settings)
+        self.addCleanup(self.window.twin_panel.close)
         self.window.control_status = SimpleNamespace(calibrating=False, driver_error=0)
         self.window.motor_drive_diagnostic = SimpleNamespace(enable_requested=False)
         self.window.last_motor_drive_s = time.monotonic()
@@ -180,7 +184,7 @@ class AutomaticGuiTests(unittest.TestCase):
 
     def test_start_uses_the_serial_worker_and_blocks_manual_actions(self):
         self.assertTrue(self.window.start_lqr_calibration())
-        self.assertEqual(self.window.commands.get_nowait(), START_LQR_CALIBRATION)
+        self.assertEqual(self.window.session._next_command().action, START_LQR_CALIBRATION)
         self.assertTrue(self.window.lqr_calibrating)
         self.lock.assert_called_with(True)
         self.assertFalse(self.window.send_request("ENABLE"))
@@ -189,13 +193,13 @@ class AutomaticGuiTests(unittest.TestCase):
     def test_stop_replaces_a_start_not_yet_transmitted(self):
         self.assertTrue(self.window.start_lqr_calibration())
         self.assertTrue(self.window.send_request("DISABLE"))
-        self.assertEqual(self.window.commands.get_nowait(), CANCEL_LQR_CALIBRATION)
-        self.assertTrue(self.window.commands.empty())
+        self.assertEqual(self.window.session._next_command().action, "DISABLE")
+        self.assertTrue(not self.window.session._commands)
 
     def test_unapplied_edits_are_not_silently_overwritten(self):
         self.window.read_settings_form.return_value = replace(self.window.active_settings, torque_limit_unm=20000)
         self.assertFalse(self.window.start_lqr_calibration())
-        self.assertTrue(self.window.commands.empty())
+        self.assertTrue(not self.window.session._commands)
         self.assertFalse(self.window.lqr_calibrating)
 
 

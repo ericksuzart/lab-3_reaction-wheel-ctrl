@@ -4,7 +4,7 @@ import time
 
 import serial
 
-from . import parse_telemetry
+from .telemetry import parse_telemetry
 from .control import (
     parse_balance, parse_control, parse_current_sense, parse_inductance, parse_motor,
     parse_motor_diagnostic, parse_motor_drive,

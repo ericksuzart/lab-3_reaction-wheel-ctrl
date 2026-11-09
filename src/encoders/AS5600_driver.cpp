@@ -224,13 +224,16 @@ esp_err_t AS5600_driver::ensure_configuration(AngleSample & sample)
     // CONF_H/L: NOM (PM=00), watchdog desligado. O watchdog pode entrar em
     // LPM3 após repouso e manter o ângulo por 100 ms, embora a UART siga rápida.
     // Não escrever ZPOS/MPOS/MANG, filtros internos ou OTP.
+    // No modo analógico, OUT em REDUCED (10–90% VCC) nos dois encoders. Em FULL
+    // a saída chega a ~3,3 V e satura o ADC de 12 dB (fundo de escala ~3,1 V):
+    // raw 4095 vira ADC_SATURATED e a amostra é descartada.
     constexpr uint8_t config_register = 0x07;
     constexpr uint8_t watchdog_mask = 0x20;
     constexpr uint8_t output_mask = 0x30;
     constexpr uint8_t power_mask = 0x03;
     const uint8_t controlled_low_bits = settings.read_mode == ReadMode::ANALOG
                                          ? output_mask | power_mask : power_mask;
-    const uint8_t expected_low = settings.read_mode == ReadMode::ANALOG && is_motor ? 0x10 : 0;
+    const uint8_t expected_low = settings.read_mode == ReadMode::ANALOG ? 0x10 : 0;
     uint8_t config_value[2]{};
     sample.stage = "CONFIG_READ";
     esp_err_t error = i2c_master_transmit_receive(

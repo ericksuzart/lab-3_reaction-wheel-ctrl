@@ -1,13 +1,17 @@
 """Quadros seriais de teste com o mesmo esquema usado pelo firmware."""
 
-from dataclasses import replace
+from dataclasses import fields, replace
 import math
+from queue import Empty
 from struct import error as StructError
+import time
 
 from pendulum_bench import parse_telemetry
 from pendulum_bench.diagnostics import STAGES, parse_encoder_status
 from pendulum_bench.protocol import (
     DIAGNOSTIC,
+    COMMAND,
+    FrameDecoder,
     MSG_DIAGNOSTIC,
     MSG_SETTINGS,
     MSG_TELEMETRY,
@@ -15,7 +19,51 @@ from pendulum_bench.protocol import (
     TELEMETRY,
     frame_message,
 )
-from pendulum_bench.settings import BenchSettings, parse_snapshot, WIRE_SETTINGS_FIELDS
+from pendulum_bench.session import BenchSession, _Command
+from pendulum_bench.settings import ACTIONS, BenchSettings, parse_snapshot, WIRE_SETTINGS_FIELDS
+from pendulum_bench.stream import put_latest
+from pendulum_bench.lqr_calibration import CANCEL_LQR_CALIBRATION, START_LQR_CALIBRATION
+
+
+def read_serial(connection, pending, stop, csv_writer=None, commands=None, messages=None, raw_log=None):
+    """Adapta fixtures de filas ao worker real; não implementa outro receptor."""
+    class QueueSession(BenchSession):
+        def _next_command(self):
+            if commands is None:
+                return None
+            try:
+                packet = commands.get_nowait()
+            except Empty:
+                return None
+            if packet in (START_LQR_CALIBRATION, CANCEL_LQR_CALIBRATION):
+                return _Command(None, packet, None)
+            _, payload = FrameDecoder().feed(packet)[0]
+            request_id, action = COMMAND.unpack(payload[:COMMAND.size])
+            return _Command(request_id, ACTIONS[action], packet)
+
+        def _publish(self, kind, value, time_s):
+            if messages is None or kind in ("heartbeat", "request_sent", "request_cancelled"):
+                return
+            if kind == "calibration":
+                value = {item.name: getattr(value, item.name) for item in fields(value)}
+                kind = "lqr_calibration"
+            if kind == "encoder_diagnostic":
+                kind = "diagnostic"
+            messages.put((kind, value))
+
+        def _publish_sample(self, sample, stats, time_s):
+            put_latest(pending, (sample, stats))
+
+    class EmptyConnection:
+        def write(self, packet):
+            return len(packet)
+
+    session = QueueSession(clock=lambda: time.monotonic())
+    session._stop = stop
+    try:
+        session._read_loop(connection if connection is not None else EmptyConnection(), csv_writer, raw_log)
+    except Exception as error:
+        put_latest(pending, error)
 
 
 def parse_line(line):
@@ -74,7 +122,8 @@ def parse_settings_reply(line):
     else:
         return None
     try:
-        numbers = [int(value) for value in values[1:]] if values else [int(v) for v in settings_values(BenchSettings()).split(",")[1:]]
+        numeric_values = values[1:] if values else settings_values(BenchSettings()).split(",")[1:]
+        numbers = [int(value) for value in numeric_values]
         payload = SNAPSHOT.pack(
             int(request),
             ("GET", "SET", "SAVE", "STATUS").index(action),

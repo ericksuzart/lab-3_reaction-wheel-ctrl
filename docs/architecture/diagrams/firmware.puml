@@ -14,6 +14,7 @@ skinparam rectangleBackgroundColor #DCFCE7
 
 class AS5600_driver {
   - filter: LowPassFilter
+  - ensure_configuration(sample): esp_err_t
   + init(config, adc_handle, settings, is_motor): esp_err_t
   + prepare_settings(settings): esp_err_t
   + commit_settings(settings)
@@ -33,12 +34,19 @@ class Controller {
   + enable(): bool
   + disable()
   + trip(fault)
-  - estimate_speed(sample, previous, ready, speed, period): bool
+  - estimate_speed(sample, previous, ready, speed, period, cutoff): bool
+  - update_balance(now_us, requested_nm, limit_nm)
+  + restore_balance(calibration): bool
+  + get_balance_calibration(): BalanceCalibration
+  ' Corte de velocidade independente do filtro angular.
 }
 class MotorDriver {
   - identification: MotorIdentification
+  - alignment: MotorAlignment
   + init(settings): esp_err_t
   + apply_settings(settings)
+  + restore_alignment(stored): bool
+  + get_alignment(): MotorAlignment
   + calibrate(sample, now_us): bool
   + measure_rl(sample, now_us): bool
   + measure_kv(sample, now_us): bool
@@ -84,24 +92,116 @@ link --> NVSManager : SAVE após parada
 
 package "pendulum_bench (PC)" {
   class BenchWindow {
-    + build_motor_tab()
-    + build_motor_parameters()
-    + build_motor_dial()
-    + build_lqr_tab()
-    + send_motion()
-    + read_motion_command(): MotorCommand
+    + build()
+    + update()
     + send_request(action, settings, motor)
-    + adopt_motor_result()
     + apply_settings()
     + save_settings()
-    + update()
+  }
+  class BenchSession {
+    + start()
+    + close()
+    + poll(): BenchState
+    + choose_port(device)
+    + send_request(action, settings, motor)
+    + start_lqr_calibration()
+    + cancel_lqr_calibration()
+  }
+  class BenchState <<dataclass imutável>> {
+    + active_settings
+    + saved_settings
+    + pending_request
+    + request_outcome
+    + samples: tuple[SampleRecord]
+  }
+  class SampleRecord <<dataclass imutável>> {
+    + sample: TelemetrySample
+    + settings_generation
+    + active_settings
+    + control_status
+    + balance_status
   }
   class EncoderCalibration {
     + add(sample)
     + calculate()
   }
+  class LqrCalibration {
+    + update(event, now_s)
+    + cancel(reason, now_s, requested)
+  }
+  class TwinPanel {
+    + build()
+    + feed(record, now_s)
+    + update(now_s, state)
+  }
+  class TwinLive {
+    + feed(event): TwinFrame
+  }
+  class TwinReplay {
+    + play()
+    + pause()
+    + step(): TwinFrame
+    + advance(elapsed_s): TwinFrame
+    + seek_elapsed(elapsed_us): TwinFrame
+  }
+  class TwinView {
+    + build()
+    + update(frame)
+  }
+  class FrameSources <<dataclass imutável>> {
+    + angle
+    + speed
+    + torque_command
+    + torque_current
+    + torque_delivered
+    + current
+  }
+  class Recording <<dataclass imutável>> {
+    + events: tuple[RecordingEvent]
+    + telemetry
+    + controls
+    + balances
+    + settings
+  }
+  class PlantModel {
+    + from_mapping(mapping): PlantModel
+    + accelerations(angle_rad, rate_rad_s, wheel_speed_rad_s, torque_nm)
+    + matrix_a
+    + matrix_b
+  }
+  class ActuatorModel {
+    + from_settings(settings): ActuatorModel
+    + torque_from_current(current_a)
+    + limit_torque(torque_nm, wheel_speed_relative_rad_s)
+  }
+  rectangle "Thread de BenchSession\nBusca compartilhada (discovery.py), serial,\nCSV, comandos e heartbeat.\nCalibração e parada independem do desenho." as serial_worker
+  rectangle "Worker do gêmeo\nLeitura de registros e simulação.\nSem acesso à serial." as twin_worker
+  BenchWindow *-- BenchSession
   BenchWindow *-- EncoderCalibration
+  BenchWindow *-- TwinPanel
+  BenchSession --> BenchState : poll()
+  BenchState *-- SampleRecord
+  BenchSession ..> serial_worker : _run()
+  serial_worker ..> LqrCalibration
+  TwinPanel --> SampleRecord : contexto causal por amostra
+  TwinPanel *-- TwinLive
+  TwinPanel *-- TwinReplay
+  TwinPanel *-- TwinView
+  TwinPanel ..> Recording : load_recording()
+  TwinReplay --> Recording : eventos por time_us
+  TwinLive ..> FrameSources
+  TwinReplay ..> FrameSources
+  TwinPanel ..> twin_worker
+  TwinLive --> PlantModel
+  TwinReplay --> PlantModel
+  twin_worker ..> PlantModel
+  twin_worker ..> ActuatorModel
+  note bottom of PlantModel
+    model.py é compartilhado pelo LQR e pelo gêmeo.
+    twin.py contém simulate() e compare_trajectories().
+    recording.py lê registros (CSV/JSON/JSON.GZ) por time_us;\nnão envia comandos.
+  end note
 }
-BenchWindow <--> link : comandos, confirmações,\nângulos, estado, identificação\ne causa da falha
+serial_worker <--> link : comandos, confirmações,\nângulos, estado, identificação\ne causa da falha
 
 @enduml

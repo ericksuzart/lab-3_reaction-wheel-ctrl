@@ -24,3 +24,5 @@ MKS-DUALFOC/
 src/telemetry/generated/
 out/
 3d/
+
+measurements/

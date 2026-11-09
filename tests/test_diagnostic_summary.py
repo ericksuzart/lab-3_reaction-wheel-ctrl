@@ -1,12 +1,8 @@
 """Verifica a apresentação dos diagnósticos recebidos pela bancada."""
 
-from pathlib import Path
-import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from pendulum_bench import TelemetrySample
 from pendulum_bench.diagnostics import STAGES, diagnostic_summary, diagnostic_text, parse_encoder_status

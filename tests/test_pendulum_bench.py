@@ -3,7 +3,6 @@
 from dataclasses import replace
 import csv
 import io
-import math
 from queue import Queue
 import threading
 import unittest
@@ -11,8 +10,7 @@ import unittest
 import serial
 
 from pendulum_bench import CSV_COLUMNS, StreamStats
-from pendulum_bench.stream import read_serial
-from pendulum_bench.gui import curve_data
+from serial_fixtures import read_serial
 from serial_fixtures import parse_line, binary_sample, telemetry_frame
 
 
@@ -131,23 +129,6 @@ class SerialTests(unittest.TestCase):
         self.connection.close()
         error = self.pending.get(timeout=2)
         self.assertIsInstance(error, OSError)
-
-
-class PlotTests(unittest.TestCase):
-    def test_wrap_invalid_samples_and_repeated_timestamps(self):
-        first = parse_line(LINE)
-        points = [
-            replace(first, pendulum_angle_rad=6.2),
-            replace(first, sequence=2, time_us=12000),
-            replace(first, sequence=3, time_us=20000, pendulum_time_us=19500, pendulum_angle_rad=0.1),
-            replace(first, sequence=4, time_us=30000, pendulum_time_us=29500, pendulum_valid=False, pendulum_error=264),
-        ]
-        times, angles = curve_data(points, "pendulum")
-        self.assertEqual(angles[0], 6.2)
-        self.assertTrue(math.isnan(angles[1]))
-        self.assertEqual(angles[2], 0.1)
-        self.assertTrue(math.isnan(angles[3]))
-        self.assertEqual(len(times), 4)
 
 
 if __name__ == "__main__":

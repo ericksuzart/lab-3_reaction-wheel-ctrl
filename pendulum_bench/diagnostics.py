@@ -126,7 +126,7 @@ def diagnostic_text(result):
             description = "Ímã fraco; confira distância e alinhamento"
         elif status & 0x08:
             description = "Ímã forte demais; confira a distância"
-    expected = "REDUCED" if result.sensor == "MOTOR" else "FULL"
+    expected = "REDUCED"
     output = "OUT não usado na leitura I2C" if result.read_mode == "I2C" else "OUT não confirmado"
     if result.config_register >= 0:
         mode = {0: "FULL", 1: "REDUCED", 2: "PWM", 3: "reservado"}[(result.config_register >> 4) & 3]

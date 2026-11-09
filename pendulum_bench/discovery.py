@@ -7,7 +7,7 @@ import time
 
 from serial.tools import list_ports
 
-from . import TelemetrySample
+from .telemetry import TelemetrySample
 from .serial_io import open_serial, read_events
 from .protocol import DEFAULT_BAUD
 from .settings import SettingsReply
@@ -16,12 +16,24 @@ from .settings import SettingsReply
 PROBE_WINDOW_S = 4.5
 SCAN_RETRY_S = 4.0
 
+CONNECT = "connect"
+CHOOSE = "choose"
+RETRY = "retry"
+
 
 @dataclass(frozen=True)
 class PortResult:
     device: str
     description: str
     status: str
+
+
+def scan_decision(results):
+    """Classifica uma varredura: conectar à única placa, escolher entre várias ou repetir."""
+    compatible = tuple(result for result in results if result.status == "firmware")
+    if len(compatible) == 1:
+        return CONNECT, compatible
+    return (CHOOSE if compatible else RETRY), compatible
 
 
 def list_candidate_ports():

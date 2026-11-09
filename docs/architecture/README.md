@@ -1,279 +1,278 @@
 # Arquitetura do firmware
 
-Estão implementados a aquisição dos AS5600, os filtros, a configuração serial,
-a persistência NVS e a bancada `pendulum_bench`. `Controller`, `MotorDriver` e
-`control_task` estão planejados; os motores permanecem desabilitados.
+Aquisição, filtros, telemetria, estimador, LQR e FOC estão implementados.
+O motor começa desarmado. Os [ensaios de bancada](../motor_control.md#validação-disponível)
+registram o que foi medido; simulações não substituem esses ensaios.
 
-[PlantUML](diagrams/firmware.puml) · [SVG](rendered/firmware.svg)
-
-Para apresentações, use a visão resumida: [PNG](rendered/presentation.png) ·
-[SVG](rendered/presentation.svg) · [PlantUML](diagrams/presentation.puml).
-
-Verde indica módulos implementados; amarelo, pendentes de implementação.
-As tasks são retângulos ligados às classes que utilizam.
+[PlantUML](diagrams/firmware.puml) · [SVG](rendered/firmware.svg) ·
+[Visão resumida](rendered/presentation.svg)
 
 ![Classes e tasks](rendered/firmware.svg)
 
-## Classes e arquivos
+## Responsabilidades
 
-| Classe                    | Local                           | Responsabilidade                                                                                       |
-| ------------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `AS5600_driver`           | `src/encoders/`                 | Ler ADC/I2C, verificar OUT, tratar continuidade angular e aplicar o filtro analógico. Duas instâncias. |
-| `LowPassFilter`           | `src/filters/`                  | Calcular coeficientes e processar IIR/FIR. Um filtro ativo e um preparado por encoder.                 |
-| `NVSManager`              | `src/storage/`                  | Inicializar NVS e ler/gravar blobs; retornar o resultado do commit.                                    |
-| `SerialCommandParser`     | `src/telemetry/`                | Reunir bytes e validar comandos completos.                                                             |
-| `BenchWindow`             | `pendulum_bench/gui.py`         | Manter controles, histórico e gráficos Dear PyGui.                                                     |
-| `EncoderCalibration`      | `pendulum_bench/calibration.py` | Reunir pares ADC/I2C por posição e ajustar os extremos efetivos da tensão.                             |
-| `Controller` (planejado)  | —                               | Estimar o estado e calcular o torque LQR nos dois modos de leitura.                                    |
-| `MotorDriver` (planejado) | —                               | Configurar SimpleFOC e executar o FOC com corrente medida.                                             |
+| Classe | Arquivo ou pasta | Responsabilidade |
+| --- | --- | --- |
+| `AS5600_driver` | `src/encoders/` | Adquirir ADC/I2C, configurar o sensor e tratar calibração e continuidade angular. |
+| `LowPassFilter` | `src/filters/` | Preparar e aplicar filtros IIR/FIR. |
+| `Controller` | `src/control/` | Estimar o estado, calcular o LQR e ajustar a referência de equilíbrio. |
+| `MotorDriver` | `src/motor/` | Executar FOC, comandos manuais, alinhamento e identificação. |
+| `SerialCommandParser` | `src/telemetry/serial_commands.h` | Validar e reunir comandos completos. |
+| `NVSManager` | `src/storage/` | Ler e gravar registros na NVS. |
+| `BenchWindow` | `pendulum_bench/gui.py` | Exibir controles, estado, diagnósticos e gráficos. |
+| `BenchSession` | `pendulum_bench/session.py` | Manter a conexão, pedidos e estado confirmado, sem acessar widgets. |
+| `BenchState` | `pendulum_bench/session.py` | Entregar um instantâneo imutável da sessão e suas amostras. |
+| `EncoderCalibration` | `pendulum_bench/calibration.py` | Ajustar a curva ADC com pares ADC/I2C válidos. |
+| `LqrCalibration` | `pendulum_bench/lqr_calibration.py` | Identificar a dinâmica e validar ganhos pela thread serial. |
+| `PlantModel` / `ActuatorModel` | `pendulum_bench/model.py` | Reunir a dinâmica mecânica e o envelope elétrico usados no LQR e no gêmeo. |
+| `TwinLive` / `TwinReplay` | `pendulum_bench/twin.py` | Converter telemetria e registros em quadros do gêmeo com origem e qualidade explícitas. |
+| `Recording` / `load_recording()` | `pendulum_bench/recording.py` | Ler CSV/JSON/JSON.GZ e reconstruir eventos por `time_us`, sem abrir serial. |
+| `TwinView` | `pendulum_bench/twin_view.py` | Desenhar haste, roda, referência e limites, sem gerar comandos. |
+| `TwinPanel` | `pendulum_bench/twin_panel.py` | Coordenar modos, reprodução e tarefas offline do gêmeo. |
 
-`src/config/bench_settings.h` define os ajustes e suas faixas. `angle_sample.h`
-define as amostras; `angle_math.h` contém conversão, zero e sentido.
-`src/main.cpp` inicializa os recursos e contém as tasks. O CMake lista as fontes
-explicitamente; includes entre pastas usam o caminho do módulo.
+`src/main.cpp` inicializa os recursos e contém as tasks. Os ajustes de software
+ficam em `src/config/bench_settings.h`; o Kconfig contém somente hardware.
 
-## Tasks e transferência de dados
+## Tasks e dados compartilhados
 
-| Task                       | Núcleo / prioridade | Trabalho                                                                     |
-| -------------------------- | ------------------- | ---------------------------------------------------------------------------- |
-| `acquisition_task`         | 0 / 10              | Ler os encoders em seus períodos e aplicar ajustes confirmados.              |
-| `bench_link_task`          | 0 / 2               | Receber comandos, transmitir dados e atender leitura/salvamento dos ajustes. |
-| `control_task` (planejada) | 1 / 10              | Estimar estado, calcular LQR e executar FOC sem esperar pelos sensores.      |
+| Task | Núcleo / prioridade | Trabalho |
+| --- | --- | --- |
+| `acquisition_task` | 0 / 10 | Ler os encoders, aplicar filtros e confirmar ajustes. |
+| `control_task` | 1 / 10 | Executar FOC a cada 500 us, malhas manuais com novas amostras e LQR no período configurado. |
+| `bench_link_task` | 0 / 2 | Atender UART, transmitir dados e gravar ajustes e calibrações. |
 
-Um `esp_timer` notifica a aquisição a cada 1 ms. Os períodos iniciais são
-5 ms para o motor, 10 ms para a haste e 5 ms para a telemetria. Cada encoder
-mantém um prazo absoluto. Em atraso, conta os períodos perdidos e lê uma vez.
-Esses períodos são de bancada; a realimentação do FOC ainda exige medição.
+O núcleo 1 separa o FOC das esperas de I2C e ADC2. O PWM usa LEDC a 25 kHz;
+as correntes de fase usam ADC1. O controle não acessa I2C ou ADC2.
 
-As filas FreeRTOS têm um item:
+Um timer notifica a aquisição a cada 1 ms. Cada encoder mantém seu prazo;
+em atraso, conta os períodos perdidos e lê uma vez. Os períodos iniciais são
+5 ms no motor e 10 ms na haste. O controle recebe notificações a cada 500 us;
+a taxa do LQR é configurada separadamente, inicialmente em 5 ms.
 
-| Fila                | Conteúdo / uso                                                                                                                       |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `latest_samples`    | Última amostra de cada encoder, modo e sequência. A aquisição usa `xQueueOverwrite()`; consumidores copiam com `xQueuePeek(..., 0)`. |
-| `telemetry_frames`  | Quadro montado pela aquisição. Um quadro novo substitui o ainda não enviado.                                                         |
-| `settings_commands` | Conjunto solicitado pela telemetria para aplicação pela aquisição.                                                                   |
-| `settings_replies`  | Resultado e cópia do conjunto aplicado.                                                                                              |
+| Fila | Capacidade | Conteúdo |
+| --- | ---: | --- |
+| `latest_samples` | 1 | Últimas amostras dos dois encoders; publicação por `xQueueOverwrite()`. |
+| `telemetry_frames` | 1 | Último quadro de ângulos disponível para transmissão. |
+| `control_frames` | 1 | Estado, correntes, identificação e diagnóstico do controle. |
+| `settings_commands` | 1 | Ajustes enviados à aquisição. |
+| `acquisition_replies` | 1 | Confirmação da aquisição para o controle. |
+| `control_commands` | 4 | Ações enviadas pela bancada. |
+| `settings_replies` | 4 | Confirmações e pedidos de persistência enviados à serial. |
 
-Cada `AngleSample` contém ângulos antes/depois do filtro, timestamp, validade,
-erro, tensão e diagnóstico, além da referência I2C com timestamp, validade e erro próprios.
-Os encoders conservam timestamps próprios; tensão só existe no modo analógico.
-A bancada usa UART0 a 921600 baud. Somente `bench_link_task` acessa a UART,
-sem formatação de floats ou envio na aquisição. `uart_tx_chars()` copia apenas
-os bytes que cabem no FIFO; um envio parcial é retomado sem criar uma fila de
-quadros antigos. O timer existente de 1 ms notifica a bancada somente enquanto
-há bytes pendentes; não há polling ativo nem mudança no tick do FreeRTOS.
-A fila de um item preserva a leitura mais recente. Comandos
-são lidos sem espera; a espera por telemetria acorda quando há um novo quadro.
-Ajustes e diagnósticos são anunciados a cada segundo, mesmo sem ângulos.
+A aquisição publica após cada leitura, sem esperar o outro encoder.
+Timestamps individuais identificam amostras novas. O estimador aceita repetições
+sem derivar novamente; dados antigos, inválidos ou fora do prazo desarmam o motor.
+As filas de quatro itens permitem atender uma parada durante um pedido pendente.
 
-O esquema `proto/telemetry.bitproto` gera C otimizado em
-`src/telemetry/generated/`, sem runtime C. O PC usa `struct`, como no
-`robot_bench`, com testes de compatibilidade C ↔ Python. Cada mensagem usa
-COBS e CRC16-CCITT, com versão e tipo no cabeçalho. Há quatro tipos: telemetria,
-diagnóstico, ajustes e comandos. Na versão 4, um quadro de ângulos ocupa 118 bytes;
-seu transporte em 8N1 leva cerca de 1,28 ms. A 200 quadros/s são 23,6 kB/s,
-cerca de 25,6% da capacidade serial, além dos anúncios e comandos ocasionais.
-Logs do ESP-IDF ficam desativados após o boot para preservar os quadros.
-Os erros dos sensores continuam nos dados e diagnósticos.
-Os saltos de sequência indicam quadros ausentes, sem contar a redução normal da
-frequência de aquisição para a de transmissão.
+Somente `bench_link_task` acessa a UART0 a 921600 baud. Envios parciais continuam
+quando há espaço no FIFO, por notificação do timer de aquisição. A serial alterna
+ângulos e diagnósticos para evitar privação dos quadros de aquisição. Formatos,
+comandos e unidades estão no [manual do protocolo](../telemetry.md#protocolo-serial).
 
-Há no máximo um `SET` pendente; outro recebe `BUSY`. A aquisição prepara recursos
-e coeficientes dos dois drivers antes de alterar o conjunto ativo. Se a preparação
-falhar, cancela os recursos preparados. Ao aplicar, reinicia filtros e prazos,
-descarta o quadro antigo e lê ambos os sensores antes de confirmar.
-Uma leitura inválida não desfaz ajustes aplicados. `GET` e `SAVE` usam a cópia
-confirmada na telemetria; ela não acessa os drivers.
+A pilha da serial tem 8 KiB para quadros e gravação NVS; 4 KiB causaram estouro
+na placa. A aquisição usa 6 KiB, pois a versão com 4 KiB deixou apenas 448 bytes
+livres após aplicar ajustes. O diagnóstico informa a margem mínima de cada task.
 
-## Aquisição e filtros
+## Aquisição e estimador
 
 ```text
-ANALOG: OUT → ADC, sobreamostragem e calibração → radianos → LowPassFilter → ângulo
-        STATUS e ANGLE por I2C → validação do ímã → radianos → referência no gráfico
-I2C:    STATUS e ANGLE → detecção do ímã e avisos de campo → radianos → ângulo e referência
+ANALOG: OUT → ADC → calibração → filtro angular → estimador
+        STATUS/ANGLE por I2C → referência independente no gráfico
+I2C:    STATUS/ANGLE → estimador e gráfico
 ```
 
-O ADC2 é compartilhado pelos drivers. A calibração linear usa os dados de eFuse
-ou a referência de reserva de 1100 mV. Cada amostra reúne inicialmente oito
-conversões com média circular. Uma conversão saturada invalida a leitura.
-O I2C começa em 400 kHz, com timeout de 20 ms por transação. Uma falha pode
-atrasar o outro encoder; os contadores registram esse atraso. O timestamp marca
-o meio da operação, não a conversão interna do AS5600.
+Os dois modos usam o mesmo `Controller`. A referência I2C não substitui o ADC
+no modo analógico. O driver força PM=NOM e watchdog desligado nos dois sensores.
+No analógico, confirma OUT em REDUCED (10–90% VCC) nos dois encoders, o que
+mantém a saída em 330..2970 mV e evita a saturação do ADC perto de 3,1 V; no
+I2C, preserva OUT e confere a configuração a cada 100 ms. Uma escrita descarta a
+primeira amostra para aguardar estabilização. Ímã ausente invalida o I2C; campo
+fraco ou forte gera aviso.
 
-STATUS e ANGLE são lidos em uma transação sequencial de cinco bytes, iniciada
-em 0x0B, conforme o [mapa de registradores e a leitura sequencial do AS5600](https://www.mouser.com/pdfdocs/AMS_AS5600_Datasheet_EN.PDF).
-No modo analógico, essa leitura ocorre após o ADC, sem outra task.
-Seu erro não invalida o ADC nem reinicia o filtro analógico. O modo I2C
-reutiliza a leitura principal como referência. As duas recebem o mesmo zero e sentido.
-MD=0 invalida o ângulo I2C. Com MD=1, ML/MH indicam campo fraco/forte e geram
-aviso, mantendo ANGLE disponível. STATUS acompanha cada amostra na serial e no CSV.
+Cada amostra ADC exige a quantidade configurada de conversões válidas e permite
+até duas tentativas extras para rejeitar picos. Falhas persistentes invalidam
+a amostra. O driver desfaz 0/2π antes de filtrar e retorna o ângulo em `[0, 2π)`.
+Timestamp não crescente ou lacuna maior que 1,5 período reinicia o histórico.
 
-Antes de aceitar uma amostra, o driver verifica `OUTS` em `CONF_L`: motor em
-REDUCED, haste em FULL. Corrige somente os bits 5:4, confirma a escrita e descarta
-a primeira amostra para estabilização. Por isso, OUT e I2C precisam estar ligados
-mesmo na aquisição analógica. A OTP e a faixa angular permanecem intactas.
-Os 180° de movimento da haste devem ficar mecanicamente longe dos extremos de OUT.
+`LowPassFilter` oferece IIR Butterworth de ordens 1–3 e FIR Hamming de ordens
+2–64. Tipo e ordem são comuns; cortes e períodos são próprios dos encoders.
+Os coeficientes são preparados ao aplicar ajustes, sem alocação durante a leitura.
+Os cortes iniciais são 20 Hz no motor e 10 Hz na haste. A escolha depende do
+ruído, do atraso e do período de aquisição; consulte o [manual dos filtros](../telemetry.md#filtros).
 
-`LowPassFilter` recebe escalares, sem acessar hardware ou interpretar ângulos.
-O driver desfaz a passagem por 0/2π antes de filtrar e retorna o resultado a
-`[0, 2π)`. Zero e sentido são aplicados nos dois modos; o I2C usa leitura direta.
+O estado do LQR contém ângulo da haste, velocidade da haste e velocidade da roda
+relativa à haste. Diferenças circulares e timestamps próprios produzem as
+velocidades. Passa-baixas de primeira ordem usam os cortes de velocidade e o
+intervalo real. Esses cortes são independentes dos filtros angulares.
 
-- **IIR Butterworth:** ordens 1–3, transformação bilinear com prewarping. Ordem 3
-  combina seções de primeira e segunda ordem.
-- **FIR Hamming:** ordens 2–64, sinc janelada e ajuste para atingir o corte de meia
-  potência (−3,0103 dB). Ordem é número de coeficientes menos um; uma ordem
-  insuficiente é rejeitada.
+A correção de recuperação do I2C é aplicada pelo CMake ao fonte usado no build.
+Reinicia e mascara interrupções antes de reconectar os pinos e evita que um erro
+persistente na ISR impeça a task de concluir a recuperação. O SDK instalado
+não é alterado. Os testes reproduzem a falha e exercitam a versão corrigida.
 
-Tipo e ordem são comuns. `motor_filter_cutoff_hz` e
-`pendulum_filter_cutoff_hz` são independentes; cada filtro usa seu próprio período.
-O corte deve ficar abaixo de Nyquist. Coeficientes são preparados ao configurar;
-o processamento de amostras não faz projeto nem alocação dinâmica.
+## Acionamento e calibração
 
-O primeiro ponto preenche os estados do filtro. A continuidade exige menos de
-meia volta entre amostras e durante a sobreamostragem. Falha, timestamp não
-crescente ou intervalo maior que 1,5 período reinicia o histórico.
-O FIR tem atraso de `ordem * período / 2`; o atraso IIR depende da frequência.
-Igualar os cortes não iguala a atenuação ou o atraso.
+O LQR calcula `torque_nm = −Kx`, limitado pelo teto aplicado e por `Kt * Imax`.
+`MotorDriver` converte torque em corrente q e controla corrente d em zero.
+Os PIs usam saturação vetorial e suspendem a integração na saturação. A tensão q
+inclui a queda resistiva `R * Iq_alvo`. A conversão de corrente usa 500 mV/A e
+as polaridades medidas na V3.2 Plus da bancada.
 
-## Ajustes e NVS
+A comutação usa o ângulo bruto da fonte ativa, extrapolado entre leituras.
+Polos, R/L e KV usam a mesma fonte; o filtro angular não entra na identificação.
+O alinhamento mede posições médias em patamares após a ida e a volta do rotor.
+Antes de liberar EN, o driver confirma os duties neutros. As correntes são
+medidas mesmo parado; a proteção de corrente antecede a validação do encoder.
 
-O Kconfig mantém hardware. `BenchSettings` reúne modo, períodos, I2C, filtros,
-ADC, calibração, zero, sentido, telemetria e tensão informada da fonte do motor.
-As entradas são feitas pelo `pendulum_bench`; o firmware valida o conjunto.
-**Aplicar alterações** muda a execução. **Salvar na placa** persiste o conjunto.
+`ARM` energiza a ponte com alvo zero. `ENABLE` ativa o controle (malha LQR). Torque, velocidade
+e posição manuais são exclusivos do LQR e avançam com novas amostras aceitas.
+Posição multivoltas gera velocidade limitada; o PI de velocidade gera torque.
+O [manual do motor](../motor_control.md) reúne limites, ensaios e diagnóstico.
 
-`app_main()` lê `pendulum/settings_v6` antes de inicializar os drivers. Depois,
-somente a telemetria usa `NVSManager`. O salvamento é síncrono e responde `OK`
-após `nvs_commit()`. Erros chegam à bancada; o gerenciador não apaga a NVS.
-Sem registro válido, usa os valores iniciais. A v6 mantém o tamanho de 88 bytes,
-com mínimos/máximos de tensão assinados. A migração v5 preserva os cortes independentes;
-v4/v3/v2 preservam calibração e copiam o corte antigo para os dois sensores.
-Somente `SAVE` grava v6. A v1, que podia conter calibração do motor em FULL, não é reutilizada.
-Faixas, unidades e compatibilidade estão no [protocolo](../telemetry.md#configuração).
+`LqrCalibration` executa na thread serial existente. Identifica a roda no apoio
+e a haste em uma soltura com pulsos. Calcula ganhos discretos; no analógico,
+avalia nove combinações de pesos com ruído, filtros e limites do motor.
+O cálculo avança entre mensagens, com a ponte desligada. Dois posicionamentos
+manuais continuam necessários: a partida automática do batente não está implementada.
 
-`EncoderCalibration` roda no PC durante a coleta solicitada na GUI. Usa pares
-ADC/I2C válidos, faz médias por setores de 10° e calcula ganho e offset por
-regressão linear. Desfaz zero/sentido e compensa a diferença de timestamps para
-movimentos lentos. Exige cobertura angular antes de extrapolar os extremos da
-volta completa. `BenchWindow` envia `SET`, aguarda confirmação e então envia
-`SAVE`; apresenta sucesso após o commit confirmado. Falha, cancelamento ou
-reinício encerram a sessão. A aquisição e suas tasks não ganham processamento extra.
+**Calibrar e salvar LQR** autoriza validar por 25 s e gravar após confirmar
+EN/PWM desligados. Antes da gravação, falha ou cancelamento desarmam e restauram
+os ajustes anteriores. Uma gravação sem confirmação conserva o conjunto validado
+e informa a incerteza. A operação normal do LQR não tem limite de duração.
 
-## Escolha inicial dos cortes
+## Ajustes e persistência
 
-Para o motor gimbal 2805 de 140 kV, a estimativa sem carga é
-`rpm ≈ 140 * tensão_v`. Carga e perdas reduzem essa rotação. A interpretação de
-kV segue a [constante de velocidade da maxon](https://support.maxongroup.com/hc/en-us/articles/360013761160-Motor-data-and-simulation).
-A ficha do fabricante deste exemplar, com RPM máximo e tensão admissível,
-ainda precisa ser confirmada.
+`SET` desarma, prepara os dois encoders e confirma os ajustes após publicar novas
+amostras e atualizar o controle. Há um `SET` pendente por vez. `SAVE` também
+desarma e confirma sucesso somente após gravar a NVS. No boot, só o registro
+atual é lido; sem registro válido, valem os valores iniciais. Registros de
+versões anteriores são ignorados, sem migração entre layouts.
 
-| Fonte | RPM estimado sem carga | Voltas por segundo | Corte inicial de velocidade |
-| ----- | ---------------------- | ------------------ | --------------------------- |
-| 12 V  | 1680                   | 28 Hz              | 140 Hz                      |
-| 24 V  | 3360                   | 56 Hz              | 280 Hz                      |
+`settings_v11` guarda aquisição, ganhos, limites e compensação. `motor_align_v1`
+guarda polos, sentido e zero elétrico. Assinaturas dos pinos e da referência do
+encoder rejeitam alinhamentos incompatíveis. O boot restaura a referência com
+EN baixo e mede novamente os offsets antes de permitir armar. O alinhamento é
+gravado automaticamente ao concluir a identificação (SET do conjunto ativo +
+SAVE); os demais ajustes exigem SAVE explícito.
 
-A última coluna usa `corte ≈ 5 * rpm / 60`, orientação inicial do
-[SimpleFOC para velocidade](https://docs.simplefoc.com/tuning_velocity_loop).
-A extrapolação a 24 V não confirma a tensão admissível do motor.
-Esse cálculo não define o filtro angular: após desfazer voltas, rotação constante
-é uma rampa. O atraso angular precisa ser avaliado antes da comutação FOC.
+O equilíbrio adaptativo integra a velocidade absoluta da roda e ajusta uma
+referência separada do zero geométrico. Saturação, movimento rápido ou afastamento
+do centro suspendem o ajuste; taxa e deslocamento são limitados. A validação usa
+janelas de pelo menos 60 s ou três tempos de compensação, verificando média e
+RMS da roda e deriva da referência.
 
-A haste começa em **10 Hz, IIR de primeira ordem**. Com massa concentrada a
-150 mm do pivô, `sqrt(9,81 / 0,15) / (2π) ≈ 1,29 Hz` estima pequenas oscilações
-na posição pendente. O [pêndulo físico](https://openstax.org/books/university-physics-volume-1/pages/15-4-pendulums)
-usa `sqrt(m*g*d/J_p) / (2π)`. A vertical superior é instável; esse cálculo não
-define a banda do LQR. O ensaio deve verificar ruído e atraso nas correções.
+A referência validada tem versão e assinatura da calibração angular. ADC e I2C
+possuem registros separados. Ao parar, o controle solicita salvar apenas essa
+referência; a serial grava com a ponte desligada e devolve o resultado por atomics.
+Novos acionamentos aguardam a conclusão. Os demais ajustes da sessão permanecem
+temporários. O uso está no [manual do equilíbrio](../motor_control.md#equilíbrio-adaptativo-em-tempo-real).
 
-O filtro angular começa em **20 Hz no motor e 10 Hz na haste**. Com aquisição
-de 200/100 Hz, Nyquist limita os cortes a menos de 100/50 Hz. Cortes de
-140/280 Hz exigem aquisição mais rápida; a 1 kHz cabem matematicamente, mas
-latência e período efetivos precisam ser medidos. Alterar a tensão informada
-não recalcula os cortes nem muda a aquisição.
+## Proteções e interface
 
-## Controle planejado
+Amostras inválidas, antigas, fora de sincronia, atrasos de controle, limites de
+movimento e perda de heartbeat desarmam o motor. A primeira causa da parada é
+conservada durante a queda. Não há rearme automático; `DISABLE` interrompe também
+os ensaios. Habilitação e comandos manuais não são persistidos.
 
-Um único `Controller` atenderá ADC e I2C. O estado será
-`[pendulum_angle_rad, pendulum_speed_rad_s, wheel_speed_rad_s]`, com zero da haste
-na vertical superior e velocidade do volante relativa à haste. O estimador
-atualizará cada histórico somente com amostras novas, usando diferenças de
-ângulo e tempo com tratamento da passagem entre voltas.
+`BenchSession` é a única dona da conexão, do CSV, do heartbeat e dos pedidos.
+Sua thread recebe dados e atende a parada e o cancelamento sem esperar pelo
+desenho. `poll()` reduz os eventos em ordem e entrega `BenchState`; a janela
+mantém apenas o formulário, os históricos e os estados de apresentação.
+`active_settings` vem da confirmação serial; `saved_settings` só é conhecido
+após confirmar uma gravação. Um `GET` não comprova persistência.
 
-`calculate_torque()` calculará `torque_nm = -lqr_gains · state`.
-`MotorDriver::set_torque()` aplicará limites e converterá
-`current_target_a = torque_nm / torque_constant` (N.m/A).
-SimpleFOC usará `MotionControlType::torque` e `TorqueControlType::foc_current`.
-`motor_supply_mv` configurará `voltage_power_supply`; o campo informa a fonte
-conectada à MKS (12–24 V), sem medi-la ou regulá-la.
+Cada `SampleRecord` conserva o timestamp de aquisição, a geração dos ajustes
+e o controle e equilíbrio que já haviam chegado naquele ponto. O gêmeo usa
+esse contexto por amostra, sem antecipar o último controle de um lote.
+Alterar os ajustes cria outra geração; salvar o mesmo conjunto não a altera.
+A fila de amostras é limitada e conta descartes da apresentação. O CSV recebe
+os quadros antes dessa fila e não perde dados por lentidão do desenho.
 
-`getSensorAngle()` copia a última amostra válida do motor pela fila para
-`foc_sample`. A aquisição usa `last_sample`, filtro e modo; o controle usará
-`foc_sample` e os objetos SimpleFOC. O método exigido pela biblioteca não fará
-ADC/I2C. A integração como `Sensor` será feita com `MotorDriver`.
+`run_gui()` supervisiona o processo gráfico para permitir Ctrl+C durante
+bloqueios de X11/OpenGL. Pausa e zoom afetam a apresentação. O fechamento normal
+pede `DISABLE` pela thread antes de fechar a conexão; sem resposta, a bancada
+não declara que a ponte desligou. A proteção de perda de heartbeat continua
+pertencendo ao firmware.
 
-O controle verificará validade, idade e diferença entre timestamps. Ausência,
-falha ou amostras antigas desabilitarão o motor. O FOC seguirá seu período sem
-esperar pelos sensores. A telemetria passará a receber uma fila do controle.
-Pedidos de ajuste passarão por `Controller::apply_settings()`, que desabilitará
-o motor, aguardará aplicação e reiniciará a estimação. A habilitação exigirá
-amostras suficientes para calcular as velocidades.
+A política de descoberta é única: `discovery.scan_decision()` classifica a
+varredura (conectar à única placa, escolher entre várias ou repetir);
+`__main__.discover_port` (terminal) e `BenchSession._resolve_port` (GUI)
+mantêm apenas o laço e a interação. O evento de parada chega a `scan_ports()`
+e `probe_port()`.
 
-O modelo segue o [artigo](../belascuen2018.pdf) e o
-[exemplo SimpleFOC](https://github.com/simplefoc/Arduino-FOC-reaction-wheel-inverted-pendulum).
-Os ganhos devem usar entrada de torque; o exemplo usa tensão.
+`settings_view.py` concentra unidades e conversão do formulário; `plot_data.py`
+monta as curvas escolhidas pela apresentação, centra o ângulo da haste em zero e
+deriva a velocidade da roda. Esses módulos não acessam serial.
+`telemetry.py` define amostras e decodifica a telemetria; `__init__.py` apenas
+reexporta os tipos e a sessão pública, sem imports tardios.
 
-## pendulum_bench
+`EncoderCalibration` calcula a curva ADC em 32 faixas com pares ADC/I2C válidos.
+O refinamento local atualiza somente os nós observados perto do centro.
+`calibrate_stops()` calcula o centro do percurso manual, trata 0/2π e exige
+permanência nos extremos. O resultado vai ao formulário; aplicar e salvar são
+explícitos. Procedimentos estão no [manual da bancada](../telemetry.md).
 
-`BenchWindow` tem abas Monitor, Encoders e Diagnóstico. Uma thread procura a
-placa, mantém a serial, grava CSV e envia comandos. Amostras chegam à GUI por
-uma fila limitada a 256 itens; busca e confirmações usam outra fila, e comandos
-usam uma fila de um item. Só a thread serial acessa a conexão.
+## Modelo e gêmeo digital
 
-`run_gui()` supervisiona um processo filho com a janela e a thread serial.
-Essa separação permite atender Ctrl+C durante chamadas nativas bloqueadas de
-X11/OpenGL. A verificação inicial do display tem limite de 3 s.
-O Devcontainer compartilha o socket X11 e o IPC com o host.
+`PlantModel` reúne inércias, torque gravitacional, amortecimento da roda e sentido
+do conjunto. Deriva as matrizes do LQR e a dinâmica não linear da simulação.
+O estado usa ângulo e velocidade da haste e velocidade da roda relativa à haste;
+a velocidade absoluta inclui o movimento da haste com o sentido identificado.
+`ActuatorModel` limita o torque pela corrente, tensão disponível, resistência e
+força contraeletromotriz. O torque estimado é `sensor_direction * Kt * Iq`: o
+sentido da montagem é inferido do par `target_current_ma`/`torque_unm` do
+controle (o firmware calcula `target_current = sensor_direction * torque / Kt`
+em `MotorDriver::set_torque`). Sem essa correção o sinal de `Kt * Iq` fica
+invertido em relação ao torque comandado. A corrente q é medida; o torque
+mecânico entregue continua não medido.
 
-Os gráficos podem atualizar até 60 vezes/s e guardam até 60000 quadros
-(300 s no intervalo mínimo de 5 ms). Somente o trecho visível é enviado ao
-Dear PyGui. Azul indica o ângulo após o filtro; laranja, antes. Ambos usam o
-mesmo timestamp. Verde mostra a referência I2C, com timestamp próprio.
-No modo I2C as três curvas coincidem, pois não há filtro de software.
-Os toggles acima de cada gráfico controlam as curvas daquele encoder. Ocultar
-uma curva não interrompe sua aquisição ou CSV; o histórico permite reativá-la.
-Só curvas habilitadas são preparadas para desenho e cálculo da escala automática.
-O eixo Y do motor se ajusta às curvas habilitadas no trecho visível, com margem.
-Os eixos Y têm opções independentes de ajuste automático; a haste começa em modo manual.
-Zoom manual desativa o ajuste automático do gráfico utilizado. A pausa congela curvas e escala.
-Pausa, zoom e escala afetam a visualização; recepção e CSV continuam. Comandos incluem versão
-e identificador, e a GUI espera confirmação do mesmo pedido. Diagnósticos usam
-o resultado da aquisição, sem novas transações I2C, e não entram no CSV.
-O [manual da bancada](../telemetry.md) descreve uso e formatos.
+O sentido converte os eixos dos encoders. O termo de amortecimento da velocidade
+relativa é sempre dissipativo; não troca de sinal com `direction`. A leitura
+rejeita modelos legados cujas matrizes injetem energia pelo amortecimento.
+Registros JSON com recuo do relógio também são rejeitados antes de ordenar:
+suas séries não permitem determinar a ordem comum entre partidas.
 
-## Hardware e validação
+`TwinLive` usa a aquisição; `TwinReplay` usa os timestamps dos registros,
+independentemente da velocidade de reprodução. `simulate()` não possui acesso à
+sessão ou à serial; a integração é Euler explícito com dt = período/10. O limite
+LQR da simulação é comparado no ângulo de aquisição (θ + deslocamento de
+equilíbrio), como a proteção angular do firmware; o torque entregue pelo envelope
+aparece na legenda. `compare_trajectories()` compara nos tempos medidos com
+retenção do último valor simulado, sem interpolar métricas. Falhas, dados antigos,
+lacunas e reinícios são identificados e separam segmentos. A comparação reaplica
+o torque comandado em malha aberta: como a planta invertida é instável, o erro
+cresce exponencialmente e o horizonte é parametrizável (padrão 0,5 s; 0,1–10 s).
+A interface informa a cobertura da comparação (amostras comparadas, inválidas,
+antigas, fora da simulação, lacunas, reinícios e segmentos), a origem da
+trajetória comparada (medida na telemetria ou estimada quando o registro só tem
+quadros de controle) e que a proteção angular do LQR não é aplicada; a curva de
+erro é interrompida entre segmentos.
 
-O [pinout da MKS](../../components/mks_dual_foc_v32/README.md) usa OUT13/15,
-SDA19/SCL18 para haste e SDA23/SCL5 para motor. Os AS5600 têm endereço `0x36`
-em barramentos separados. ADC2 exige Wi-Fi desativado e não oferece DMA no ESP32.
-GPIO0 é reservado para boot/gravação; Kconfig, CMake e driver rejeitam seu uso.
-A net `I_0` da placa corresponde a GPIO15.
+`TwinView` espelha o eixo horizontal (x = pivô − raio·sin) para coincidir com a
+montagem física e expõe os pontos desenhados (`wheel_point`,
+`reference_endpoint`, `stop_endpoints`, `limit_endpoints`, `marker_endpoint`) e
+`rotation_screen_sign` (atributos usados pelos testes); ela não gera comandos. O
+ponteiro da roda é a posição relativa do encoder e a seta vem de ω_roda relativa;
+sem modelo, `direction +1` é apenas hipótese de desenho.
 
-No Devcontainer:
+`TwinView` expõe `status_interval_s` (0,25 s), `status_updates` e
+`reset_text()`; `update(..., now_s=...)` desenha sempre e só reescreve
+`status_tag` quando o intervalo passou e o texto mudou. O `TwinPanel` passa
+`now_s` e chama `reset_text()` ao limpar o desenho; as caixas de texto têm
+altura fixa.
 
-```sh
-python3 scripts/test/render_architecture.py --check
-python3 scripts/test/render_architecture.py --format svg
-```
+Atrito do pivô e de Coulomb não estão identificados. O envelope elétrico é
+estático: não integra corrente nem transitórios L/R. Não há modelo elástico de
+impacto; batentes conhecidos encerram a trajetória com parada inelástica.
+Batentes físicos, referência de equilíbrio e proteção angular do LQR são dados
+distintos. O JSON do modelo aceita `direction`, inércias, `wheel_damping_nm_s`,
+`gravity_torque_nm` (ou A/B), `equilibrium_offset_deg` e o zero geométrico em
+`geometric_zero_saved_mdeg`, `geometric_zero_mdeg` ou `pendulum_zero_mdeg`
+(o produtor LQR grava `geometric_zero_mdeg`). Sem `equilibrium_offset_deg`,
+assume-se 0 como hipótese declarada, limitada a ±12°. Quando o zero do modelo é
+conhecido, a comparação recusa registro com zero diferente. Animação e comparação
+de trajetórias não validam levantamento nem estabilização do conjunto real.
 
-Use `--format png` para gerar PNG. O script verifica as ferramentas e a sintaxe
-antes de renderizar.
-Os testes e suas limitações estão no [manual](../telemetry.md#validação).
-
-Referência dos filtros: Dogan Ibrahim, *Practical Audio DSP Projects With the
-ESP32*, capítulos 9–11 e 13: FIR nas pp. 160 e 163–164, Butterworth e transformação
-bilinear nas pp. 182–183, cascata na p. 194 e biquads nas pp. 235–236.
-
-Referências de implementação: [FreeRTOS](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32/api-reference/system/freertos_idf.html),
-[ESP Timer](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32/api-reference/system/esp_timer.html),
-[ADC](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32/api-reference/peripherals/adc_oneshot.html),
-[calibração ADC](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32/api-reference/peripherals/adc_calibration.html)
-e [laço FOC](https://github.com/simplefoc/Arduino-FOC/blob/master/src/common/base_classes/FOCMotor.cpp).
+O [pinout](../../components/mks_dual_foc_v32/README.md) define os AS5600 em
+barramentos separados, ambos em `0x36`. ADC2 exige Wi-Fi desativado.
+**GPIO0 é reservado para boot e gravação.**

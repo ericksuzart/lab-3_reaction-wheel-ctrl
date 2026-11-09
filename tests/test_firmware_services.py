@@ -28,7 +28,7 @@ class FirmwareServicesTests(unittest.TestCase):
                        if line.startswith("static constexpr const char * settings_key"))
             loader = main[main.index("static BenchSettings load_settings()"):main.index("static void acquisition_tick")]
             (root / "settings_loader.h").write_text(
-                '#define ESP_LOGW(...) ((void)0)\n#define ESP_LOGI(...) ((void)0)\n'
+                '#define ESP_LOGW(...) ((void)0)\n'
                 'static NVSManager nvs_manager("pendulum");\n' + key + '\n' + loader,
                 encoding="utf-8",
             )

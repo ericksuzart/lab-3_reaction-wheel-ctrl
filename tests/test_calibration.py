@@ -5,7 +5,7 @@ import math
 import unittest
 
 from pendulum_bench.calibration import EncoderCalibration
-from pendulum_bench.settings import BenchSettings
+from pendulum_bench.settings import BenchSettings, validate_settings
 from serial_fixtures import calibration_samples
 
 
@@ -21,6 +21,20 @@ class CalibrationTests(unittest.TestCase):
         self.assertAlmostEqual(maximum, 3350, delta=3)
         self.assertGreater(max(calibration.correction_mv), 30)
         self.assertLess(residual, 0.003)
+
+    def test_reduced_output_range_recovers_the_curve_over_one_turn(self):
+        # A haste e o motor usam OUT REDUCED (10–90% VCC); a calibração
+        # continua estimando os extremos efetivos em 330..2970 mV.
+        settings = BenchSettings()
+        calibration = EncoderCalibration("motor", settings)
+        for sample in calibration_samples("motor", settings, minimum_mv=330, maximum_mv=2970,
+                                          sweep_deg=360):
+            calibration.add(sample)
+        minimum, maximum, residual = calibration.calculate()
+        self.assertAlmostEqual(minimum, 330, delta=3)
+        self.assertAlmostEqual(maximum, 2970, delta=3)
+        self.assertLess(residual, 0.003)
+        validate_settings(replace(settings, motor_adc_correction_mv=calibration.correction_mv))
 
     def test_half_turn_cannot_calibrate_motor_curve(self):
         calibration = EncoderCalibration("motor", BenchSettings())

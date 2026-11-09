@@ -9,7 +9,7 @@ import unittest
 import serial
 
 from pendulum_bench.diagnostics import diagnostic_summary, diagnostic_text, magnet_warning
-from pendulum_bench.stream import read_serial
+from serial_fixtures import read_serial
 from serial_fixtures import parse_diagnostic, diagnostic_frame
 
 
@@ -35,7 +35,7 @@ class DiagnosticTests(unittest.TestCase):
                 stage, error = ("OK", 0) if status & 0x20 else ("MAGNET", 264)
                 result = parse_diagnostic(f"D,1,PENDULUM,10000,I2C,{stage},{error},0,{status}")
                 self.assertIn(message.lower(), diagnostic_text(result).lower())
-                self.assertIn("OUT FULL", diagnostic_text(result))
+                self.assertIn("OUT FULL (esperado REDUCED)", diagnostic_text(result))
                 if error == 0:
                     self.assertIn("aviso", diagnostic_text(result))
                     self.assertIn("aviso", diagnostic_summary(result))
@@ -54,7 +54,9 @@ class DiagnosticTests(unittest.TestCase):
         self.assertIn("Falha ao configurar", text)
         self.assertIn("OUT FULL (esperado REDUCED)", text)
         result = parse_diagnostic("D,1,MOTOR,10000,ANALOG,OK,0,223,-1")
-        self.assertIn("OUT REDUCED", diagnostic_text(result))
+        self.assertIn("OUT REDUCED (esperado REDUCED)", diagnostic_text(result))
+        result = parse_diagnostic("D,1,PENDULUM,10000,ANALOG,OK,0,16,-1")
+        self.assertIn("OUT REDUCED (esperado REDUCED)", diagnostic_text(result))
         result = parse_diagnostic("D,1,MOTOR,10000,I2C,OK,0,16,103")
         self.assertIn("Aquisição válida", diagnostic_text(result))
         self.assertIn("STATUS=0x67", diagnostic_text(result))

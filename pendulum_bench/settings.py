@@ -24,8 +24,8 @@ class BenchSettings:
     motor_max_mv: int = 2970
     motor_zero_mdeg: int = 0
     motor_reverse: int = 0
-    pendulum_min_mv: int = 0
-    pendulum_max_mv: int = 3300
+    pendulum_min_mv: int = 330
+    pendulum_max_mv: int = 2970
     pendulum_zero_mdeg: int = 0
     pendulum_reverse: int = 0
     telemetry_enabled: int = 1

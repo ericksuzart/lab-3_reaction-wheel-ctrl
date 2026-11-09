@@ -39,7 +39,7 @@ static TaskHandle_t bench_task_handle = nullptr;
 static TaskHandle_t control_task_handle = nullptr;
 static TaskHandle_t acquisition_task_handle = nullptr;
 static std::atomic<bool> bench_tx_pending{false};
-static constexpr const char * settings_key = "settings_v10";
+static constexpr const char * settings_key = "settings_v11";
 static constexpr const char * alignment_key = "motor_align_v1";
 static const char * balance_key(ReadMode mode)
 {
@@ -76,49 +76,11 @@ static BenchSettings load_settings()
     if (error == ESP_OK && size == sizeof(stored) && valid_settings(stored))
         return stored;
 
-    if (error == ESP_ERR_NVS_NOT_FOUND)
-    {
-        const struct
-        {
-            const char * key;
-            size_t length;
-        } legacy_records[] = {{"settings_v9", offsetof(BenchSettings, balance_adaptation_enabled)},
-                              {"settings_v8", offsetof(BenchSettings, motor_rate_cutoff_hz)},
-                              {"settings_v7", offsetof(BenchSettings, motor_adc_correction_mv)},
-                              {"settings_v6", offsetof(BenchSettings, control_period_us)},
-                              {"settings_v5", offsetof(BenchSettings, control_period_us)},
-                              {"settings_v4", offsetof(BenchSettings, pendulum_filter_cutoff_hz)},
-                              {"settings_v3", offsetof(BenchSettings, motor_supply_mv)},
-                              {"settings_v2", offsetof(BenchSettings, filter_type)}};
-
-        for (const auto & record : legacy_records)
-        {
-            stored = {};
-            size = record.length;
-            const esp_err_t legacy_error = nvs_manager.load_blob(record.key, &stored, size);
-
-            // Até v4 o corte era compartilhado. A v5 já conserva os dois cortes.
-            if (record.length <= offsetof(BenchSettings, pendulum_filter_cutoff_hz))
-                stored.pendulum_filter_cutoff_hz = stored.motor_filter_cutoff_hz;
-            // Conservar a resposta anterior até o usuário aplicar novos cortes.
-            if (record.length <= offsetof(BenchSettings, motor_rate_cutoff_hz))
-            {
-                stored.motor_rate_cutoff_hz = stored.motor_filter_cutoff_hz;
-                stored.pendulum_rate_cutoff_hz = stored.pendulum_filter_cutoff_hz;
-            }
-
-            if (legacy_error == ESP_OK && size == record.length && valid_settings(stored))
-            {
-                ESP_LOGI("MAIN",
-                         "Ajustes %s carregados; SAVE grava a v10",
-                         record.key);
-                return stored;
-            }
-
-            if (legacy_error != ESP_ERR_NVS_NOT_FOUND)
-                break;
-        }
-    }
+    if (error != ESP_ERR_NVS_NOT_FOUND)
+        ESP_LOGW("MAIN",
+                 "Registro %s inválido ou incompatível (%s); usando valores iniciais",
+                 settings_key,
+                 esp_err_to_name(error));
 
     return settings;
 }

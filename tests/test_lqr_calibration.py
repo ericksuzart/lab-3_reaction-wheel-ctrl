@@ -3,22 +3,20 @@
 from dataclasses import replace
 from collections import deque
 import math
-from pathlib import Path
-import sys
 import unittest
 from queue import Queue
 import threading
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-
 from pendulum_bench.lqr import design_settings, identify_pendulum, identify_wheel
 from pendulum_bench import TelemetrySample
 from pendulum_bench.control import ControlStatus, MotorDiagnostic, MotorDriveDiagnostic, MotorResult
-from pendulum_bench.lqr_calibration import CANCEL_LQR_CALIBRATION, START_LQR_CALIBRATION, LqrCalibration, position_motion
+from pendulum_bench.lqr_calibration import (
+    CANCEL_LQR_CALIBRATION, START_LQR_CALIBRATION, LqrCalibration, position_motion,
+)
 from pendulum_bench.protocol import COMMAND, MOTOR_COMMAND, SET_COMMAND, FrameDecoder
 from pendulum_bench.settings import ACTIONS, BenchSettings, SettingsReply, settings_from_values
-from pendulum_bench.stream import read_serial
+from serial_fixtures import read_serial
 
 
 WHEEL_INERTIA = .0008566368514
@@ -621,8 +619,8 @@ class SerialWorkerTests(unittest.TestCase):
                     stop_flag.set()
                     break
 
-        with patch("pendulum_bench.stream.read_events", events), \
-                patch("pendulum_bench.stream.time.monotonic", side_effect=lambda: board.t):
+        with patch("pendulum_bench.session.read_events", events), \
+                patch("pendulum_bench.session.time.monotonic", side_effect=lambda: board.t):
             read_serial(board, pending, stop, commands=commands, messages=messages)
         notices = [value for kind, value in list(messages.queue) if kind == "lqr_calibration"]
         self.assertEqual(notices[-1]["phase"], "complete", notices[-1])
@@ -640,7 +638,7 @@ class SerialWorkerTests(unittest.TestCase):
             yield None
             stop_flag.set()
 
-        with patch("pendulum_bench.stream.read_events", events):
+        with patch("pendulum_bench.session.read_events", events):
             read_serial(board, Queue(), stop, commands=commands, messages=messages)
         notices = [value for kind, value in list(messages.queue) if kind == "lqr_calibration"]
         self.assertFalse(notices[-1]["active"])
