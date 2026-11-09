@@ -1106,3 +1106,45 @@ O build, a análise estática e 229 testes passaram. Os testes incluem os dois
 sentidos e fontes, inversão do viés, atrito não linear, saturação, pulsos breves
 e descarte da calibração quando a haste se afasta. Evidências completas em
 [balance_adaptation_2026-11-04.json.gz](measurements/balance_adaptation_2026-11-04.json.gz).
+
+### Preparação para taxa de controle maior — 09/11/2026
+
+O caminho de controle foi otimizado e instrumentado para permitir taxas maiores
+com o hardware atual. As mudanças abaixo foram verificadas por testes nativos e
+por contagem estática de instruções do firmware (Xtensa, `-O2` a 240 MHz):
+
+- **ADC1 contínuo com DMA** (20 kHz no total, 10 kHz por canal) para as correntes:
+  o tick do FOC deixa de pagar cerca de 300 us de espera ocupada. A primeira
+  leitura após aplicar ajustes espera o primeiro frame em microssegundos, porque
+  o timeout do driver é quantizado em ticks de 10 ms; a identificação de
+  indutância espera uma conversão nova antes de carimbar o pulso.
+- **Filtros e desembrulho em float**: a seção IIR ficou ~48x e o toque FIR ~22x
+  mais baratos por amostra; o projeto dos coeficientes continua em double. O
+  acumulador desembrulhado permanece double, porque cresce sem limite com a roda
+  girando e em float perderia resolução.
+- **Núcleo do LQR em float** com constantes derivadas em `apply_settings`;
+  custo estimado do `update` caiu ~95%.
+- **Alvo de corrente interpolado** no tick do FOC (first-order hold) ao longo de
+  `control_period_us`: remove o degrau de 200 Hz que modulava o torque; o PI e o
+  feedforward usam o valor suavizado e o alvo final continua na telemetria.
+- **Build de bancada** em `-O2` a 240 MHz, com períodos do tick
+  (`CONTROL_TICK_US`) e do LQR configuráveis.
+- **Diagnóstico e rajada**: o diagnóstico do sistema publica a duração do
+  trabalho do controle e do FOC; o comando `BURST` grava 2 s a 2 kHz (corrente
+  de quadratura, velocidade e torque comandado) para espectros de 10 Hz a 1 kHz.
+- **Bench**: `scripts/benchmark_control.py` com capturas, presets de filtros,
+  cortes, taxas, candidatos e rajada; `pendulum_bench/bench_metrics.py` resume
+  jitter, ruído, cadência e lacunas.
+
+Uma auditoria independente encontrou e corrigiu, antes do ensaio, três defeitos
+que não apareciam nos testes antigos: drift do acumulador desembrulhado em
+float, saturação dos campos de 16 bits da rajada e a espera do ADC contínuo que
+não bloqueava na placa. A suíte completa (430 testes), `pio run` e `pio check`
+passam.
+
+A recomendação para o ensaio é: filtro IIR de ordem 1 em 10 Hz com `rate
+cutoff` de 10 Hz, LQR em 1 kHz (500 Hz como conservador), aquisição em 2 ms como
+próximo passo e rampa com duração mínima de 2 ms se a taxa subir. A validação
+física da convivência do ADC1 contínuo com o ADC2 usado pelos encoders, da taxa
+máxima e do ruído audível do motor continua pendente.
+

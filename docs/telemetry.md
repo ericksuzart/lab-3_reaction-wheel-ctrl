@@ -487,7 +487,10 @@ e menor folga de stack das tasks de controle, aquisição e serial, em bytes.
 Também publica a duração do corpo da task de controle e a do MotorDriver::update
 (FOC) em microssegundos, com o maior valor desde o relatório anterior. Comparar
 esse máximo com o período do tick mostra a margem para aumentar a taxa; no
-relatório seguinte o máximo recomeça em zero.
+relatório seguinte o máximo recomeça em zero. Ao aplicar ajustes, a janela do
+máximo é reiniciada e as duas primeiras medições são ignoradas: a primeira
+leitura do ADC contínuo pode esperar até 2 ms pelo primeiro frame, o que não é
+trabalho do tick e não deve aparecer como máximo.
 A aba **3. Diagnóstico** mostra esses valores e os descartes da apresentação. O motivo permanece disponível
 após reconectar e não é apagado por Parar motor.
 
