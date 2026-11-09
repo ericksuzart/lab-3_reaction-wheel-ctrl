@@ -290,7 +290,7 @@ class BenchWindow:
             return
         lower, upper = SETTING_LIMITS[name]
         if name == "filter_order":
-            upper = 3
+            upper = 10
         scale = SETTING_SCALES.get(name, 1)
         step = SETTING_STEPS[name]
         if scale != 1:
@@ -1034,7 +1034,7 @@ class BenchWindow:
             pendulum_ms = dpg.get_value("setting_pendulum_period_us") * order / 2
             hint = f"FIR: {order + 1} coeficientes. Atraso nominal: motor {motor_ms:g} ms · haste {pendulum_ms:g} ms."
         else:
-            hint = "Tipo e ordem valem para ambos. IIR: ordens 1 a 3; cada corte corresponde a −3 dB."
+            hint = "Tipo e ordem valem para ambos. IIR: ordens 1 a 10; cada corte corresponde a −3 dB."
         dpg.set_value("filter_hint", hint)
         try:
             self.read_settings_form()
@@ -1110,6 +1110,7 @@ class BenchWindow:
         if hovered:
             for name in hovered:
                 dpg.set_value(f"{name}_auto_y", False)
+                self.freeze_axis(f"{name}_y")
             dpg.set_value("follow", False)
             self.change_follow()
 
@@ -2171,22 +2172,16 @@ class BenchWindow:
                 sources = tuple(source for suffix, source in CURVE_SERIES
                                 if dpg.get_value(f"{name}_show_{suffix}"))
                 data_by_source = curves_data(visible, (name,), sources)
-                curves = []
                 for suffix, source in CURVE_SERIES:
                     if source not in sources:
                         continue
-                    data = data_by_source[(name, source)]
-                    dpg.set_value(f"{name}_{suffix}", data)
-                    curves.append(data)
-                if dpg.get_value(f"{name}_auto_y"):
-                    angles = [angle for data in curves for angle in data[1] if math.isfinite(angle)]
-                    if angles:
-                        lower, upper = min(angles), max(angles)
-                        margin = max((upper - lower) * 0.1, 0.005)
-                        dpg.set_axis_limits(f"{name}_y", lower - margin, upper + margin)
-                        self.axes_to_release.pop(f"{name}_y", None)
+                    dpg.set_value(f"{name}_{suffix}", data_by_source[(name, source)])
             self.last_plot_s = now_s
             self.dirty = False
+        if dpg.is_item_visible("pendulum_plot"):
+            # O eixo em graus apenas espelha o eixo em rad; pode atrasar um quadro.
+            lower, upper = dpg.get_axis_limits("pendulum_y")
+            dpg.set_axis_limits("pendulum_deg_y", math.degrees(lower), math.degrees(upper))
 
 
 def watch_gui(args):

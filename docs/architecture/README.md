@@ -94,7 +94,8 @@ até duas tentativas extras para rejeitar picos. Falhas persistentes invalidam
 a amostra. O driver desfaz 0/2π antes de filtrar e retorna o ângulo em `[0, 2π)`.
 Timestamp não crescente ou lacuna maior que 1,5 período reinicia o histórico.
 
-`LowPassFilter` oferece IIR Butterworth de ordens 1–3 e FIR Hamming de ordens
+`LowPassFilter` oferece IIR Butterworth de ordens 1–10, em cascata de seções de
+segunda ordem (uma de primeira quando a ordem é ímpar), e FIR Hamming de ordens
 2–64. Tipo e ordem são comuns; cortes e períodos são próprios dos encoders.
 Os coeficientes são preparados ao aplicar ajustes, sem alocação durante a leitura.
 Os cortes iniciais são 20 Hz no motor e 10 Hz na haste. A escolha depende do

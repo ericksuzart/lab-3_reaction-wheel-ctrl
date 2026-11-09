@@ -210,11 +210,20 @@ interrompe apenas os quadros de ângulo; aquisição, comandos e identificação
 
 ### Filtros
 
-O filtro atua na leitura analógica. Escolha IIR Butterworth de ordem 1–3 ou
+O filtro atua na leitura analógica. Escolha IIR Butterworth de ordem 1–10 ou
 FIR Hamming de ordem 2–64 (`ordem + 1` coeficientes). Tipo e ordem são comuns;
 **Corte do motor (Hz)** e **Corte da haste (Hz)** são independentes.
 Os cortes representam meia potência (−3,0103 dB) e devem ficar abaixo de metade
 da frequência de aquisição de cada sensor. FIR com ordem insuficiente é rejeitado.
+
+O IIR segue o método do livro de referência (Ibrahim & Ibrahim, *Practical Audio
+DSP Projects with the ESP32*, cap. 11 §11.4.1): transformação bilinear com
+prewarping, realizada em cascata de seções de segunda ordem; ordem ímpar
+acrescenta uma seção de primeira ordem (cap. 13 §13.3). Cada seção tem ganho
+unitário em corrente contínua. Ordens altas estreitam a transição perto do corte
+e aumentam o atraso de fase; `tests/test_low_pass_filter.cpp` confere a resposta
+medida contra a curva de Butterworth analítica (ordens 1–10) e contra o
+Exemplo 11.2 do livro.
 
 Se o intervalo entre leituras ultrapassar 1,5 vez o período configurado, o
 firmware reinicia o histórico. A primeira saída coincide com a entrada. Quando
@@ -547,7 +556,7 @@ Os 48 valores mantêm esta ordem (os 21 primeiros campos são descritos abaixo; 
 | `telemetry_enabled` | transmitir ângulos | 0, 1 | 1 |
 | `telemetry_period_ms` | ms | 5–10000 | 5 |
 | `filter_type` | tipo | 0 = IIR Butterworth; 1 = FIR Hamming | 0 |
-| `filter_order` | ordem | IIR: 1–3; FIR: 2–64, quando realizável | 1 |
+| `filter_order` | ordem | IIR: 1–10; FIR: 2–64, quando realizável | 1 |
 | `motor_supply_mv` | mV, tensão informada da fonte MKS | 12000–24000 | 12000 |
 | `pendulum_filter_cutoff_hz` | Hz | 1–1000 | 10 |
 

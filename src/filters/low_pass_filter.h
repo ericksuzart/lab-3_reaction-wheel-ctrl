@@ -9,13 +9,16 @@ enum class FilterType : uint32_t
     FIR
 };
 
-// IIR Butterworth (ordens 1..3) ou FIR sinc com janela Hamming (ordens 2..64).
-// O corte é o ponto de meia potência (-3,0103 dB), com ganho unitário em DC.
-// Cada chamada representa um período nominal; o chamador faz reset após lacunas.
+// IIR Butterworth (ordens 1..10) em cascata de seções ou FIR sinc com janela
+// Hamming (ordens 2..64). O corte é o ponto de meia potência (-3,0103 dB), com
+// ganho unitário em DC. Cada chamada representa um período nominal; o chamador
+// faz reset após lacunas.
 class LowPassFilter
 {
    public:
     static constexpr uint32_t maximum_fir_order = 64;
+    // Ordem máxima do IIR: 5 seções de 2ª ordem (ou uma de 1ª + quatro de 2ª).
+    static constexpr uint32_t maximum_iir_order = 10;
 
     static bool can_configure(FilterType type,
                               uint32_t order,
@@ -31,6 +34,8 @@ class LowPassFilter
     double process(double value);
 
    private:
+    // Forma direta II transposta, conforme o algoritmo da seção de 2ª ordem do
+    // livro (Cap. 13 §13.4.1); a primeira ordem usa só b0, b1 e a1.
     struct Section
     {
         double b0 = 0.0;
@@ -42,12 +47,18 @@ class LowPassFilter
         double state_2 = 0.0;
     };
 
+    // Projeto do IIR por transformação bilinear com prewarping (k=tan(pi*f_norm))
+    // e cascata de seções: ordem ímpar usa uma seção de 1ª ordem, H(s)=1/(s+1),
+    // seguida de seções de 2ª ordem; ordem par usa só seções de 2ª ordem.
+    // Livro: Ibrahim & Ibrahim, "Practical Audio DSP Projects with the ESP32",
+    // Cap. 11 §11.4.1 (bilinear/prewarping) e §11.8.2 (cascata); Cap. 13 §13.3
+    // (cascata para qualquer ordem) e §13.4.1 (algoritmo da seção).
     bool design_iir(uint32_t order, double normalized_cutoff);
     bool design_fir(uint32_t order, double normalized_cutoff);
     void prime(double value);
 
     FilterType type_ = FilterType::IIR;
-    std::array<Section, 2> sections_{};
+    std::array<Section, maximum_iir_order / 2> sections_{};
     std::array<double, maximum_fir_order + 1> coefficients_{};
     std::array<double, maximum_fir_order + 1> history_{};
     uint32_t section_count_ = 0;

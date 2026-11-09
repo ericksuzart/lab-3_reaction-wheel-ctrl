@@ -11,22 +11,37 @@
 
 namespace
 {
+constexpr uint32_t measurement_block_samples = 20000;
+
 std::complex<double> measure_response(LowPassFilter filter, double normalized_frequency)
 {
-    // Janelas com ciclos inteiros nas frequências usadas abaixo evitam
-    // vazamento espectral; descartar o início elimina o transiente real.
-    constexpr uint32_t settling_samples = 20000;
-    constexpr uint32_t measured_samples = 20000;
-    std::complex<double> response{};
-    for (uint32_t index = 0; index < settling_samples + measured_samples; ++index)
+    // Blocos de 20000 amostras dão ciclos inteiros nas frequências usadas
+    // abaixo, evitando vazamento espectral. O transiente é descartado por
+    // blocos: mede-se até dois blocos consecutivos concordarem. Isso cobre
+    // ordens altas em cortes pequenos, em que o polo mais lento de 10ª ordem
+    // fica a ~1e-3 do círculo unitário e leva dezenas de milhares de amostras
+    // para decair.
+    constexpr uint32_t maximum_blocks = 8;
+    constexpr double convergence_tolerance = 1e-10;
+    std::complex<double> previous{};
+    for (uint32_t block = 0; block < maximum_blocks; ++block)
     {
-        const double phase = 2.0 * M_PI * normalized_frequency * index;
-        const double output = filter.process(std::cos(phase));
-        assert(std::isfinite(output));
-        if (index >= settling_samples)
+        std::complex<double> response{};
+        for (uint32_t offset = 0; offset < measurement_block_samples; ++offset)
+        {
+            const uint32_t index = block * measurement_block_samples + offset;
+            const double phase = 2.0 * M_PI * normalized_frequency * index;
+            const double output = filter.process(std::cos(phase));
+            assert(std::isfinite(output));
             response += output * std::complex<double>(std::cos(phase), -std::sin(phase));
+        }
+        response *= 2.0 / static_cast<double>(measurement_block_samples);
+        if (block > 0 && std::abs(response - previous) < convergence_tolerance)
+            return response;
+        previous = response;
     }
-    return 2.0 * response / static_cast<double>(measured_samples);
+    assert(false);  // Sem convergência: o settling adaptativo precisa de mais blocos.
+    return previous;
 }
 
 void test_iir_frequency_response()
@@ -37,7 +52,7 @@ void test_iir_frequency_response()
         uint32_t period_us;
     };
     constexpr Parameters cases[] = {{1.0, 1000}, {20.0, 5000}, {45.0, 10000}};
-    for (uint32_t order = 1; order <= 3; ++order)
+    for (uint32_t order = 1; order <= LowPassFilter::maximum_iir_order; ++order)
     {
         for (const auto & parameters : cases)
         {
@@ -45,6 +60,8 @@ void test_iir_frequency_response()
             assert(
               filter.configure(FilterType::IIR, order, parameters.cutoff_hz, parameters.period_us));
             const double cutoff = parameters.cutoff_hz * parameters.period_us / 1e6;
+            // Butterworth de ordem N: |H|²=1/(1+(tan(pi*f)/tan(pi*fc))^(2N)).
+            // O prewarping do projeto coloca -3 dB exatamente no corte pedido.
             assert(std::abs(std::abs(measure_response(filter, cutoff)) - M_SQRT1_2) < 1e-8);
             for (const double frequency : {cutoff / 2.0, (cutoff + 0.5) / 2.0})
             {
@@ -53,6 +70,34 @@ void test_iir_frequency_response()
                 assert(std::abs(std::abs(measure_response(filter, frequency)) - expected) < 1e-8);
             }
         }
+    }
+}
+
+void test_book_example_response()
+{
+    // Exemplo 11.2 do livro (Ibrahim & Ibrahim): Butterworth de 2ª ordem com
+    // corte 100 Hz e fs=1000 Hz (Cap. 11 §11.4.1, passos 1..7). O livro publica
+    // H(z)=(0.067+0.135 z^-1+0.067 z^-2)/(1-1.1429 z^-1+0.4127 z^-2); o
+    // Exemplo 11.3 confirma os mesmos valores com o MATLAB butter
+    // (0.0675/0.1349/0.0675 e -1.1430/0.4128). O arredondamento de 0.067
+    // (exato 0.067455) desloca a magnitude em até ~3e-3; 5e-3 cobre o
+    // arredondamento em todos os pontos comparados.
+    constexpr double b0 = 0.067;
+    constexpr double b1 = 0.135;
+    constexpr double b2 = 0.067;
+    constexpr double a1 = -1.1429;
+    constexpr double a2 = 0.4127;
+    constexpr double tolerance = 5e-3;
+    LowPassFilter filter;
+    assert(filter.configure(FilterType::IIR, 2, 100.0, 1000));
+    for (const double frequency : {0.01, 0.02, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3})
+    {
+        const auto unit_delay = std::polar(1.0, -2.0 * M_PI * frequency);
+        const auto expected =
+          std::abs((b0 + b1 * unit_delay + b2 * unit_delay * unit_delay) /
+                   (1.0 + a1 * unit_delay + a2 * unit_delay * unit_delay));
+        const double measured = std::abs(measure_response(filter, frequency));
+        assert(std::abs(measured - expected) < tolerance);
     }
 }
 
@@ -113,7 +158,10 @@ void test_validation_and_preserved_configuration()
         assert(!LowPassFilter::can_configure(type, 0, 100.0, 1000));
     }
     assert(!LowPassFilter::can_configure(static_cast<FilterType>(2), 2, 100.0, 1000));
-    assert(!LowPassFilter::can_configure(FilterType::IIR, 4, 100.0, 1000));
+    assert(LowPassFilter::can_configure(FilterType::IIR, LowPassFilter::maximum_iir_order,
+                                        100.0, 1000));
+    assert(!LowPassFilter::can_configure(FilterType::IIR, LowPassFilter::maximum_iir_order + 1,
+                                         100.0, 1000));
     assert(!LowPassFilter::can_configure(FilterType::FIR, 65, 100.0, 1000));
     assert(!LowPassFilter::can_configure(FilterType::FIR, 2, 100.0, 1000));
     assert(!LowPassFilter::can_configure(FilterType::FIR, 8, 10.0, 1000));
@@ -132,7 +180,8 @@ void test_dc_reset_and_invalid_samples()
 {
     for (const auto type : {FilterType::IIR, FilterType::FIR})
     {
-        const uint32_t last_order = type == FilterType::IIR ? 3 : 64;
+        const uint32_t last_order =
+          type == FilterType::IIR ? LowPassFilter::maximum_iir_order : 64;
         const uint32_t first_order = type == FilterType::IIR ? 1 : 8;
         for (uint32_t order = first_order; order <= last_order; ++order)
         {
@@ -166,8 +215,14 @@ void test_orders_and_stability()
             assert(filter.configure(FilterType::FIR, order, cutoff, 1000) == feasible);
         }
     }
-    for (uint32_t order = 1; order <= 3; ++order)
+
+    // IIR: 1..10 aceitas nos cortes típicos; 0 e 11 rejeitadas. A decisão
+    // ímpar/par cobre a seção de 1ª ordem das ordens ímpares.
+    assert(LowPassFilter::maximum_iir_order == 10);
+    for (uint32_t order = 1; order <= 10; ++order)
     {
+        for (const double cutoff : {1.0, 10.0, 25.0, 100.0, 220.0, 300.0, 490.0})
+            assert(LowPassFilter::can_configure(FilterType::IIR, order, cutoff, 1000));
         for (const double cutoff : {1.0, 20.0, 100.0, 490.0})
         {
             LowPassFilter filter;
@@ -183,6 +238,8 @@ void test_orders_and_stability()
             assert(std::abs(filter.process(0.0)) < 1e-10);
         }
     }
+    assert(!LowPassFilter::can_configure(FilterType::IIR, 0, 100.0, 1000));
+    assert(!LowPassFilter::can_configure(FilterType::IIR, 11, 100.0, 1000));
 }
 
 void test_unconfigured_filter()
@@ -202,6 +259,8 @@ int main(int argument_count, char ** arguments)
     const std::string selected = argument_count > 1 ? arguments[1] : "all";
     if (selected == "all" || selected == "iir")
         test_iir_frequency_response();
+    if (selected == "all" || selected == "book")
+        test_book_example_response();
     if (selected == "all" || selected == "fir")
         test_fir_cutoff_and_linear_phase();
     if (selected == "all" || selected == "validation")

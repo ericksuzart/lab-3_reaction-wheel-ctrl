@@ -161,8 +161,8 @@ def validate_settings(settings):
                  for index, correction in enumerate((0, *corrections, 0))]
         if any(upper <= lower for lower, upper in zip(knots, knots[1:])):
             raise ValueError(f"{name}: tabela ADC deve ter tensões crescentes")
-    if settings.filter_type == 0 and settings.filter_order > 3:
-        raise ValueError("IIR: escolha uma ordem entre 1 e 3")
+    if settings.filter_type == 0 and settings.filter_order > 10:
+        raise ValueError("IIR: escolha uma ordem entre 1 e 10")
     if settings.filter_type == 1 and settings.filter_order < 2:
         raise ValueError("FIR: escolha uma ordem entre 2 e 64")
     if settings.read_mode == "ANALOG":

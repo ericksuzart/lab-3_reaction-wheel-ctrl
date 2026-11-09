@@ -454,7 +454,9 @@ static void test_encoder_filters()
     assert(motor.init({13, 0, 23, 5}, &measured_mv, settings, true) == ESP_OK);
     for (const auto type : {FilterType::IIR, FilterType::FIR})
     {
-        for (uint32_t order = 1; order <= (type == FilterType::IIR ? 3U : 1U); ++order)
+        for (uint32_t order = 1;
+             order <= (type == FilterType::IIR ? LowPassFilter::maximum_iir_order : 1U);
+             ++order)
         {
             settings.filter_type = type;
             settings.filter_order = type == FilterType::IIR ? order : 16;
@@ -489,7 +491,12 @@ static void test_encoder_filters()
     settings.filter_order = 2;
     assert(motor.prepare_settings(settings) == ESP_ERR_INVALID_ARG);
     assert(motor.read_angle().valid);  // Rejeitar um filtro preserva a aquisição ativa.
+    settings.filter_type = FilterType::IIR;
+    settings.filter_order = LowPassFilter::maximum_iir_order + 1;
+    assert(motor.prepare_settings(settings) == ESP_ERR_INVALID_ARG);
+    assert(motor.read_angle().valid);
     settings.read_mode = ReadMode::I2C;
+    settings.filter_type = FilterType::FIR;
     settings.filter_order = 16;
     assert(motor.prepare_settings(settings) == ESP_OK);
     motor.commit_settings(settings);

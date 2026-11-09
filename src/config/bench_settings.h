@@ -218,7 +218,8 @@ inline bool valid_settings(const BenchSettings & settings)
     if ((settings.read_mode != ReadMode::ANALOG && settings.read_mode != ReadMode::I2C) ||
         settings.motor_min_mv >= settings.motor_max_mv ||
         settings.pendulum_min_mv >= settings.pendulum_max_mv ||
-        (settings.filter_type == FilterType::IIR && settings.filter_order > 3) ||
+        (settings.filter_type == FilterType::IIR &&
+         settings.filter_order > LowPassFilter::maximum_iir_order) ||
         (settings.filter_type == FilterType::FIR && settings.filter_order < 2))
     {
         return false;

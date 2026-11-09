@@ -6,6 +6,13 @@ namespace
 {
 constexpr double feasibility_tolerance = 1e-10;
 
+// Amortecimento (2*zeta) do par de polos de Butterworth de índice pair: os
+// polos de um Butterworth de ordem N têm zeta = sin((2p+1)*pi/(2N)).
+double butterworth_damping(uint32_t pair, uint32_t order)
+{
+    return 2.0 * std::sin((2.0 * pair + 1.0) * M_PI / (2.0 * order));
+}
+
 double sinc(double value)
 {
     return value == 0.0 ? 1.0 : std::sin(M_PI * value) / (M_PI * value);
@@ -44,7 +51,7 @@ bool valid_parameters(FilterType type, uint32_t order, double cutoff_hz, uint32_
     if (!std::isfinite(normalized_cutoff) || normalized_cutoff <= 0.0 || normalized_cutoff >= 0.5)
         return false;
 
-    return (type == FilterType::IIR && order >= 1 && order <= 3) ||
+    return (type == FilterType::IIR && order >= 1 && order <= LowPassFilter::maximum_iir_order) ||
            (type == FilterType::FIR && order >= 2 && order <= LowPassFilter::maximum_fir_order);
 }
 
@@ -62,16 +69,20 @@ bool fir_feasible(uint32_t order, double normalized_cutoff)
 bool iir_feasible(uint32_t order, double normalized_cutoff)
 {
     const double k = std::tan(M_PI * normalized_cutoff);
-    if (order == 1 || order == 3)
+
+    // Ordem ímpar: seção de 1ª ordem com o polo real de Butterworth.
+    if (order % 2 != 0)
     {
         const double a1 = (k - 1.0) / (k + 1.0);
 
         if (!(a1 > -1.0 && a1 < 1.0))
             return false;
     }
-    if (order >= 2)
+
+    // Uma seção de 2ª ordem por par de polos conjugados.
+    for (uint32_t pair = 0; pair < order / 2; ++pair)
     {
-        const double damping = order == 2 ? M_SQRT2 : 1.0;
+        const double damping = butterworth_damping(pair, order);
         const double denominator = 1.0 + damping * k + k * k;
         const double a1 = 2.0 * (k * k - 1.0) / denominator;
         const double a2 = (1.0 - damping * k + k * k) / denominator;
@@ -126,11 +137,13 @@ bool LowPassFilter::design_iir(uint32_t order, double normalized_cutoff)
     if (!iir_feasible(order, normalized_cutoff))
         return false;
 
-    // Transformação bilinear com prewarping: k=tan(pi*fc/fs).
-    // Polinômios Butterworth: (s+1), (s²+sqrt(2)*s+1), (s+1)*(s²+s+1).
+    // Transformação bilinear com prewarping: k=tan(pi*fc/fs). Cada seção tem
+    // ganho unitário em DC, então o ganho da cascata também é unitário em DC.
     const double k = std::tan(M_PI * normalized_cutoff);
     section_count_ = 0;
-    if (order == 1 || order == 3)
+
+    // Ordem ímpar: o polo real de Butterworth ocupa uma seção de 1ª ordem.
+    if (order % 2 != 0)
     {
         Section & section = sections_[section_count_++];
         section.b0 = k / (1.0 + k);
@@ -138,10 +151,12 @@ bool LowPassFilter::design_iir(uint32_t order, double normalized_cutoff)
         section.a1 = (k - 1.0) / (k + 1.0);
     }
 
-    if (order >= 2)
+    // Seções de 2ª ordem em ordem crescente de amortecimento; a ordem das
+    // seções não altera a resposta da cascata, só a numeração documentada.
+    for (uint32_t pair = 0; pair < order / 2; ++pair)
     {
         Section & section = sections_[section_count_++];
-        const double damping = order == 2 ? M_SQRT2 : 1.0;
+        const double damping = butterworth_damping(pair, order);
         const double denominator = 1.0 + damping * k + k * k;
         section.b0 = k * k / denominator;
         section.b1 = 2.0 * section.b0;
@@ -200,8 +215,11 @@ void LowPassFilter::reset()
 void LowPassFilter::prime(double value)
 {
     history_.fill(value);
-    for (Section & section : sections_)
+    // Estado de repouso de cada seção ativa para entrada constante. Como todas
+    // têm ganho unitário em DC, a entrada de todas é o próprio valor.
+    for (uint32_t index = 0; index < section_count_; ++index)
     {
+        Section & section = sections_[index];
         section.state_1 = value * (1.0 - section.b0);
         section.state_2 = value * (section.b2 - section.a2);
     }

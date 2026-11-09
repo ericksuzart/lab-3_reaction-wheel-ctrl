@@ -92,11 +92,13 @@ class CommandProtocolTests(unittest.TestCase):
             validate_settings(replace(defaults, read_mode="PWM"))
 
     def test_filter_order_cutoff_and_both_sample_rates_are_validated(self):
-        for order in (1, 2, 3):
+        # O IIR vai da 1ª à 10ª ordem; o FIR continua de 2 a 64.
+        for order in range(1, 11):
             validate_settings(replace(BenchSettings(), filter_order=order))
         validate_settings(replace(BenchSettings(), filter_type=1, filter_order=16))
+        with self.assertRaisesRegex(ValueError, "IIR: escolha uma ordem entre 1 e 10"):
+            validate_settings(replace(BenchSettings(), filter_order=11))
         for changed in (
-            {"filter_order": 4},
             {"filter_type": 1, "filter_order": 1},
             {"filter_type": 1, "filter_order": 4},
             {"motor_filter_cutoff_hz": 100},
@@ -1461,7 +1463,11 @@ class GuiTests(unittest.TestCase):
         self.assertIn("aguardando", dpg.get_value("pendulum_diagnostic"))
 
     def test_scales_zoom_and_follow_can_be_changed_without_new_telemetry(self):
-        self.assertAlmostEqual(dpg.get_axis_limits("pendulum_y")[1], math.pi, places=5)
+        # Por padrão os dois gráficos usam auto-fit no Y, não a escala fixa ±π.
+        self.assertTrue(dpg.get_item_configuration("pendulum_y")["auto_fit"])
+        self.assertTrue(dpg.get_item_configuration("motor_y")["auto_fit"])
+        self.assertAlmostEqual(dpg.get_axis_limits("pendulum_y")[0], 0.5, places=5)
+        self.assertAlmostEqual(dpg.get_axis_limits("pendulum_y")[1], 1.5, places=5)
         dpg.set_value("y_min", -1)
         dpg.set_value("y_max", 1)
         self.bench.apply_y_range()

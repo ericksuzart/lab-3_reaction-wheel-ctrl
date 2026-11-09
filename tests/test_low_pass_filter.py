@@ -30,6 +30,9 @@ class LowPassFilterTests(unittest.TestCase):
     def test_iir_butterworth_frequency_response(self):
         self.run_case("iir")
 
+    def test_book_example_frequency_response(self):
+        self.run_case("book")
+
     def test_fir_cutoff_linear_phase_and_finite_response(self):
         self.run_case("fir")
 
