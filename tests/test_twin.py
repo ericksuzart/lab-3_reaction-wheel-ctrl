@@ -755,6 +755,12 @@ class TwinViewTests(unittest.TestCase):
         view.update(negative, lqr_limit_rad=.4)
         self.assertGreater(view.wheel_point[0], pivot_x)
         self.assertLess(view.wheel_point[1], view.pivot_point[1])
+        # Haste caída além do curso (θ=+144°): continua espelhada, agora com a
+        # roda abaixo do pivô, sem sair do desenho.
+        fallen = replace(frame, pendulum_angle_rad=math.radians(144))
+        view.update(fallen, lqr_limit_rad=.4)
+        self.assertLess(view.wheel_point[0], pivot_x)
+        self.assertGreater(view.wheel_point[1], view.pivot_point[1])
         dpg.delete_item(parent)
 
     def test_view_rotation_sense_comes_from_relative_wheel_speed(self):
@@ -866,13 +872,92 @@ class TwinViewTests(unittest.TestCase):
         dpg.delete_item(parent)
 
     def test_layout_keeps_drawing_inside_small_and_large_areas(self):
-        for width, height in ((210, 175), (280, 220)):
+        for width, height in ((210, 175), (280, 220), (360, 300), (380, 320)):
             with self.subTest(size=(width, height)):
                 pivot_x, pivot_y, length, radius = _layout(width, height)
-                self.assertLessEqual(1.1 * length, pivot_x)
-                self.assertLessEqual(length + radius, pivot_x)
+                # A haste pode apontar para qualquer lado: as linhas de
+                # 1.1·length e a roda precisam caber nas duas margens.
+                self.assertGreaterEqual(pivot_x - 1.1 * length, 0)
+                self.assertLessEqual(pivot_x + 1.1 * length, width)
+                self.assertGreaterEqual(pivot_x - length - radius, 0)
+                self.assertLessEqual(pivot_x + length + radius, width)
+                # O rótulo da referência fica acima; a roda, abaixo.
+                self.assertGreaterEqual(pivot_y - 1.1 * length - 16, 0)
                 self.assertGreaterEqual(pivot_y - length - radius, 0)
+                self.assertLessEqual(pivot_y + length + radius, height - 46)
                 self.assertLessEqual(pivot_y, height)
+
+    def test_drawing_stays_inside_the_drawlist_for_any_angle(self):
+        """A vista não assume |θ| <= 90°: roda e linhas cabem em qualquer ângulo."""
+        dpg = self.dpg
+        bottom_band = 46
+        tolerance = 1e-9
+        base = FrameBuilder().build(time_us=1000, pendulum_angle_rad=0)
+        for width, height in ((360, 300), (210, 175)):
+            parent = dpg.add_window(label=f"twin-any-angle-{width}")
+            view = TwinView(parent=parent, width=width, height=height)
+            view.build()
+            radius = _layout(width, height)[3]
+            try:
+                for degrees in range(-180, 181, 10):
+                    frame = replace(base, pendulum_angle_rad=math.radians(degrees))
+                    view.update(frame, reference_rad=0.0,
+                                stops_rad=(-math.pi / 2, math.pi / 2),
+                                lqr_limit_rad=math.radians(15))
+                    wheel_x, wheel_y = view.wheel_point
+                    # A roda inteira fica em [0, width] x [0, height - 46].
+                    self.assertGreaterEqual(wheel_x - radius, -tolerance,
+                                            f"roda à esquerda em {degrees}°")
+                    self.assertLessEqual(wheel_x + radius, width + tolerance,
+                                         f"roda à direita em {degrees}°")
+                    self.assertGreaterEqual(wheel_y - radius, -tolerance,
+                                            f"roda no topo em {degrees}°")
+                    self.assertLessEqual(wheel_y + radius,
+                                         height - bottom_band + tolerance,
+                                         f"roda sobre os rótulos em {degrees}°")
+                    # Referência, batentes e limite LQR ficam no drawlist.
+                    for point in (view.reference_endpoint, *view.stop_endpoints,
+                                  *view.limit_endpoints):
+                        self.assertGreaterEqual(point[0], -tolerance)
+                        self.assertLessEqual(point[0], width + tolerance)
+                        self.assertGreaterEqual(point[1], -tolerance)
+                        self.assertLessEqual(point[1], height + tolerance)
+                    # O rótulo da referência não sai pela borda superior.
+                    label_x, label_y = view.reference_label_point
+                    self.assertGreaterEqual(label_x, 0)
+                    self.assertGreaterEqual(label_y, 0)
+                    self.assertLessEqual(label_y + 16, height)
+            finally:
+                dpg.delete_item(parent)
+
+    def test_warning_flags_haste_outside_the_stop_course(self):
+        parent = dpg.add_window(label="twin-out-of-course")
+        view = TwinView(parent=parent, width=360, height=300)
+        view.build()
+        builder = FrameBuilder(make_plant())
+        inside = builder.build(time_us=1000, pendulum_angle_rad=math.radians(46))
+        view.update(inside)
+        self.assertFalse(view.out_of_course)
+        self.assertEqual(view.warning_text, "Animação/simulação não valida a física.")
+        vertical = replace(inside, pendulum_angle_rad=0.0)
+        view.update(vertical)
+        self.assertFalse(view.out_of_course)
+        self.assertNotIn("fora do curso", view.warning_text)
+        fallen = replace(inside, pendulum_angle_rad=math.radians(144))
+        view.update(fallen)
+        self.assertTrue(view.out_of_course)
+        self.assertIn("fora do curso dos batentes", view.warning_text)
+        self.assertIn("não valida a física", view.warning_text)
+        self.assertEqual(dpg.get_value(view.warning_tag), view.warning_text)
+        # A conta normaliza o ângulo pelo período: 144° + 360° continua fora.
+        wrapped = replace(inside, pendulum_angle_rad=math.radians(144 + 360))
+        view.update(wrapped)
+        self.assertTrue(view.out_of_course)
+        # Voltando ao curso, o aviso antigo retorna.
+        view.update(inside)
+        self.assertFalse(view.out_of_course)
+        self.assertEqual(view.warning_text, "Animação/simulação não valida a física.")
+        dpg.delete_item(parent)
 
     def test_drawlist_labels_fit_the_210_px_view(self):
         dpg = self.dpg

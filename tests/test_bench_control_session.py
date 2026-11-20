@@ -194,11 +194,11 @@ class SessionTests(unittest.TestCase):
             self.assertEqual([run["label"] for run in rates["runs"]],
                              [config["label"] for config in preset])
             self.assertEqual([row["control_period_us"] for row in rates["rows"]],
-                             [5000, 2000, 1000, 500])
+                             [5000, 2000, 1000, 500, 250])
             self.assertEqual([round(row["lqr_rate_hz"]) for row in rates["rows"]],
-                             [200, 500, 1000, 2000])
+                             [200, 500, 1000, 2000, 4000])
             self.assertEqual([row["missed_periods"] for row in rates["rows"]],
-                             [0, 0, 0, 0])
+                             [0, 0, 0, 0, 0])
             # A placa sintética publica control_interval_us = control_period_us.
             for row in rates["rows"]:
                 self.assertAlmostEqual(row["tick_rate_hz"], row["lqr_rate_hz"], delta=1.0)
@@ -208,7 +208,9 @@ class SessionTests(unittest.TestCase):
                 self.assertTrue((Path(run["directory"]) / "capture.json").exists())
             markdown = (output / "RELATORIO.md").read_text(encoding="utf-8")
             self.assertIn("## 5. Taxa do LQR", markdown)
+            self.assertIn("LQR 1 kHz", markdown)
             self.assertIn("LQR 2 kHz", markdown)
+            self.assertIn("LQR 4 kHz", markdown)
             self.assertIn("Taxa medida do tick", markdown)
             self.assertEqual(board.settings, initial_settings)
             self.assertGreaterEqual(board.commands.count("SET"), len(preset))

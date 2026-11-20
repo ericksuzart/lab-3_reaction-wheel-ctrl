@@ -145,7 +145,17 @@ void AS5600_driver::commit_settings(const BenchSettings & requested)
     last_sample = {};
     filter_initialized = false;
     next_config_check_us = 0;
-    i2c_reference_counter = 0;
+    config_error_streak = 0;
+    config_checked_this_sample = false;
+    // Referências defasadas: cada passe paga no máximo uma transação I2C de
+    // comparação; as duas no mesmo passe custariam ~780 us na aquisição de 2 ms.
+    i2c_reference_counter = is_motor ? 0 : i2c_reference_interval / 2;
+    const uint32_t period_us = is_motor ? requested.motor_period_us : requested.pendulum_period_us;
+    reference_enabled = settings.read_mode == ReadMode::I2C || period_us >= 2000;
+    // Abaixo de 2 ms a conferência de CONF (~330 us) também sai do passe: feita
+    // depois das leituras, não desloca o timestamp das amostras.
+    deferred_config = settings.read_mode == ReadMode::ANALOG && period_us < 2000;
+    settle_pending = false;
     // Zero e sentido ficam prontos para o caminho quente de adjust_angle.
     direction = (is_motor ? settings.motor_reverse : settings.pendulum_reverse) ? -1.0F : 1.0F;
     const uint32_t zero_mdeg = is_motor ? settings.motor_zero_mdeg : settings.pendulum_zero_mdeg;
@@ -169,6 +179,7 @@ void AS5600_driver::cancel_settings()
 AngleSample AS5600_driver::read_angle()
 {
     AngleSample sample;
+    config_checked_this_sample = false;
     const int64_t started_us = esp_timer_get_time();
     float angle_rad = 0.0F;
     bool output_ready = false;
@@ -177,8 +188,44 @@ AngleSample AS5600_driver::read_angle()
     {
         // Ambos os caminhos precisam de conversões contínuas. Preservar OUT no
         // modo I2C e conferir a configuração a cada 100 ms nos dois modos.
-        sample.error = ensure_configuration(sample);
-        if (sample.error == ESP_OK)
+        esp_err_t config_error = ESP_OK;
+        if (deferred_config)
+        {
+            // Em 1 kHz a conferência roda em service_config(), fora deste passe.
+            // Uma escrita de configuração invalida uma amostra para o DAC estabilizar.
+            if (settle_pending)
+            {
+                settle_pending = false;
+                config_error = ESP_ERR_NOT_FINISHED;
+            }
+        }
+        else
+        {
+            config_error = ensure_configuration(sample);
+            if (config_error != ESP_OK && config_error != ESP_ERR_NOT_FINISHED &&
+                config_error != ESP_ERR_INVALID_RESPONSE)
+            {
+                // A conferência de CONF é diagnóstico: falha de I2C não pode
+                // invalidar a leitura analógica. Reagenda a checagem, reinicia o
+                // filtro (o sensor pode ter resetado) e, se persistir, reseta o
+                // barramento para sair de um lock-up.
+                next_config_check_us = next_config_check_deadline(esp_timer_get_time());
+                filter_initialized = false;
+                if (++config_error_streak >= 3)
+                {
+                    config_error_streak = 0;
+                    if (i2c_bus != nullptr)
+                        i2c_master_bus_reset(i2c_bus);
+                }
+                sample.stage = "CONFIG_READ";
+                sample.config_register = -1;
+                config_error = ESP_OK;
+            }
+            else if (config_error == ESP_OK)
+                config_error_streak = 0;
+        }
+        sample.error = config_error;
+        if (config_error == ESP_OK)
         {
             output_ready = true;
             sample.stage = settings.read_mode == ReadMode::ANALOG ? "ADC" : "STATUS_READ";
@@ -217,8 +264,11 @@ AngleSample AS5600_driver::read_angle()
         // A referência I2C custa outra transação por amostra. No modo analógico
         // ela atualiza a cada quatro amostras; nas demais, repetir os campos da
         // última leitura real mantém o timestamp original, porque a curva I2C do
-        // sensor anda em degraus. A validade analógica continua independente.
-        if (i2c_reference_counter == 0)
+        // sensor anda em degraus. No passe da conferência de CONF a referência é
+        // pulada: as duas transações juntas (~720 us) estourariam a guarda de
+        // 1,5 período em aquisições de 2 ms. A validade analógica continua
+        // independente.
+        if (reference_enabled && i2c_reference_counter == 0 && !config_checked_this_sample)
         {
             AngleSample reference;
             const int64_t i2c_started_us = esp_timer_get_time();
@@ -243,6 +293,34 @@ AngleSample AS5600_driver::read_angle()
 
     last_sample = sample;
     return sample;
+}
+
+void AS5600_driver::service_config()
+{
+    if (!deferred_config)
+        return;
+    AngleSample sample;
+    const esp_err_t error = ensure_configuration(sample);
+    if (error == ESP_ERR_NOT_FINISHED)
+    {
+        settle_pending = true;  // Próxima leitura descarta uma amostra.
+        config_error_streak = 0;
+    }
+    else if (error != ESP_OK)
+    {
+        // Falha de I2C na conferência: reagenda, reinicia o filtro e, após três
+        // falhas seguidas, reseta o barramento para não ficar travado até reboot.
+        next_config_check_us = next_config_check_deadline(esp_timer_get_time());
+        filter_initialized = false;
+        if (++config_error_streak >= 3)
+        {
+            config_error_streak = 0;
+            if (i2c_bus != nullptr)
+                i2c_master_bus_reset(i2c_bus);
+        }
+    }
+    else
+        config_error_streak = 0;
 }
 
 esp_err_t AS5600_driver::ensure_configuration(AngleSample & sample)
@@ -279,7 +357,8 @@ esp_err_t AS5600_driver::ensure_configuration(AngleSample & sample)
     if ((config_value[0] & watchdog_mask) == 0 &&
         (config_value[1] & controlled_low_bits) == expected_low)
     {
-        next_config_check_us = now_us + 100000;
+        config_checked_this_sample = true;
+        next_config_check_us = next_config_check_deadline(now_us);
         return ESP_OK;
     }
 
@@ -306,9 +385,21 @@ esp_err_t AS5600_driver::ensure_configuration(AngleSample & sample)
         (config_value[1] & controlled_low_bits) != expected_low)
         return ESP_ERR_INVALID_RESPONSE;
 
-    next_config_check_us = now_us + 100000;
+    next_config_check_us = next_config_check_deadline(now_us);
     sample.stage = "SETTLING";
     return ESP_ERR_NOT_FINISHED;
+}
+
+int64_t AS5600_driver::next_config_check_deadline(int64_t now_us) const
+{
+    // Grade absoluta de 100 ms com a haste defasada em 50 ms. Usar a grade, e
+    // não "agora + 100 ms", mantém as duas conferências em passes diferentes
+    // mesmo quando uma delas atrasa; sem isso, a soma das duas transações no
+    // mesmo passe encostaria na guarda de 1,5 período da aquisição de 2 ms.
+    constexpr int64_t period_us = 100000;
+    constexpr int64_t offset_us = 50000;
+    const int64_t phase_us = is_motor ? 0 : offset_us;
+    return (now_us - phase_us) / period_us * period_us + phase_us + period_us;
 }
 
 esp_err_t AS5600_driver::read_analog(float & angle_rad, AngleSample & sample)

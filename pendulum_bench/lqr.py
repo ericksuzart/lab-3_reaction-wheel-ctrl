@@ -140,7 +140,10 @@ def solve_lqr(a, b, state_weights, torque_weight):
             or not math.isfinite(torque_weight) or torque_weight <= 0):
         raise ValueError("Os três pesos de estado e o peso de torque devem ser positivos")
     p = [[state_weights[i] if i == j else 0.0 for j in range(3)] for i in range(3)]
-    for _ in range(20000):
+    # O número de iterações cresce com a taxa de controle: a 1 kHz são ~14 mil
+    # e a 4 kHz (250 us) ~42 mil com os pesos validados. O limite cobre 4 kHz
+    # com folga; 2 kHz (~27 mil) também converge.
+    for _ in range(60000):
         pa = _multiply(p, a)
         pb = [sum(value * input_value for value, input_value in zip(row, b)) for row in p]
         denominator = torque_weight + sum(x * y for x, y in zip(b, pb))
@@ -361,15 +364,24 @@ def _simulate_feedback(model, settings, gains, initial_deg):
     A planta e o envelope vêm de PlantModel/ActuatorModel, as mesmas equações
     usadas pelo gêmeo digital. A simulação não modela atrito do pivô, Coulomb
     nem dinâmica L/R; os limites de torque, corrente e tensão são explícitos.
+    O estimador de velocidade replica o firmware: ângulo contínuo, regressão
+    linear em janela de ~6 ms (3–12 ms) e passa-baixas dos cortes configurados.
     """
     plant = PlantModel.from_mapping(model)
     actuator = ActuatorModel.from_settings(settings)
-    dt_s = .001
+    # O passo da simulação não pode ser maior que o período de controle; acima
+    # de 1 kHz o LQR atualiza mais de uma vez por passo se dt ficar em 1 ms.
+    dt_s = min(.001, settings.control_period_us / 1e6)
+    steps = max(1, round(6.0 / dt_s))
+    perturbation_step = round(2.5 / dt_s)
+    analysis_start = round(4.0 / dt_s)
     theta, rate, wheel, wheel_angle = math.radians(initial_deg), 0.0, 0.0, 0.0
     measured = [theta, 0.0]
     previous_raw = measured[:]
     filtered = measured[:]
-    previous_angle = measured[:]
+    last_filtered = measured[:]
+    last_unwrapped = measured[:]
+    windows = [[], []]
     speeds = [0.0, 0.0]
     torque = 0.0
     noise_state = 12345
@@ -381,7 +393,7 @@ def _simulate_feedback(model, settings, gains, initial_deg):
     angles, torques, wheel_rates = [], [], []
     saturated = 0
     limit = actuator.current_torque_limit_nm
-    for step in range(6000):
+    for step in range(steps):
         t = step * dt_s
         for index, value in enumerate((theta, wheel_angle)):
             if t + 1e-9 < next_sample[index]:
@@ -393,23 +405,42 @@ def _simulate_feedback(model, settings, gains, initial_deg):
                 # Cerca de 0,20° RMS antes do filtro; não supõe ADC ideal.
                 value += ((noise_state / 0xffffffff) - .5) * math.radians(.20) * math.sqrt(12)
             raw = round(value * 4096 / math.tau) * math.tau / 4096
-            if settings.read_mode == 'ANALOG':
+            if settings.read_mode == 'ANALOG' and settings.filter_type != 2:
                 # Butterworth de primeira ordem, como LowPassFilter no firmware.
                 k = math.tan(math.pi * cuts[index] * period)
                 filtered[index] = k / (1 + k) * (raw + previous_raw[index]) + (1 - k) / (1 + k) * filtered[index]
             else:
+                # Modo I2C ou filtro desligado (FilterType NONE): sem filtragem.
                 filtered[index] = raw
             previous_raw[index] = raw
-            derivative = (filtered[index] - previous_angle[index]) / period
-            weight = period / (period + 1 / (math.tau * rate_cuts[index]))
-            speeds[index] += weight * (derivative - speeds[index])
-            previous_angle[index] = measured[index] = filtered[index]
+            # Ângulo contínuo, como o Controller faz com angle_difference.
+            last_unwrapped[index] += math.remainder(filtered[index] - last_filtered[index],
+                                                    math.tau)
+            last_filtered[index] = filtered[index]
+            window = windows[index]
+            window.append((t, last_unwrapped[index]))
+            target_span = min(max(6.0 * period, .003), .012)
+            while len(window) > 3 and window[-1][0] - window[0][0] > target_span:
+                window.pop(0)
+            if len(window) >= 2:
+                newest = window[-1][0]
+                mean_time = sum(point[0] - newest for point in window) / len(window)
+                mean_angle = sum(point[1] for point in window) / len(window)
+                denominator = sum(((point[0] - newest) - mean_time) ** 2
+                                  for point in window)
+                slope = (sum(((point[0] - newest) - mean_time) * (point[1] - mean_angle)
+                             for point in window) / denominator) if denominator else 0.0
+                if not math.isfinite(slope) or abs(slope) > 2000.0:
+                    return None
+                weight = period / (period + 1 / (math.tau * rate_cuts[index]))
+                speeds[index] += weight * (slope - speeds[index])
+            measured[index] = filtered[index]
         if t + 1e-9 >= next_control:
             next_control += settings.control_period_us / 1e6
             requested = -(gains[0] * measured[0] + gains[1] * speeds[0] + gains[2] * speeds[1])
             torque = max(-limit, min(limit, requested))
         delivered = actuator.limit_torque(torque, wheel)
-        if step == 2500:
+        if step == perturbation_step:
             rate += .3 if initial_deg >= 0 else -.3
         acceleration, wheel_acceleration = plant.accelerations(theta, rate, wheel, delivered)
         theta += rate * dt_s
@@ -418,7 +449,7 @@ def _simulate_feedback(model, settings, gains, initial_deg):
         wheel += wheel_acceleration * dt_s
         if abs(theta) > math.radians(12) or abs(wheel) > settings.wheel_limit_mrad_s / 1000:
             return None
-        if step >= 4000:
+        if step >= analysis_start:
             angles.append(theta)
             torques.append(torque)
             wheel_rates.append(wheel)
@@ -460,7 +491,14 @@ def tune_analog_lqr(model, settings):
                         'torque_weight': candidate['torque_weight'], 'simulation': metrics}
         yield {'progress': (index + 1) / len(candidates), 'best': best}
     if best is None:
-        raise ValueError('Nenhum ganho estabilizou o modelo com o atraso e os limites analógicos')
+        # O modelo identificado explica a recusa: sem estes números não dá para
+        # saber se a falha veio da roda, da haste ou dos limites do ensaio.
+        raise ValueError(
+            'Nenhum ganho estabilizou o modelo com o atraso e os limites analógicos '
+            f'(I roda {model["wheel_inertia_kg_m2"]:.3e} kg·m², '
+            f'I haste {model["pendulum_inertia_kg_m2"]:.3e} kg·m², '
+            f'G {model["gravity_torque_nm"]:.1f} N·m, '
+            f'rmse {model["angle_rmse_rad"]:.3f} rad)')
 
 
 def main():

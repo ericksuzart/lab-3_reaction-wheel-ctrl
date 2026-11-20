@@ -13,7 +13,7 @@ Passos (--steps, padrão all):
                 a roda girando (MOTOR de velocidade conservador; exige Kt > 0).
     candidates  roda o preset candidatos (A atual, B/C 500 Hz/1 kHz, D/E
                 aquisição 2 ms) e grava comparison.json/md.
-    rates       compara a taxa do LQR (preset lqr-rates: 200/500 Hz e 1/2 kHz
+    rates       compara a taxa do LQR (preset lqr-rates: 200/500 Hz, 1/2/4 kHz
                 com os ganhos correspondentes) por SET, sem recompilar o
                 firmware; captura curta por taxa e grava rates/table.md com
                 jitter, intervalos do tick, períodos perdidos e trabalho no alvo.
@@ -40,7 +40,7 @@ haste presa nos passos que acionam o motor):
     python3 -m scripts.bench_control_session --port /dev/ttyUSB0 --steps burst,report \
         --burst-configs "A atual (NVS),B controle 500 Hz,C controle 1 kHz"
 
-    # Compara a taxa do LQR (200/500 Hz/1/2 kHz) sem recompilar o firmware
+    # Compara a taxa do LQR (200/500 Hz/1/2/4 kHz) sem recompilar o firmware
     python3 -m scripts.bench_control_session --port /dev/ttyUSB0 --steps rates,report \
         --rates-duration 10 --output .cache/bench_control/taxa_lqr
 

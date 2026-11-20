@@ -28,6 +28,8 @@ from pendulum_bench.settings import (
 from pendulum_bench.discovery import PortResult
 from pendulum_bench.diagnostics import SystemDiagnostic
 from pendulum_bench.gui import DRIVER_SETTINGS, LQR_SETTINGS, BenchWindow, link_error_text
+from pendulum_bench.agent_bridge import DEFAULT_AGENT_HOST, AgentError, call as bridge_call
+from pendulum_bench.lqr_calibration import CANCEL_LQR_CALIBRATION, START_LQR_CALIBRATION
 from pendulum_bench.session import BenchSession, LqrCalibrationUpdate, StreamStatsSnapshot
 from serial_fixtures import read_serial
 from pendulum_bench.protocol import COMMAND, SET_COMMAND, MSG_COMMAND, FrameDecoder
@@ -967,6 +969,77 @@ class GuiTests(unittest.TestCase):
         self.assertAlmostEqual(wanted.motor_max_mv, 3350, delta=1)
         self.assertEqual(self.next_command(), settings_command(3, "SET", wanted))
 
+    def test_spin_calibration_runs_with_pending_form_edits_and_keeps_them(self):
+        active = self.bench.active_settings
+        dpg.set_value("setting_motor_period_us", 7.5)
+        dpg.set_value("setting_pendulum_zero_mdeg", 123.0)
+        self.assertTrue(self.bench.form_has_pending_edits())
+        # O giro usa o conjunto que a placa executa; o formulário editado não
+        # bloqueia o botão (o aviso antigo era "Aplique os campos editados").
+        self.bench.start_motor_spin_calibration()
+        self.assertEqual(self.next_command(), settings_command(2, "SPIN"))
+        self.assertTrue(self.bench.spin_calibration)
+        self.inject(("reply", SettingsReply("SPIN", 2, "OK", active)))
+        self.draw()
+        for index, sample in enumerate(calibration_samples("motor", active)):
+            self.inject_sample((sample, StreamStats(received_frames=sample.sequence)))
+            if index % 100 == 99:
+                self.draw()
+        self.inject(("motor", MotorResult(900000, 16, 100, 0, 0, 0, 0, 0, 0, 0)))
+        self.draw()
+        self.assertEqual(self.bench.calibration_stage, "SET")
+        self.assertEqual(self.session.state.pending_request.action, "SET")
+        packet = self.next_command()
+        kind, payload = FrameDecoder().feed(packet)[0]
+        self.assertEqual(kind, MSG_COMMAND)
+        _request_id, _action, mode, *values = SET_COMMAND.unpack(payload)
+        sent = settings_from_values("ANALOG" if mode == 0 else "I2C", values)
+        # O SET da calibração parte do conjunto ativo: os campos pendentes não
+        # entram nele e continuam no formulário.
+        self.assertEqual(sent.motor_period_us, active.motor_period_us)
+        self.assertEqual(sent.pendulum_zero_mdeg, active.pendulum_zero_mdeg)
+        self.assertAlmostEqual(sent.motor_min_mv, -35, delta=1)
+        self.assertAlmostEqual(sent.motor_max_mv, 3350, delta=1)
+        request_id = self.session.state.pending_request.request_id
+        self.inject(("reply", SettingsReply("SET", request_id, "OK", sent)))
+        self.draw()
+        self.assertEqual(self.session.state.pending_request.action, "SAVE")
+        save_id = self.session.state.pending_request.request_id
+        self.next_command()
+        self.inject(("reply", SettingsReply("SAVE", save_id, "OK", sent)))
+        self.draw()
+        self.assertIsNone(self.bench.calibration)
+        self.assertIn("Salvo na NVS", dpg.get_value("motor_calibration_status"))
+        self.assertIn("Campos editados continuam pendentes",
+                      dpg.get_value("motor_calibration_status"))
+        # As edições pendentes sobrevivem à calibração e o formulário mostra os
+        # limites novos que foram gravados.
+        self.assertEqual(dpg.get_value("setting_motor_period_us"), 7.5)
+        self.assertEqual(dpg.get_value("setting_pendulum_zero_mdeg"), 123.0)
+        self.assertTrue(self.bench.form_has_pending_edits())
+        self.assertAlmostEqual(dpg.get_value("setting_motor_min_mv"), sent.motor_min_mv / 1000)
+        self.assertEqual(self.bench.active_settings.motor_min_mv, sent.motor_min_mv)
+
+    def test_calibration_uses_the_applied_read_mode_instead_of_the_edited_form(self):
+        self.confirm_settings(replace(BenchSettings(), read_mode="I2C", telemetry_enabled=0), True)
+        # O formulário pede analógico, mas a placa continua em I2C.
+        dpg.set_value("mode", "Analógico")
+        dpg.set_value("setting_telemetry_enabled", True)
+        self.bench.start_motor_spin_calibration()
+        self.assertIn("Aplique a leitura analógica", dpg.get_value("motor_calibration_status"))
+        self.assertTrue(self.commands_empty())
+        self.bench.start_calibration(None, None, "pendulum")
+        self.assertIn("Aplique a leitura analógica", dpg.get_value("pendulum_calibration_status"))
+        self.assertIsNone(self.bench.calibration)
+
+    def test_manual_calibration_collects_with_pending_form_edits(self):
+        dpg.set_value("setting_motor_period_us", 7.5)
+        self.assertTrue(self.bench.form_has_pending_edits())
+        self.bench.start_calibration(None, None, "pendulum")
+        self.assertIsNotNone(self.bench.calibration)
+        self.assertEqual(self.bench.calibration_stage, "collect")
+        self.assertIn("Coletando", dpg.get_value("pendulum_calibration_status"))
+
     def test_spin_calibration_cancel_stops_the_motor_and_interruption_ends_collection(self):
         self.bench.start_motor_spin_calibration()
         self.next_command()
@@ -1405,6 +1478,22 @@ class GuiTests(unittest.TestCase):
         self.inject(("reply", SettingsReply("SAVE", 3, "OK", wanted)))
         self.draw()
         self.assertEqual(self.bench.active_settings.filter_order, 16)
+
+    def test_no_filter_option_is_accepted_and_reported(self):
+        dpg.set_value("setting_filter_type", "Sem filtro")
+        self.bench.change_filter_type()
+        config = dpg.get_item_configuration("setting_filter_order")
+        self.assertEqual((config["min_value"], config["max_value"]), (1, 64))
+        self.assertIn("Sem filtro", dpg.get_value("filter_hint"))
+        wanted = replace(BenchSettings(), filter_type=2, filter_order=1)
+        self.bench.apply_settings()
+        self.assertEqual(self.next_command(), settings_command(2, "SET", wanted))
+        self.assertIn("IIR ordem 1", dpg.get_value("active_mode"))
+        self.inject(("reply", SettingsReply("SET", 2, "OK", wanted)))
+        self.draw()
+        self.assertIn("sem filtro analógico", dpg.get_value("active_mode"))
+        with self.assertRaises(ValueError):
+            validate_settings(replace(BenchSettings(), filter_type=3))
 
     def test_filter_order_widget_limits_follow_filter_type(self):
         # IIR até a 10ª ordem; FIR continua de 2 a 64.
@@ -2021,6 +2110,21 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(dpg.get_value("lqr_calibration_progress"), 0)
         self.assertIn("Placa reiniciada", dpg.get_value("lqr_calibration_status"))
 
+    def test_lqr_calibration_end_reaches_the_command_status(self):
+        self.inject(("calibration", LqrCalibrationUpdate(
+            True, "wheel", 0.22, "0/2 · Medindo a roda; mantenha a haste no batente.")))
+        self.draw()
+        self.assertTrue(self.bench.lqr_calibrating)
+        self.inject(("calibration", LqrCalibrationUpdate(
+            False, "error", 0.0,
+            "Calibração não concluída. A haste não foi apoiada nos batentes. "
+            "Motor desarmado; confira os ajustes ativos.")))
+        self.draw()
+        self.assertFalse(self.bench.lqr_calibrating)
+        # O motivo fica visível na aba 1, não só no painel da aba 2.
+        self.assertIn("não foi apoiada nos batentes", dpg.get_value("command_status"))
+        self.assertIn("não foi apoiada nos batentes", dpg.get_value("lqr_calibration_status"))
+
     def test_disconnect_clears_lqr_calibration_display(self):
         self.inject(("calibration", LqrCalibrationUpdate(True, "validate", 0.42, "Validando ganhos...")))
         self.draw()
@@ -2122,6 +2226,274 @@ class GuiTests(unittest.TestCase):
             self.assertIn("COM9", attempts)
         finally:
             self.session.close()
+
+    # ---- Ponte local do agente (mesmo contexto DPG desta janela) --------------
+    def start_agent(self):
+        self.bridge = self.bench.start_agent_bridge(0)
+        self.assertIsNotNone(self.bridge)
+        self.port = self.bridge.port
+        self.addCleanup(self.bench.close_agent_bridge)
+
+    def agent_call(self, method, params=None):
+        """Chama a ponte em outro thread enquanto este laço drena na thread da GUI."""
+        outcome = {}
+
+        def worker():
+            try:
+                outcome["result"] = bridge_call("127.0.0.1", self.port, method, params)
+            except BaseException as error:  # noqa: BLE001 - o teste decide o que esperar
+                outcome["error"] = error
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 5
+        while thread.is_alive() and time.monotonic() < deadline:
+            self.draw()
+        thread.join(timeout=1)
+        self.assertFalse(thread.is_alive(), "a ponte não respondeu dentro do prazo")
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome["result"]
+
+    def agent_error(self, method, params=None):
+        with self.assertRaises(AgentError) as raised:
+            self.agent_call(method, params)
+        return str(raised.exception)
+
+    def test_agent_ping_status_and_settings_describe_the_running_gui(self):
+        self.start_agent()
+        ping = self.agent_call("ping")
+        self.assertTrue(ping["pong"])
+        self.assertEqual(ping["port"], self.port)
+        self.assertEqual(ping["host"], DEFAULT_AGENT_HOST)
+        status = self.agent_call("status")
+        self.assertTrue(status["connected"])
+        self.assertEqual(status["connection"], "connected")
+        self.assertEqual(status["serial_port"], "COM3")
+        self.assertEqual(status["agent"]["port"], self.port)
+        self.assertEqual(status["agent"]["host"], DEFAULT_AGENT_HOST)
+        self.assertEqual(status["active_settings"]["motor_supply_mv"],
+                         BenchSettings().motor_supply_mv)
+        self.assertIsNone(status["pending_request"])
+        self.assertFalse(status["lqr_calibrating"])
+        self.assertEqual(status["stats"]["received_frames"], 1)
+        sample = status["latest_sample"]
+        self.assertIsNotNone(sample)
+        self.assertAlmostEqual(sample["pendulum_angle_rad"], self.first.pendulum_angle_rad)
+        self.assertAlmostEqual(sample["pendulum_age_ms"], 0.5)
+        self.assertAlmostEqual(sample["motor_age_ms"], 1.0)
+        settings = self.agent_call("settings")
+        self.assertEqual(settings["motor_period_us"], BenchSettings().motor_period_us)
+        self.assertEqual(settings["pendulum_period_us"], BenchSettings().pendulum_period_us)
+
+    def test_agent_samples_returns_history_newest_last_and_rejects_bad_count(self):
+        self.start_agent()
+        second = replace(self.first, sequence=2, time_us=20000, pendulum_angle_rad=1.234)
+        self.receive(second)
+        reply = self.agent_call("samples", {"count": 2})
+        self.assertEqual(reply["count"], 2)
+        self.assertEqual(reply["samples"][0]["sequence"], self.first.sequence)
+        self.assertEqual(reply["samples"][-1]["sequence"], second.sequence)
+        self.assertAlmostEqual(reply["samples"][-1]["pendulum_angle_rad"], 1.234)
+        self.assertAlmostEqual(reply["samples"][-1]["pendulum_age_ms"], 9.5)
+        for count in (0, 601, True, "dois"):
+            with self.subTest(count=count):
+                self.assertIn("count", self.agent_error("samples", {"count": count}))
+        self.assertTrue(self.commands_empty())
+
+    def test_agent_apply_sends_set_through_the_same_path_as_the_form(self):
+        self.start_agent()
+        wanted = replace(BenchSettings(), motor_supply_mv=15000)
+        reply = self.agent_call("apply", {"settings": {"motor_supply_mv": 15000}})
+        self.assertEqual(reply["request_id"], 2)
+        self.assertEqual(reply["settings"]["motor_supply_mv"], 15000)
+        self.assertEqual(self.next_command(), settings_command(2, "SET", wanted))
+        status = self.agent_call("status")
+        self.assertEqual(status["pending_request"]["action"], "SET")
+        self.assertEqual(status["request_action"], "SET")
+        self.inject(("reply", SettingsReply("SET", 2, "OK", wanted)))
+        self.draw()
+        self.assertEqual(self.bench.active_settings, wanted)
+        status = self.agent_call("status")
+        self.assertIsNone(status["pending_request"])
+        self.assertEqual(status["active_settings"]["motor_supply_mv"], 15000)
+        self.assertIn("confirmados", dpg.get_value("command_status"))
+
+    def test_agent_apply_rejects_invalid_merges_and_unknown_methods(self):
+        self.start_agent()
+        message = self.agent_error("apply", {"settings": {"motor_supply_mv": 9999}})
+        self.assertIn("motor_supply_mv", message)
+        message = self.agent_error("apply", {"settings": {"nao_existe": 1}})
+        self.assertIn("nao_existe", message)
+        message = self.agent_error("apply", {})
+        self.assertIn("settings", message)
+        message = self.agent_error("voar")
+        self.assertIn("desconhecido", message)
+        self.assertTrue(self.commands_empty())
+        self.assertTrue(self.agent_call("ping")["pong"])
+
+    def test_agent_arm_respects_the_alignment_guard_and_then_sends_arm(self):
+        self.start_agent()
+        self.inject(("control", ControlStatus(10000, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)))
+        self.draw()
+        message = self.agent_error("arm")
+        self.assertIn("Identificar polos", message)
+        self.assertTrue(self.commands_empty())
+        self.inject(("control", ControlStatus(10000, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)))
+        self.draw()
+        reply = self.agent_call("arm")
+        self.assertEqual(reply["request_id"], 2)
+        self.assertEqual(self.next_command(), settings_command(2, "ARM"))
+
+    def test_agent_enable_respects_the_lqr_guard_and_then_sends_enable(self):
+        self.start_agent()
+        message = self.agent_error("enable")
+        self.assertIn("placa", message)
+        self.assertTrue(self.commands_empty())
+        self.inject(("control", ControlStatus(10000, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)))
+        self.draw()
+        reply = self.agent_call("enable")
+        self.assertEqual(reply["request_id"], 2)
+        self.assertEqual(self.next_command(), settings_command(2, "ENABLE"))
+
+    def test_agent_stop_and_disable_always_send_disable(self):
+        self.start_agent()
+        reply = self.agent_call("stop")
+        self.assertEqual(reply["request_id"], 2)
+        self.assertEqual(self.next_command(), settings_command(2, "DISABLE"))
+        reply = self.agent_call("disable")
+        self.assertEqual(reply["request_id"], 3)
+        self.assertEqual(self.next_command(), settings_command(3, "DISABLE"))
+
+    def test_agent_save_without_settings_persists_active_and_with_settings_applies_first(self):
+        self.start_agent()
+        reply = self.agent_call("save")
+        self.assertEqual(reply["request_id"], 2)
+        self.assertFalse(reply["applies_before_save"])
+        self.assertEqual(self.next_command(), settings_command(2, "SAVE"))
+        self.inject(("reply", SettingsReply("SAVE", 2, "OK", BenchSettings())))
+        self.draw()
+        wanted = replace(BenchSettings(), motor_supply_mv=15000)
+        reply = self.agent_call("save", {"settings": {"motor_supply_mv": 15000}})
+        self.assertTrue(reply["applies_before_save"])
+        self.assertEqual(self.next_command(), settings_command(3, "SET", wanted))
+        self.inject(("reply", SettingsReply("SET", 3, "OK", wanted)))
+        self.draw()
+        self.assertEqual(self.next_command(), settings_command(4, "SAVE"))
+        self.inject(("reply", SettingsReply("SAVE", 4, "OK", wanted)))
+        self.draw()
+        status = self.agent_call("status")
+        self.assertEqual(status["saved_settings"]["motor_supply_mv"], 15000)
+
+    def test_agent_lqr_start_requires_guards_and_enqueues_start(self):
+        self.start_agent()
+        message = self.agent_error("lqr.start")
+        self.assertIn("diagnóstico", message)
+        self.inject(("control", ControlStatus(10000, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)))
+        self.inject(("motor_drive", MotorDriveDiagnostic(10000, 0, 0, 1024, 1024, 1024,
+                                                        0, 0, 0, 0, 0, 0, 1)))
+        self.draw()
+        message = self.agent_error("lqr.start")
+        self.assertIn("Kt", message)
+        calibrated = replace(BenchSettings(), motor_pole_pairs=7, motor_resistance_mohm=11278,
+                             torque_constant_unm_a=103630)
+        self.inject(("reply", SettingsReply("STATUS", None, "OK", calibrated)))
+        self.draw()
+        self.assertEqual(self.bench.active_settings, calibrated)
+        reply = self.agent_call("lqr.start")
+        self.assertTrue(reply["started"])
+        self.assertTrue(self.bench.lqr_calibrating)
+        command = self.session._next_command()
+        self.assertIsNotNone(command)
+        self.assertEqual(command.action, START_LQR_CALIBRATION)
+
+    def test_agent_lqr_cancel_requires_running_calibration_and_enqueues_cancel(self):
+        self.start_agent()
+        message = self.agent_error("lqr.cancel")
+        self.assertIn("andamento", message)
+        self.session._publish("calibration", LqrCalibrationUpdate(
+            True, "stop", 0.0, "Preparando a calibração"), time.monotonic())
+        self.draw()
+        self.assertTrue(self.bench.lqr_calibrating)
+        status = self.agent_call("status")
+        self.assertTrue(status["lqr_calibration"]["active"])
+        self.assertEqual(status["lqr_calibration"]["phase"], "stop")
+        reply = self.agent_call("lqr.cancel")
+        self.assertTrue(reply["cancel_requested"])
+        command = self.session._next_command()
+        self.assertIsNotNone(command)
+        self.assertEqual(command.action, CANCEL_LQR_CALIBRATION)
+
+    def test_agent_center_calibration_methods_share_the_gui_guards(self):
+        self.start_agent()
+        message = self.agent_error("center.start")
+        self.assertIn("acionamento", message)
+        self.inject(("control", ControlStatus(10000, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)))
+        self.inject(("motor_drive", MotorDriveDiagnostic(10000, 0, 0, 1024, 1024, 1024,
+                                                        0, 0, 0, 0, 0, 0, 1)))
+        sample = replace(self.first, sequence=2, time_us=20000, pendulum_time_us=19500,
+                         pendulum_i2c_time_us=20000, pendulum_i2c_angle_rad=0.5,
+                         pendulum_i2c_valid=True, pendulum_i2c_error=0)
+        self.receive(sample)
+        reply = self.agent_call("center.start")
+        self.assertTrue(reply["started"])
+        self.assertIsNotNone(self.bench.center_capture_start_us)
+        reply = self.agent_call("center.cancel")
+        self.assertTrue(reply["cancelled"])
+        self.assertIsNone(self.bench.center_capture_start_us)
+        reply = self.agent_call("center.start")
+        self.assertTrue(reply["started"])
+        message = self.agent_error("center.finish")
+        self.assertIn("insuficientes", message)
+        self.assertIsNone(self.bench.center_capture_start_us)
+        self.assertIn("andamento", self.agent_error("center.finish"))
+        self.assertTrue(self.commands_empty())
+
+    def test_routine_button_toggles_while_calibration_runs(self):
+        self.inject(("control", ControlStatus(10000, 0, 0, 1, 1, 0, 0x108, 0, 0, 0, 0, 0, 0, 0, 0)))
+        self.inject(("motor_drive", MotorDriveDiagnostic(10000, 0, 0, 1024, 1024, 1024,
+                                                         0, 0, 0, 0, 0, 0, 1)))
+        self.bench.last_motor_drive_s = time.monotonic() - 600
+        # Histórico recente a 200 Hz para o guard de taxa da medição do centro.
+        samples = [replace(self.first, sequence=10 + index,
+                           time_us=1000000 + index * 5000,
+                           pendulum_time_us=1000000 + index * 5000,
+                           motor_time_us=1000000 + index * 5000)
+                   for index in range(40)]
+        self.bench.history.clear()
+        self.bench.history.extend(samples)
+        stats = self.bench.latest[1] if self.bench.latest is not None else None
+        self.bench.latest = (samples[-1], stats)
+        self.bench.last_received_s = time.monotonic()
+        self.draw()
+        theme = dpg.get_alias_id("routine_active_theme")
+        self.assertIsNone(dpg.get_item_theme("start_vertical_center"))
+        self.assertTrue(self.bench.start_vertical_center_calibration())
+        self.draw()
+        self.assertIn(dpg.get_item_theme("start_vertical_center"),
+                      (theme, "routine_active_theme"))
+        self.assertIn("Segure a haste", dpg.get_value("vertical_center_status"))
+        self.assertGreater(dpg.get_value("vertical_center_progress"), 0.0)
+        self.bench.cancel_vertical_center("Calibração do centro cancelada.")
+        self.draw()
+        self.assertIsNone(dpg.get_item_theme("start_vertical_center"))
+        self.assertEqual(dpg.get_value("vertical_center_progress"), 0.0)
+
+    def test_agent_bridge_lifecycle_is_idempotent(self):
+        self.start_agent()
+        self.assertIs(self.bench.start_agent_bridge(0), self.bridge)
+        self.bench.close_agent_bridge()
+        self.assertIsNone(self.bench.agent_bridge)
+        self.bench.close_agent_bridge()
+        self.assertIsNone(self.bench.agent_port)
+
+    def test_window_without_agent_bridge_stays_usable(self):
+        session = BenchSession()
+        bench = BenchWindow(SimpleNamespace(window=10, csv=None), session=session)
+        self.assertIsNone(bench.agent_bridge)
+        self.assertIsNone(bench.agent_port)
+        bench.drain_agent_requests()
+        self.assertIsNone(bench.agent_bridge)
 
 
 if __name__ == "__main__":

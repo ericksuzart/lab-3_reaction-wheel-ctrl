@@ -1,8 +1,7 @@
 # Arquitetura do firmware
 
 Aquisição, filtros, telemetria, estimador, LQR e FOC estão implementados.
-O motor começa desarmado. Os [ensaios de bancada](../motor_control.md#validação-disponível)
-registram o que foi medido; simulações não substituem esses ensaios.
+O motor começa desarmado.
 
 [PlantUML](diagrams/firmware.puml) · [SVG](rendered/firmware.svg) ·
 [Visão resumida](rendered/presentation.svg)
@@ -11,54 +10,69 @@ registram o que foi medido; simulações não substituem esses ensaios.
 
 ## Responsabilidades
 
-| Classe | Arquivo ou pasta | Responsabilidade |
-| --- | --- | --- |
-| `AS5600_driver` | `src/encoders/` | Adquirir ADC/I2C, configurar o sensor e tratar calibração e continuidade angular. |
-| `LowPassFilter` | `src/filters/` | Preparar e aplicar filtros IIR/FIR. |
-| `Controller` | `src/control/` | Estimar o estado, calcular o LQR e ajustar a referência de equilíbrio. |
-| `MotorDriver` | `src/motor/` | Executar FOC, comandos manuais, alinhamento e identificação. |
-| `SerialCommandParser` | `src/telemetry/serial_commands.h` | Validar e reunir comandos completos. |
-| `NVSManager` | `src/storage/` | Ler e gravar registros na NVS. |
-| `BenchWindow` | `pendulum_bench/gui.py` | Exibir controles, estado, diagnósticos e gráficos. |
-| `BenchSession` | `pendulum_bench/session.py` | Manter a conexão, pedidos e estado confirmado, sem acessar widgets. |
-| `BenchState` | `pendulum_bench/session.py` | Entregar um instantâneo imutável da sessão e suas amostras. |
-| `EncoderCalibration` | `pendulum_bench/calibration.py` | Ajustar a curva ADC com pares ADC/I2C válidos. |
-| `LqrCalibration` | `pendulum_bench/lqr_calibration.py` | Identificar a dinâmica e validar ganhos pela thread serial. |
-| `PlantModel` / `ActuatorModel` | `pendulum_bench/model.py` | Reunir a dinâmica mecânica e o envelope elétrico usados no LQR e no gêmeo. |
-| `TwinLive` / `TwinReplay` | `pendulum_bench/twin.py` | Converter telemetria e registros em quadros do gêmeo com origem e qualidade explícitas. |
-| `Recording` / `load_recording()` | `pendulum_bench/recording.py` | Ler CSV/JSON/JSON.GZ e reconstruir eventos por `time_us`, sem abrir serial. |
-| `TwinView` | `pendulum_bench/twin_view.py` | Desenhar haste, roda, referência e limites, sem gerar comandos. |
-| `TwinPanel` | `pendulum_bench/twin_panel.py` | Coordenar modos, reprodução e tarefas offline do gêmeo. |
+| Classe                           | Arquivo ou pasta                    | Responsabilidade                                                                        |
+| -------------------------------- | ----------------------------------- | --------------------------------------------------------------------------------------- |
+| `AS5600_driver`                  | `src/encoders/`                     | Adquirir ADC/I2C, configurar o sensor e tratar calibração e continuidade angular.       |
+| `LowPassFilter`                  | `src/filters/`                      | Preparar e aplicar filtros IIR/FIR.                                                     |
+| `Controller`                     | `src/control/`                      | Estimar o estado, calcular o LQR e ajustar a referência de equilíbrio.                  |
+| `MotorDriver`                    | `src/motor/`                        | Executar FOC, comandos manuais, alinhamento e identificação.                            |
+| `SerialCommandParser`            | `src/telemetry/serial_commands.h`   | Validar e reunir comandos completos.                                                    |
+| `NVSManager`                     | `src/storage/`                      | Ler e gravar registros na NVS.                                                          |
+| `BenchWindow`                    | `pendulum_bench/gui.py`             | Exibir controles, estado, diagnósticos e gráficos.                                      |
+| `BenchSession`                   | `pendulum_bench/session.py`         | Manter a conexão, pedidos e estado confirmado, sem acessar widgets.                     |
+| `BenchState`                     | `pendulum_bench/session.py`         | Entregar um instantâneo imutável da sessão e suas amostras.                             |
+| `EncoderCalibration`             | `pendulum_bench/calibration.py`     | Ajustar a curva ADC com pares ADC/I2C válidos.                                          |
+| `LqrCalibration`                 | `pendulum_bench/lqr_calibration.py` | Identificar a dinâmica e validar ganhos pela thread serial.                             |
+| `PlantModel` / `ActuatorModel`   | `pendulum_bench/model.py`           | Reunir a dinâmica mecânica e o envelope elétrico usados no LQR e no gêmeo.              |
+| `TwinLive` / `TwinReplay`        | `pendulum_bench/twin.py`            | Converter telemetria e registros em quadros do gêmeo com origem e qualidade explícitas. |
+| `Recording` / `load_recording()` | `pendulum_bench/recording.py`       | Ler CSV/JSON/JSON.GZ e reconstruir eventos por `time_us`, sem abrir serial.             |
+| `TwinView`                       | `pendulum_bench/twin_view.py`       | Desenhar haste, roda, referência e limites, sem gerar comandos.                         |
+| `TwinPanel`                      | `pendulum_bench/twin_panel.py`      | Coordenar modos, reprodução e tarefas offline do gêmeo.                                 |
 
 `src/main.cpp` inicializa os recursos e contém as tasks. Os ajustes de software
 ficam em `src/config/bench_settings.h`; o Kconfig contém somente hardware.
 
 ## Tasks e dados compartilhados
 
-| Task | Núcleo / prioridade | Trabalho |
-| --- | --- | --- |
-| `acquisition_task` | 0 / 10 | Ler os encoders, aplicar filtros e confirmar ajustes. |
-| `control_task` | 1 / 10 | Executar FOC a cada 500 us (`CONTROL_TICK_US` no build), malhas manuais com novas amostras e LQR no período configurado. |
-| `bench_link_task` | 0 / 2 | Atender UART, transmitir dados e gravar ajustes e calibrações. |
+| Task               | Núcleo / prioridade | Trabalho                                                                                                                 |
+| ------------------ | ------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `acquisition_task` | 0 / 10              | Ler os encoders, aplicar filtros e confirmar ajustes.                                                                    |
+| `control_task`     | 1 / 10              | Executar FOC a cada 500 us (`CONTROL_TICK_US` no build), malhas manuais com novas amostras e LQR no período configurado. |
+| `bench_link_task`  | 0 / 2               | Atender UART, transmitir dados e gravar ajustes e calibrações.                                                           |
 
 O núcleo 1 separa o FOC das esperas de I2C e ADC2. O PWM usa LEDC a 25 kHz;
 as correntes de fase usam ADC1 em modo contínuo (DMA, 20 kHz total, 10 kHz por
 canal) e o tick só lê o último frame pronto. O controle não acessa I2C ou ADC2.
 
-Um timer notifica a aquisição a cada 1 ms. Cada encoder mantém seu prazo;
-em atraso, conta os períodos perdidos e lê uma vez. Os períodos iniciais são
-5 ms no motor e 10 ms na haste. O controle recebe notificações a cada 500 us;
-a taxa do LQR é configurada separadamente, inicialmente em 5 ms.
+Um timer de disparo único notifica a aquisição no próximo prazo de encoder ou
+telemetria, descontando o trabalho já executado. Cada encoder mantém sua grade
+absoluta; em atraso, conta os períodos perdidos e lê uma vez. Os períodos iniciais
+são 5 ms no motor e 10 ms na haste. O controle recebe notificações a cada tick do
+FOC (500 us no padrão; 100 us na variante de 10 kHz); a taxa do LQR é configurada
+separadamente, inicialmente em 5 ms.
 
-| Fila | Capacidade | Conteúdo |
-| --- | ---: | --- |
-| `latest_samples` | 1 | Últimas amostras dos dois encoders; publicação por `xQueueOverwrite()`. |
-| `telemetry_frames` | 1 | Último quadro de ângulos disponível para transmissão. |
-| `control_frames` | 1 | Estado, correntes, identificação e diagnóstico do controle. |
-| `settings_commands` | 1 | Ajustes enviados à aquisição. |
-| `acquisition_replies` | 1 | Confirmação da aquisição para o controle. |
-| `control_commands` | 4 | Ações enviadas pela bancada. |
-| `settings_replies` | 4 | Confirmações e pedidos de persistência enviados à serial. |
+No modo analógico, a referência I2C de comparação é pulada no passe em que a
+conferência de CONF roda, as referências dos dois encoders ficam alternadas e as
+conferências usam fases diferentes (motor na grade de 100 ms, haste 50 ms depois).
+Sem essa margem, duas transações de 330–390 us caem no mesmo passe e encostam na
+guarda de 1,5 período do estimador quando a aquisição sobe para 2 ms (500 Hz). Em
+aquisições abaixo de 2 ms a referência de diagnóstico deixa de ser lida e a
+conferência de CONF roda em `service_config()`, depois das duas leituras, para
+não deslocar o timestamp da amostra; o estimador ignora a primeira amostra
+publicada antes de uma troca de ajustes. A configuração de taxas máximas
+validada na bancada é aquisição de 1 ms com oversampling 2, telemetria de 10 ms
+e LQR de 250 us (4 kHz). O conjunto de 5 ms continua sendo o registro da NVS até
+um `SAVE` autorizado.
+
+| Fila                  | Capacidade | Conteúdo                                                                |
+| --------------------- | ---------: | ----------------------------------------------------------------------- |
+| `latest_samples`      |          1 | Últimas amostras dos dois encoders; publicação por `xQueueOverwrite()`. |
+| `telemetry_frames`    |          1 | Último quadro de ângulos disponível para transmissão.                   |
+| `control_frames`      |          1 | Estado, correntes, identificação e diagnóstico do controle.             |
+| `settings_commands`   |          1 | Ajustes enviados à aquisição.                                           |
+| `acquisition_replies` |          1 | Confirmação da aquisição para o controle.                               |
+| `control_commands`    |          4 | Ações enviadas pela bancada.                                            |
+| `settings_replies`    |          4 | Confirmações e pedidos de persistência enviados à serial.               |
 
 A aquisição publica após cada leitura, sem esperar o outro encoder.
 Timestamps individuais identificam amostras novas. O estimador aceita repetições
@@ -67,12 +81,8 @@ As filas de quatro itens permitem atender uma parada durante um pedido pendente.
 
 Somente `bench_link_task` acessa a UART0 a 921600 baud. Envios parciais continuam
 quando há espaço no FIFO, por notificação do timer de aquisição. A serial alterna
-ângulos e diagnósticos para evitar privação dos quadros de aquisição. Formatos,
-comandos e unidades estão no [manual do protocolo](../telemetry.md#protocolo-serial).
+ângulos e diagnósticos para evitar privação dos quadros de aquisição.
 
-A pilha da serial tem 8 KiB para quadros e gravação NVS; 4 KiB causaram estouro
-na placa. A aquisição usa 6 KiB, pois a versão com 4 KiB deixou apenas 448 bytes
-livres após aplicar ajustes. O diagnóstico informa a margem mínima de cada task.
 
 ## Aquisição e estimador
 
@@ -102,7 +112,7 @@ Os coeficientes são preparados ao aplicar ajustes, sem alocação durante a lei
 O projeto usa double; o processamento por amostra usa float, porque o ESP32 só tem
 FPU de precisão simples.
 Os cortes iniciais são 20 Hz no motor e 10 Hz na haste. A escolha depende do
-ruído, do atraso e do período de aquisição; consulte o [manual dos filtros](../telemetry.md#filtros).
+ruído, do atraso e do período de aquisição.
 
 O estado do LQR contém ângulo da haste, velocidade da haste e velocidade da roda
 relativa à haste. Diferenças circulares e timestamps próprios produzem as
@@ -133,7 +143,6 @@ medidas mesmo parado; a proteção de corrente antecede a validação do encoder
 `ARM` energiza a ponte com alvo zero. `ENABLE` ativa o controle (malha LQR). Torque, velocidade
 e posição manuais são exclusivos do LQR e avançam com novas amostras aceitas.
 Posição multivoltas gera velocidade limitada; o PI de velocidade gera torque.
-O [manual do motor](../motor_control.md) reúne limites, ensaios e diagnóstico.
 
 `LqrCalibration` executa na thread serial existente. Identifica a roda no apoio
 e a haste em uma soltura com pulsos. Calcula ganhos discretos; no analógico,
@@ -145,6 +154,13 @@ manuais continuam necessários: a partida automática do batente não está impl
 EN/PWM desligados. Antes da gravação, falha ou cancelamento desarmam e restauram
 os ajustes anteriores. Uma gravação sem confirmação conserva o conjunto validado
 e informa a incerteza. A operação normal do LQR não tem limite de duração.
+
+**Calibrar centro na vertical** fica na GUI, com o motor desligado: o operador
+segura a haste perto da vertical, solta e a rotina identifica o equilíbrio
+gravitacional pela queda livre (`identify_equilibrium`, integral dupla de
+G·sin(θ − θe)), recalcula o zero e o envia por `SET`. Não mede inércias, atrito
+nem ganhos; complementa o centro geométrico dos batentes quando o LQR mantém a
+haste torta e a roda gira sem parar.
 
 ## Ajustes e persistência
 
@@ -171,7 +187,7 @@ A referência validada tem versão e assinatura da calibração angular. ADC e I
 possuem registros separados. Ao parar, o controle solicita salvar apenas essa
 referência; a serial grava com a ponte desligada e devolve o resultado por atomics.
 Novos acionamentos aguardam a conclusão. Os demais ajustes da sessão permanecem
-temporários. O uso está no [manual do equilíbrio](../motor_control.md#equilíbrio-adaptativo-em-tempo-real).
+temporários.
 
 ## Proteções e interface
 
@@ -216,7 +232,7 @@ reexporta os tipos e a sessão pública, sem imports tardios.
 O refinamento local atualiza somente os nós observados perto do centro.
 `calibrate_stops()` calcula o centro do percurso manual, trata 0/2π e exige
 permanência nos extremos. O resultado vai ao formulário; aplicar e salvar são
-explícitos. Procedimentos estão no [manual da bancada](../telemetry.md).
+explícitos.
 
 ## Modelo e gêmeo digital
 

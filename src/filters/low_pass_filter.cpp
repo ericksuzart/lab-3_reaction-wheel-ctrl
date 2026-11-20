@@ -43,6 +43,9 @@ double fir_gain(uint32_t order, double design_cutoff, double frequency)
 
 bool valid_parameters(FilterType type, uint32_t order, double cutoff_hz, uint32_t sample_period_us)
 {
+    if (type == FilterType::NONE)
+        return order >= 1 && order <= LowPassFilter::maximum_fir_order;
+
     if (!std::isfinite(cutoff_hz) || cutoff_hz <= 0.0 || sample_period_us == 0)
         return false;
 
@@ -103,6 +106,9 @@ bool LowPassFilter::can_configure(FilterType type,
     if (!valid_parameters(type, order, cutoff_hz, sample_period_us))
         return false;
 
+    if (type == FilterType::NONE)
+        return true;
+
     const double normalized_cutoff = cutoff_hz * sample_period_us / 1e6;
 
     if (type == FilterType::FIR)
@@ -120,6 +126,14 @@ bool LowPassFilter::configure(FilterType type,
         return false;
 
     LowPassFilter candidate;
+    if (type == FilterType::NONE)
+    {
+        candidate.type_ = FilterType::NONE;
+        candidate.configured_ = true;
+        *this = candidate;
+        return true;
+    }
+
     const double normalized_cutoff = cutoff_hz * sample_period_us / 1e6;
     const bool designed = type == FilterType::IIR ? candidate.design_iir(order, normalized_cutoff)
                                                   : candidate.design_fir(order, normalized_cutoff);
@@ -239,6 +253,12 @@ float LowPassFilter::process(float value)
         return last_output_;
     if (!configured_)
     {
+        last_output_ = value;
+        return value;
+    }
+    if (type_ == FilterType::NONE)
+    {
+        // Bypass real: nenhuma memória, nenhum atraso, nenhuma atenuação.
         last_output_ = value;
         return value;
     }

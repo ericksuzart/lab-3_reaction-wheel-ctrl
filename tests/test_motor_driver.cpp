@@ -63,6 +63,7 @@ esp_err_t i2c_master_bus_add_device(i2c_master_bus_handle_t bus,
     return ESP_OK;
 }
 esp_err_t i2c_master_bus_rm_device(i2c_master_dev_handle_t) { return ESP_OK; }
+esp_err_t i2c_master_bus_reset(i2c_master_bus_handle_t) { return ESP_OK; }
 esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t device, const uint8_t * reg,
                                       size_t, uint8_t * out, size_t size, int)
 {
@@ -651,7 +652,14 @@ static void test_encoder_identification(ReadMode mode, bool reversed)
             next_sample_us = clock_us + settings.motor_period_us;
             assert(published.valid);
             if (mode == ReadMode::ANALOG)
-                assert(!published.i2c_valid && published.i2c_error == ESP_FAIL);
+            {
+                // A referência I2C falha de propósito; no passe em que a
+                // conferência de CONF roda ela é pulada e a amostra reaproveita
+                // a última referência, também inválida.
+                assert(!published.i2c_valid);
+                if (published.i2c_time_us != 0)
+                    assert(published.i2c_error == ESP_FAIL);
+            }
             else
                 assert(published.i2c_valid && published.voltage_mv == -1);
             // Conversão explícita: angle_math.h tem versões float e double de

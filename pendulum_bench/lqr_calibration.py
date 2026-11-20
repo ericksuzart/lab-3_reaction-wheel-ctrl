@@ -17,15 +17,49 @@ START_LQR_CALIBRATION = "start_lqr_calibration"
 CANCEL_LQR_CALIBRATION = "cancel_lqr_calibration"
 _request_ids = count(0x80000000)
 POLE_PAIRS_FAULT = 10
+# A rotina roda na thread da serial, mas a thread da GUI segura o GIL enquanto
+# desenha (vsync e compositor chegam a centenas de milissegundos). Os prazos em
+# tempo de host são folgados de propósito para não abortar a calibração por um
+# quadro lento; a aquisição de verdade é conferida pelos timestamps da placa.
+HOST_LIVENESS_LIMIT_S = 1.0
+MOTOR_REPLY_TIMEOUT_S = .4
+# Lacuna real entre quadros da placa (timestamps do firmware), não do host.
+BOARD_GAP_LIMIT_US = 500000
+# O zero aplicado é o centro dos batentes. Com o curso medido aceito de
+# 170-190°, cada batente fica a cerca de ±90°; a haste assenta alguns graus
+# antes do fim do curso, por isso a faixa aceita é de 80° a 100°.
+STOP_REST_MIN_RAD = math.radians(80)
+STOP_REST_MAX_RAD = math.radians(100)
+
+
+def stop_rest_angle_ok(angle_rad):
+    """Confere se o ângulo medido corresponde ao apoio num batente."""
+    return STOP_REST_MIN_RAD <= abs(math.remainder(angle_rad, math.tau)) <= STOP_REST_MAX_RAD
+
+
+def calibration_motor_period_us(settings):
+    """Período do motor na calibração sem ambiguidade de volta.
+
+    O MotorDriver::enable recusa armar quando wheel_limit · motor_period >= π/2
+    (o giro entre as amostras fica ambíguo). O período base (5 ms no analógico,
+    2 ms no I2C) é reduzido só quando o limite de roda é grande; com o limite
+    original de 100 rad/s ele continua cheio.
+    """
+    base_us = 5000 if settings.read_mode == "ANALOG" else 2000
+    wheel_limit_rad_s = max(settings.wheel_limit_mrad_s / 1000.0, 1e-9)
+    largest_us = math.floor(0.9 * (math.pi / 2.0) / wheel_limit_rad_s * 1e6)
+    return max(1000, min(base_us, largest_us))
+
 
 PHASES = {
     "stop": (0.00, "Preparando a calibração"),
     "read": (0.02, "Lendo os ajustes da placa"),
     "configure": (0.05, "Preparando a aquisição e os limites do ensaio"),
     "offsets_wheel": (0.08, "Aguardando offsets; deixe a haste apoiada no batente"),
-    "align_wheel": (0.12, "0/2 · Alinhando o motor; mantenha a haste no batente"),
+    "align_wheel": (0.12, "0/2 · Alinhando o motor; deixe a haste apoiada no batente"),
     "wheel_rest": (0.18, "Aguardando a roda parar"),
-    "wheel": (0.22, "0/2 · Medindo a roda; mantenha a haste no batente até o aviso 1/2"),
+    "wheel": (0.22, "0/2 · Medindo a roda; deixe a haste apoiada no batente, sem segurar, "
+                     "até o aviso 1/2"),
     "wheel_stop": (0.30, "Concluindo a medição da roda"),
     "compute_wheel": (0.32, "Calculando o modelo da roda"),
     "wait_identification": (0.35, "1/2 · Leve a haste perto da vertical, aguarde 2 s e solte sem empurrar"),
@@ -99,6 +133,7 @@ class LqrCalibration:
         self.last_sample_s = now_s
         self.last_board_us = 0
         self.pendulum_speed_rad_s = 0.0
+        self.pendulum_still = False
         self.waiting_for_support = False
         self.history = deque(maxlen=64)
         self.still_since_s = None
@@ -243,12 +278,17 @@ class LqrCalibration:
         if alignment_mv < 100:
             raise ValueError("Corrente disponível insuficiente para alinhar o motor")
         analog = original.read_mode == "ANALOG"
-        self.settings = replace(original, motor_period_us=5000 if analog else 2000,
+        self.settings = replace(original,
+                                motor_period_us=calibration_motor_period_us(original),
                                 pendulum_period_us=5000,
                                 # Quatro conversões reduzem o ruído ADC. Os
                                 # períodos maiores permitem concluir a aquisição.
                                 oversampling=4 if analog else original.oversampling,
-                                telemetry_enabled=1, telemetry_period_ms=5, control_period_us=5000,
+                                telemetry_enabled=1, telemetry_period_ms=5,
+                                # O LQR mantém o período ativo: identify_pendulum o grava
+                                # no modelo e design_settings/tune_analog_lqr calculam os
+                                # ganhos para ele, que é o que o SET e o SAVE aplicam.
+                                control_period_us=original.control_period_us,
                                 filter_type=0 if analog else original.filter_type,
                                 filter_order=1 if analog else original.filter_order,
                                 motor_filter_cutoff_hz=40, pendulum_filter_cutoff_hz=30 if analog else 20,
@@ -310,8 +350,18 @@ class LqrCalibration:
             self._enter(after, now_s)
 
     def _sample(self, sample, now_s):
+        if self.phase == "tune":
+            # A sintonia bloqueia a thread da serial em blocos de segundos; os
+            # quadros que chegam nesse intervalo não são usados e podem estar
+            # truncados. Só manter o mais recente, sem checar lacuna.
+            self.last_board_us = sample.time_us
+            self.latest_sample, self.last_sample_s = sample, now_s
+            return
         if sample.time_us < self.last_board_us:
             raise ValueError("A placa reiniciou durante a calibração")
+        if self.last_board_us and sample.time_us - self.last_board_us > BOARD_GAP_LIMIT_US:
+            # Timestamps do firmware: lacuna real de aquisição, não atraso do host.
+            raise ValueError("A aquisição deixou de atualizar durante a calibração")
         self.last_board_us = sample.time_us
         self.latest_sample, self.last_sample_s = sample, now_s
         if self.settings is None or self.phase in ("stop", "read", "configure", "save", "verify_saved"):
@@ -340,10 +390,14 @@ class LqrCalibration:
             self.history.append((sample.pendulum_time_us, angle))
         speed, still = position_motion(self.history)
         self.pendulum_speed_rad_s = speed
+        self.pendulum_still = still
         if self.phase in ("wheel", "identify"):
             self.readings.append((now_s, sample))
-        if self.phase == "wheel" and abs(math.remainder(angle - self.rest_angle_rad, math.tau)) > math.radians(1):
-            raise ValueError("A haste saiu do apoio durante a medição da roda; inicie com ela no batente")
+        if self.phase == "wheel" and not self._wheel_support_ok(angle, speed):
+            raise ValueError(
+                "A haste saiu do apoio durante a medição da roda "
+                f"(θ {math.degrees(angle):+.1f}°, {speed:+.2f} rad/s); "
+                "deixe-a apoiada no batente, sem segurar, e repita")
         if self.phase in ("wait_identification", "wait_validation"):
             if self.phase == "wait_identification":
                 excursion = abs(math.remainder(angle - self.rest_angle_rad, math.tau))
@@ -389,6 +443,21 @@ class LqrCalibration:
         elif self.phase == "validate":
             self.validation.append((now_s, math.remainder(angle, math.tau)))
 
+    def _wheel_support_ok(self, angle, speed):
+        """Apoio durante a excitação da roda: faixa do batente e repouso.
+
+        A reação dos pulsos e a folga do batente mexem alguns décimos de grau no
+        ângulo. Comparar com o ângulo inicial dentro de 1° abortava a medição
+        por movimento pequeno; o que invalida o ensaio é a haste sair do apoio
+        (fora de 80-100° com o zero conhecido) ou ganhar velocidade.
+        """
+        if abs(speed) > .15:
+            return False
+        known_zero = (self.original is not None
+                      and (self.original.pendulum_zero_mdeg != 0
+                           or self.original.lqr_angle_gain_micro != 0))
+        return not known_zero or stop_rest_angle_ok(angle)
+
     def _valid_acquisition(self, sample):
         return (sample.read_mode == self.settings.read_mode and sample.pendulum_valid and sample.motor_valid
                 and max(sample.pendulum_age_ms, sample.motor_age_ms) * 1000 <= self.settings.sample_timeout_us)
@@ -401,13 +470,18 @@ class LqrCalibration:
     def _tick(self, now_s):
         elapsed = now_s - self.phase_started_s
         if self.pending is not None:
-            timeout_s = .06 if self.pending[1] == "MOTOR" else 3
+            timeout_s = MOTOR_REPLY_TIMEOUT_S if self.pending[1] == "MOTOR" else 3
             if now_s - self.pending[2] > timeout_s:
                 raise ValueError("Sem confirmação serial no prazo da calibração")
         if self.phase in ("rollback", "rollback_stop"):
             return
-        if self.settings is not None and self.phase not in ("stop", "read", "configure", "save", "verify_saved"):
-            if now_s - self.last_sample_s > (.5 if self.phase == "tune" else .15):
+        if self.settings is not None and self.phase not in (
+                "stop", "read", "configure", "tune", "save", "verify_saved"):
+            # A sintonização roda em blocos de segundos na thread da serial
+            # (várias simulações por candidato); nesse intervalo nenhuma amostra
+            # é processada, mas a placa continua adquirindo. As fases seguintes
+            # voltam a exigir amostra fresca antes de aplicar/validar.
+            if now_s - self.last_sample_s > HOST_LIVENESS_LIMIT_S:
                 raise ValueError("A aquisição deixou de atualizar durante a calibração")
         if self.phase == "tune":
             try:
@@ -420,13 +494,31 @@ class LqrCalibration:
                 self.model["state_weights"] = self.tuning_result["state_weights"]
                 self.model["torque_weight"] = self.tuning_result["torque_weight"]
                 self.settings = replace(self.settings, **self.tuning_result["settings"])
+                # A sintonia roda em bloco: o buffer serial ficou para trás e os
+                # primeiros quadros após retomar podem não ser contíguos. Zerar
+                # a referência evita abortar por uma lacuna que é só do host.
+                self.last_board_us = 0
+                self.history.clear()
+                self.last_sample_s = now_s
                 self._enter("apply", now_s)
         elif self.phase in ("offsets_wheel", "offsets_validation") and elapsed >= 1.5 and self.pending is None:
             if self.latest_sample is not None and self._valid_acquisition(self.latest_sample):
                 known_zero = (self.phase == "offsets_validation" or self.original.pendulum_zero_mdeg != 0
                               or self.original.lqr_angle_gain_micro != 0)
                 angle = math.remainder(self.latest_sample.pendulum_angle_rad, math.tau)
-                if (known_zero and abs(angle) < math.radians(35)) or abs(self.pendulum_speed_rad_s) > .15:
+                if known_zero:
+                    # Com o zero do centro aplicado, o apoio fica em ~±90°. Não
+                    # avançar para o alinhamento com a haste fora do batente: o
+                    # torque de reação da medição da roda derrubaria a haste.
+                    if not stop_rest_angle_ok(angle) or abs(self.pendulum_speed_rad_s) > .15:
+                        if now_s - self.last_notice_s >= .5:
+                            self._notice(
+                                "0/2 · Apoie a haste no batente (θ ≈ ±90°; atual "
+                                f"{math.degrees(angle):+.1f}°). Se o θ no apoio não fica perto de ±90°, "
+                                "refaça o centro dos batentes e aplique.")
+                            self.last_notice_s = now_s
+                        return
+                elif abs(self.pendulum_speed_rad_s) > .15:
                     if not self.waiting_for_support:
                         self._notice("0/2 · Apoie a haste no batente e aguarde. Levante somente no aviso 1/2 ou 2/2.")
                         self.waiting_for_support = True
@@ -436,8 +528,19 @@ class LqrCalibration:
             target = "offsets_wheel" if self.alignment_retry_target == "align_wheel" else "offsets_validation"
             self._send("SET", now_s, target, settings=self.settings)
         elif self.phase == "wheel_rest" and elapsed >= .7:
-            if self.latest_control is not None and abs(self.latest_control.wheel_speed_urad_s) < 1000000:
+            known_zero = self.original.pendulum_zero_mdeg != 0 or self.original.lqr_angle_gain_micro != 0
+            angle = math.remainder(self.latest_sample.pendulum_angle_rad, math.tau)
+            wheel_stopped = (self.latest_control is not None
+                             and abs(self.latest_control.wheel_speed_urad_s) < 1000000)
+            if (wheel_stopped and self.pendulum_still
+                    and (not known_zero or stop_rest_angle_ok(angle))):
                 self._enter("wheel", now_s)
+            elif now_s - self.last_notice_s >= .5:
+                # A excitação da roda só começa com a haste apoiada e parada.
+                self._notice("0/2 · Aguardando a roda parar com a haste apoiada no batente "
+                             f"(θ ≈ ±90°; atual {math.degrees(angle):+.1f}°). Se o θ no apoio não fica "
+                             "perto de ±90°, refaça o centro dos batentes e aplique.")
+                self.last_notice_s = now_s
         elif self.phase in ("wheel", "identify"):
             if self.phase == "identify" and elapsed >= .32 and not self.probe_stopped:
                 self._stop_probe(now_s)
@@ -450,7 +553,8 @@ class LqrCalibration:
             elif self.phase == "identify" and elapsed >= 3:
                 raise ValueError("A haste não completou a queda livre; solte sem segurar")
         elif self.phase == "validate":
-            if now_s - self.last_control_s > .2 or (elapsed > .25 and not self.validation_enabled_seen):
+            if (now_s - self.last_control_s > HOST_LIVENESS_LIMIT_S
+                    or (elapsed > HOST_LIVENESS_LIMIT_S and not self.validation_enabled_seen)):
                 raise ValueError("Sem confirmação contínua do controle ativado durante a validação")
             if elapsed >= 25:
                 tail = [angle for host_s, angle in self.validation if host_s >= now_s - 10]
@@ -479,8 +583,14 @@ class LqrCalibration:
                 raise ValueError("A placa não confirmou a ponte desligada ao concluir")
         # Nas duas esperas a ponte está desligada. Aguardar o operador não
         # exige repetir os ensaios; aquisição e conexão continuam supervisionadas.
-        if self.phase in ("align_wheel", "align_validation", "wheel_rest") and elapsed > 15:
-            raise ValueError("O alinhamento ou o repouso da roda não foi concluído")
+        if self.phase in ("align_wheel", "align_validation") and elapsed > 15:
+            raise ValueError("O alinhamento não foi concluído")
+        if self.phase == "wheel_rest" and elapsed > 15:
+            angle = math.remainder(self.latest_sample.pendulum_angle_rad, math.tau)
+            raise ValueError(
+                "A medição da roda não foi iniciada por falta de apoio nos batentes: mantenha a haste "
+                f"apoiada e parada num batente (θ ≈ ±90°; atual {math.degrees(angle):+.1f}°). Se o θ no "
+                "apoio não fica perto de ±90°, refaça o centro dos batentes e aplique.")
         if self.phase in ("align_wheel", "align_validation") and self.alignment_failed_at is not None:
             if now_s - self.alignment_failed_at > .12:
                 fault = self.latest_control.fault if self.latest_control is not None else 0
@@ -504,7 +614,8 @@ class LqrCalibration:
                     if self.phase == "validate":
                         if event.enabled:
                             self.validation_enabled_seen = True
-                        elif self.validation_enabled_seen or now_s - self.phase_started_s > .15:
+                        elif (self.validation_enabled_seen
+                              or now_s - self.phase_started_s > HOST_LIVENESS_LIMIT_S):
                             raise ValueError("Validação interrompida: " + FAULT_LABELS[event.fault])
                         self.validation_limits["torque_peak_nm"] = max(
                             self.validation_limits["torque_peak_nm"], abs(event.torque_unm) / 1e6)

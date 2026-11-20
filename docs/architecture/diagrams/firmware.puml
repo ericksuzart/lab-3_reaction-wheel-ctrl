@@ -74,7 +74,7 @@ class NVSManager {
   + load_blob(key, data, length): esp_err_t
   + save_blob(key, data, length): esp_err_t
 }
-rectangle "acquisition_task\nCPU0 | prioridade 10\nTimer de 1 ms; períodos por encoder.\nADC2/I2C, filtros e ajustes." as acquisition
+rectangle "acquisition_task\nCPU0 | prioridade 10\nTimer no próximo prazo; grade por encoder.\nADC2/I2C, filtros e ajustes." as acquisition
 rectangle "control_task\nCPU1 | prioridade 10\nFOC a cada 500 us; LQR configurável.\nTorque/velocidade/posição com novas amostras.\nIdentificação, limites e parada." as control
 rectangle "bench_link_task\nCPU0 | prioridade 2\nUART, comandos, heartbeat,\ntelemetria, ADC/offsets, pulsos R/L, reset/memória\ne SAVE desarmado." as link
 AS5600_driver *-- LowPassFilter

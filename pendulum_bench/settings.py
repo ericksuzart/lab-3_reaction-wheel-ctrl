@@ -92,7 +92,7 @@ SETTING_LIMITS = {
     "pendulum_reverse": (0, 1),
     "telemetry_enabled": (0, 1),
     "telemetry_period_ms": (2, 10000),
-    "filter_type": (0, 1),
+    "filter_type": (0, 2),
     "filter_order": (1, 64),
     "motor_supply_mv": (12000, 24000),
     "pendulum_filter_cutoff_hz": (1, 1000),
@@ -165,6 +165,8 @@ def validate_settings(settings):
         raise ValueError("IIR: escolha uma ordem entre 1 e 10")
     if settings.filter_type == 1 and settings.filter_order < 2:
         raise ValueError("FIR: escolha uma ordem entre 2 e 64")
+    if settings.filter_type == 2 and not 1 <= settings.filter_order <= 64:
+        raise ValueError("Sem filtro: escolha uma ordem entre 1 e 64 (ignorada) ou deixe 1")
     if settings.read_mode == "ANALOG":
         for name, label in (("motor", "motor"), ("pendulum", "haste")):
             cutoff_hz = getattr(settings, f"{name}_filter_cutoff_hz")

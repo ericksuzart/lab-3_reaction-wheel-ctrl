@@ -33,6 +33,21 @@ static void warm(Controller & controller, const BenchSettings & settings)
     assert(controller.get_state().ready);
 }
 
+static void warm_fast(Controller & controller, const BenchSettings & settings)
+{
+    controller.apply_settings(settings);
+    controller.update(samples_at(100000, 0.0, 0.0), 100000);
+    controller.update(samples_at(101000, 0.0, 0.0), 101000);
+    assert(controller.get_state().ready);
+}
+
+// Ângulo de 12 bits como o AS5600 entrega: degrau de 2π/4096.
+static float quantized_angle(double angle_rad)
+{
+    const double step = full_turn_rad / 4096.0;
+    return static_cast<float>(std::round(angle_rad / step) * step);
+}
+
 int main()
 {
     BenchSettings settings = configured();
@@ -88,13 +103,37 @@ int main()
     controller.update(samples, 110000);
     assert(controller.get_state().fault == ControlFault::INVALID_SAMPLE);
 
+    // Lacunas e amostras inválidas com o controle desligado (settle de
+    // ADC/CONF, gravação na NVS, troca de ajustes) só reiniciam a estimação;
+    // não podem latchear falha nem impedir o próximo ENABLE.
+    warm(controller, settings);
+    assert(!controller.get_state().enabled);
+    controller.update(samples_at(115000, 0, 0), 115000);  // 10 ms > 1,5 * 5 ms
+    assert(controller.get_state().fault == ControlFault::NONE);
+    assert(!controller.get_state().ready);
+    controller.update(samples_at(120000, 0, 0), 120000);
+    controller.update(samples_at(125000, 0, 0), 125000);
+    assert(controller.get_state().ready);
+    assert(controller.enable());
+    controller.disable();
+    samples = samples_at(130000, 0, 0);
+    samples.pendulum.valid = false;
+    controller.update(samples, 130000);
+    assert(controller.get_state().fault == ControlFault::NONE);  // desligado
+    assert(!controller.get_state().ready);
+    controller.update(samples_at(135000, 0, 0), 135000);
+    controller.update(samples_at(140000, 0, 0), 140000);
+    assert(controller.get_state().ready);
+    assert(controller.enable());
+
     settings.wheel_limit_mrad_s = 1000;
     warm(controller, configured());
     controller.apply_settings(settings);
     controller.update(samples_at(100000, 0, 0), 100000);
     controller.update(samples_at(105000, 0, 0), 105000);
     assert(controller.enable());
-    controller.update(samples_at(110000, 0, 0.02), 110000);
+    // A regressão suaviza a derivada; um degrau maior produz o mesmo limite.
+    controller.update(samples_at(110000, 0, 0.05), 110000);
     assert(controller.get_state().fault == ControlFault::WHEEL_LIMIT);
     settings = configured();
     settings.torque_limit_unm = 100000;
@@ -114,4 +153,35 @@ int main()
       settings.lqr_wheel_rate_gain_micro = 0;
     warm(controller, settings);
     assert(!controller.enable());
+
+    // Estimador de velocidade por regressão: rampa de 1 rad/s a 1 ms com
+    // quantização de 12 bits deve convergir para perto de 1 rad/s.
+    BenchSettings fast = configured();
+    fast.pendulum_period_us = fast.motor_period_us = 1000;
+    fast.pendulum_rate_cutoff_hz = fast.motor_rate_cutoff_hz = 50.0F;
+    warm_fast(controller, fast);
+    double position = 0.0;
+    int64_t time_us = 101000;
+    for (int i = 0; i < 80; ++i)
+    {
+        time_us += 1000;
+        controller.update(samples_at(time_us, quantized_angle(position), 0.0), time_us);
+        position += 0.001;  // 1 rad/s
+    }
+    assert(std::abs(controller.get_state().pendulum_speed_rad_s - 1.0F) < 0.2F);
+
+    // Um único degrau de quantização saindo do repouso não pode virar um pico
+    // de velocidade: a regressão distribui o degrau na janela de ~6-8 ms.
+    warm_fast(controller, fast);
+    time_us = 101000;
+    for (int i = 0; i < 20; ++i)
+    {
+        time_us += 1000;
+        controller.update(samples_at(time_us, 0.0, 0.0), time_us);
+    }
+    time_us += 1000;
+    controller.update(samples_at(time_us, full_turn_rad / 4096.0F, 0.0), time_us);
+    time_us += 1000;
+    controller.update(samples_at(time_us, full_turn_rad / 4096.0F, 0.0), time_us);
+    assert(std::abs(controller.get_state().pendulum_speed_rad_s) < 0.1F);
 }

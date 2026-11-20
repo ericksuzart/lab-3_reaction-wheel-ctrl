@@ -6,7 +6,8 @@
 enum class FilterType : uint32_t
 {
     IIR,
-    FIR
+    FIR,
+    NONE
 };
 
 // IIR Butterworth (ordens 1..10) em cascata de seções ou FIR sinc com janela

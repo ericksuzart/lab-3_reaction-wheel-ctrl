@@ -32,7 +32,7 @@ class SettingsCatalogTests(unittest.TestCase):
         for label in SETTING_LABELS.values():
             self.assertTrue(label.strip())
         self.assertEqual(set(READ_MODE_LABELS.values()), {"ANALOG", "I2C"})
-        self.assertEqual(set(FILTER_TYPE_LABELS.values()), {0, 1})
+        self.assertEqual(set(FILTER_TYPE_LABELS.values()), {0, 1, 2})
 
     def test_scales_and_steps_cover_every_numeric_field(self):
         numeric = set(SETTINGS_FIELDS) - {
@@ -217,6 +217,13 @@ class SettingsFormTests(unittest.TestCase):
         form = settings_to_form(settings)
         self.assertEqual(form["read_mode"], "I2C")
         self.assertEqual(form["filter_type"], "FIR · Hamming")
+        self.assertEqual(form_to_settings(form, BenchSettings()), settings)
+
+    def test_no_filter_label_round_trip(self):
+        settings = replace(BenchSettings(), filter_type=2, filter_order=1)
+        validate_settings(settings)
+        form = settings_to_form(settings)
+        self.assertEqual(form["filter_type"], "Sem filtro")
         self.assertEqual(form_to_settings(form, BenchSettings()), settings)
 
     def test_invalid_values_are_rejected(self):

@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 
+from .agent_bridge import DEFAULT_AGENT_PORT
 from .discovery import CHOOSE, CONNECT, SCAN_RETRY_S, scan_decision, scan_ports
 from .gui_process import run_gui
 from .protocol import DEFAULT_BAUD
@@ -135,9 +136,16 @@ def main(argv=None):
     parser.add_argument(
         "--list-ports", action="store_true", help="Verificar as portas USB e listar quais têm o firmware"
     )
+    parser.add_argument(
+        "--agent-port", type=int, default=DEFAULT_AGENT_PORT,
+        help=f"Porta local da ponte do agente (padrão: {DEFAULT_AGENT_PORT})",
+    )
+    parser.add_argument("--no-agent", action="store_true", help="Não abrir a ponte local do agente")
     args = parser.parse_args(argv)
     if args.baud <= 0 or not math.isfinite(args.window) or not 0 < args.window <= 300:
         parser.error("--baud deve ser positivo; --window deve estar entre 0 e 300 s")
+    if not 1 <= args.agent_port <= 65535:
+        parser.error("--agent-port deve estar entre 1 e 65535")
     try:
         if args.list_ports:
             print_ports(scan_ports(args.baud))

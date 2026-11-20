@@ -178,7 +178,7 @@ void test_validation_and_preserved_configuration()
         assert(!LowPassFilter::can_configure(type, order, 10.0, 0));
         assert(!LowPassFilter::can_configure(type, 0, 100.0, 1000));
     }
-    assert(!LowPassFilter::can_configure(static_cast<FilterType>(2), 2, 100.0, 1000));
+    assert(!LowPassFilter::can_configure(static_cast<FilterType>(3), 2, 100.0, 1000));
     assert(LowPassFilter::can_configure(FilterType::IIR, LowPassFilter::maximum_iir_order,
                                         100.0, 1000));
     assert(!LowPassFilter::can_configure(FilterType::IIR, LowPassFilter::maximum_iir_order + 1,
@@ -265,6 +265,28 @@ void test_orders_and_stability()
     assert(!LowPassFilter::can_configure(FilterType::IIR, 11, 100.0, 1000));
 }
 
+void test_no_filter_bypass()
+{
+    // FilterType::NONE é o bypass usado para comparar o equilíbrio sem filtro.
+    LowPassFilter filter;
+    assert(LowPassFilter::can_configure(FilterType::NONE, 1, 10.0, 1000));
+    assert(LowPassFilter::can_configure(FilterType::NONE, 64, 490.0, 1000));
+    assert(!LowPassFilter::can_configure(FilterType::NONE, 0, 10.0, 1000));
+    assert(filter.configure(FilterType::NONE, 1, 10.0, 1000));
+    for (int index = 0; index < 1000; ++index)
+    {
+        const float value = index % 2 == 0 ? 12.5F : -12.5F;
+        assert(filter.process(value) == value);
+    }
+    // Voltar para IIR filtra de novo; voltar para NONE volta ao bypass puro.
+    assert(filter.configure(FilterType::IIR, 1, 10.0, 1000));
+    assert(filter.process(0.0F) == 0.0F);
+    const float filtered = filter.process(10.0F);
+    assert(filtered > 0.0F && filtered < 10.0F);
+    assert(filter.configure(FilterType::NONE, 1, 10.0, 1000));
+    assert(filter.process(10.0F) == 10.0F);
+}
+
 void test_unconfigured_filter()
 {
     static_assert(std::is_trivially_copyable<LowPassFilter>::value,
@@ -294,6 +316,8 @@ int main(int argument_count, char ** arguments)
         test_dc_reset_and_invalid_samples();
     if (selected == "all" || selected == "stability")
         test_orders_and_stability();
+    if (selected == "all" || selected == "none")
+        test_no_filter_bypass();
     if (selected == "all" || selected == "unconfigured")
         test_unconfigured_filter();
 }

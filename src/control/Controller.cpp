@@ -37,8 +37,8 @@ void Controller::apply_settings(const BenchSettings & requested)
       1.0F / (2.0F * pi_f * static_cast<float>(settings.pendulum_rate_cutoff_hz));
     motor_rate_time_constant_s =
       1.0F / (2.0F * pi_f * static_cast<float>(settings.motor_rate_cutoff_hz));
-    pendulum_speed_scale = 1000000.0F / static_cast<float>(settings.pendulum_period_us);
-    motor_speed_scale = 1000000.0F / static_cast<float>(settings.motor_period_us);
+    reset_rate_window(pendulum_rate_window);
+    reset_rate_window(motor_rate_window);
     balance_recovering_angle_rad = static_cast<float>(
       std::min(static_cast<double>(M_PI / 36.0), settings.pendulum_limit_mdeg * M_PI / 360000.0));
     balance_max_reference_rad = static_cast<float>(
@@ -76,42 +76,93 @@ ControlFault Controller::check_samples(const EncoderSamples & samples, int64_t n
     return ControlFault::NONE;
 }
 
+void Controller::reset_rate_window(RateWindow & window)
+{
+    window = {};
+}
+
 bool Controller::estimate_speed(const AngleSample & sample,
                                 AngleSample & previous,
+                                RateWindow & window,
                                 bool & ready,
                                 float & speed_rad_s,
                                 uint32_t period_us,
-                                float time_constant_s,
-                                float speed_scale)
+                                float time_constant_s)
 {
     if (sample.time_us == previous.time_us)
         return true;  // FOC pode repetir a amostra; não derivar novamente.
     if (previous.time_us == 0)
     {
         previous = sample;
+        reset_rate_window(window);
+        window.time_us[0] = sample.time_us;
+        window.angle_rad[0] = sample.angle_rad;
+        window.last_unwrapped_rad = sample.angle_rad;
+        window.initialized = true;
+        window.count = 1;
+        window.head = 1;
         return true;
     }
     const int64_t elapsed_us = sample.time_us - previous.time_us;
     if (elapsed_us <= 0 || elapsed_us > period_us * 3 / 2)
         return false;
     // angle_difference(float, float) de angle_math.h cobre a passagem de 0/2π
-    // sem fmod/remainder (o mesmo helper antes duplicado aqui).
-    const float difference_rad = angle_difference(sample.angle_rad, previous.angle_rad);
-    // Caso comum (intervalo nominal): multiplica pelo recíproco pré-calculado.
-    // Fora dele, uma divisão float cobre o dt real (mais barata que a double).
-    const float derivative_rad_s =
-      elapsed_us == static_cast<int64_t>(period_us)
-        ? difference_rad * speed_scale
-        : difference_rad / (static_cast<float>(elapsed_us) * microseconds_to_seconds);
-    if (!std::isfinite(derivative_rad_s) || std::abs(derivative_rad_s) > 2000.0F)
+    // e mantém o ângulo contínuo dentro da janela.
+    window.last_unwrapped_rad +=
+      static_cast<double>(angle_difference(sample.angle_rad, previous.angle_rad));
+    window.time_us[window.head] = sample.time_us;
+    window.angle_rad[window.head] = window.last_unwrapped_rad;
+    window.head = (window.head + 1) % RateWindow::capacity;
+    if (window.count < RateWindow::capacity)
+        ++window.count;
+
+    // Janela alvo de ~6 ms (limitada a 3–12 ms e à capacidade): a diferença de
+    // uma amostra a 1 ms tem ruído de quantização de 1,53 rad/s; a regressão
+    // sobre a janela reduz o ruído sem o atraso de um passa-baixas lento.
+    const int64_t target_span_us =
+      std::clamp<int64_t>(6 * static_cast<int64_t>(period_us), 3000, 12000);
+    const int64_t newest_us = sample.time_us;
+    while (window.count > 3)
+    {
+        const int oldest = (window.head + RateWindow::capacity - window.count) % RateWindow::capacity;
+        if (newest_us - window.time_us[oldest] <= target_span_us)
+            break;
+        --window.count;
+    }
+
+    const int count = window.count;
+    const int oldest = (window.head + RateWindow::capacity - count) % RateWindow::capacity;
+    double mean_x = 0.0;
+    double mean_y = 0.0;
+    for (int i = 0; i < count; ++i)
+    {
+        const int offset = (oldest + i) % RateWindow::capacity;
+        mean_x += static_cast<double>(window.time_us[offset] - newest_us) * microseconds_to_seconds;
+        mean_y += window.angle_rad[offset];
+    }
+    mean_x /= count;
+    mean_y /= count;
+    double sxx = 0.0;
+    double sxy = 0.0;
+    for (int i = 0; i < count; ++i)
+    {
+        const int offset = (oldest + i) % RateWindow::capacity;
+        const double dx =
+          static_cast<double>(window.time_us[offset] - newest_us) * microseconds_to_seconds - mean_x;
+        sxx += dx * dx;
+        sxy += dx * (window.angle_rad[offset] - mean_y);
+    }
+    if (sxx <= 0.0)
         return false;
-    // Um passo do AS5600 a cada 5 ms corresponde a 0,307 rad/s. Filtrar a
-    // derivada reduz esse degrau sem atrasar o ângulo nem repetir a integração.
-    // Passa-baixas de primeira ordem, com dt real e o corte do encoder.
+    const double slope_rad_s = sxy / sxx;
+    if (!std::isfinite(slope_rad_s) || std::abs(slope_rad_s) > 2000.0)
+        return false;
+    // O passa-baixas de primeira ordem continua depois da regressão, com dt
+    // real, para manter o comportamento dos cortes de velocidade configurados.
     const float dt_s = static_cast<float>(elapsed_us) * microseconds_to_seconds;
     const float weight = dt_s / (time_constant_s + dt_s);
-    speed_rad_s = ready ? speed_rad_s + weight * (derivative_rad_s - speed_rad_s)
-                       : derivative_rad_s;
+    const float slope = static_cast<float>(slope_rad_s);
+    speed_rad_s = ready ? speed_rad_s + weight * (slope - speed_rad_s) : slope;
     previous = sample;
     ready = true;
     return true;
@@ -131,24 +182,32 @@ void Controller::update(const EncoderSamples & samples, int64_t now_us)
     ControlFault fault = check_samples(samples, now_us);
     if (fault == ControlFault::NONE && (!estimate_speed(samples.pendulum,
                                                         previous_pendulum,
+                                                        pendulum_rate_window,
                                                         pendulum_ready,
                                                         state.pendulum_speed_rad_s,
                                                         settings.pendulum_period_us,
-                                                        pendulum_rate_time_constant_s,
-                                                        pendulum_speed_scale) ||
+                                                        pendulum_rate_time_constant_s) ||
                                         !estimate_speed(samples.motor,
                                                         previous_motor,
+                                                        motor_rate_window,
                                                         motor_ready,
                                                         state.wheel_speed_rad_s,
                                                         settings.motor_period_us,
-                                                        motor_rate_time_constant_s,
-                                                        motor_speed_scale)))
+                                                        motor_rate_time_constant_s)))
         fault = ControlFault::SAMPLE_TIMING;
 
     if (fault != ControlFault::NONE)
     {
-        trip(fault);
+        // Com o controle desligado, qualquer amostra transitória (settle do
+        // ADC/CONF, lacuna da NVS, leitura inválida na troca de ajustes) só
+        // reinicia a estimação. Latchear falha aqui deixaria a placa com
+        // bloqueio de ENABLE sem motivo depois de um SET/SAVE. Com o controle
+        // ligado as proteções continuam latcheando normalmente.
+        if (state.enabled)
+            trip(fault);
         previous_pendulum = previous_motor = {};
+        reset_rate_window(pendulum_rate_window);
+        reset_rate_window(motor_rate_window);
         pendulum_ready = motor_ready = state.ready = false;
         return;
     }

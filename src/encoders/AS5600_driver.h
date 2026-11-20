@@ -32,6 +32,10 @@ class AS5600_driver
     void commit_settings(const BenchSettings & requested);
     void cancel_settings();
     AngleSample read_angle();
+    // Em aquisições abaixo de 2 ms a conferência de CONF_H/L sai deste passe:
+    // a task de aquisição chama service_config() depois das duas leituras, para
+    // o custo (~330 us) não deslocar o timestamp das amostras.
+    void service_config();
 
    private:
     esp_err_t ensure_configuration(AngleSample & sample);
@@ -66,11 +70,27 @@ class AS5600_driver
     float previous_angle_rad = 0.0F;
     bool filter_initialized = false;
     // A conferência de CONF_H/L vale por 100 ms nos dois modos; commit_settings
-    // zera o prazo para conferir logo após aplicar ajustes.
+    // zera o prazo para conferir logo após aplicar ajustes. As conferências dos
+    // dois encoders ficam defasadas (motor na grade de 100 ms, haste em 100 ms
+    // + 50 ms) para não caírem no mesmo passe em taxas altas.
     int64_t next_config_check_us = 0;
+    // Falhas consecutivas de I2C na conferência de CONF. Depois de três, o
+    // barramento é resetado para recuperar de um lock-up sem exigir reboot.
+    uint32_t config_error_streak = 0;
+    int64_t next_config_check_deadline(int64_t now_us) const;
+    // No passe em que a conferência de CONF rodou, a referência I2C de
+    // comparação (~390 us) é pulada: somar as duas transações estouraria a
+    // guarda de 1,5 período do estimador na aquisição de 2 ms.
+    bool config_checked_this_sample = false;
     // No modo analógico, a referência I2C de comparação é lida a cada quatro
     // amostras; a posição no ciclo indica se esta amostra atualiza ou reaproveita.
     uint32_t i2c_reference_counter = 0;
+    // A referência é diagnóstico. Em aquisição abaixo de 2 ms (mais de 500 Hz)
+    // ela deixa de ser lida: a transação de ~390 us encostaria na guarda de 1,5
+    // período do estimador. A conferência de CONF continua, fora do passe.
+    bool reference_enabled = true;
+    bool deferred_config = false;
+    bool settle_pending = false;
     // Zero e sentido derivados dos ajustes. Antes eram recalculados a cada
     // amostra em adjust_angle, pagando uma divisão double por leitura.
     float direction = 1.0F;

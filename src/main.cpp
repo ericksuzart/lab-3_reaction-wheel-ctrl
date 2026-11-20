@@ -23,6 +23,7 @@
 
 #include "control/Controller.h"
 #include "encoders/AS5600_driver.h"
+#include "encoders/acquisition_schedule.h"
 #include "motor/MotorDriver.h"
 #include "sdkconfig.h"
 #include "storage/NVSManager.h"
@@ -140,16 +141,6 @@ static void acquisition_tick(void * argument)
         xTaskNotifyGive(bench_task_handle);
 }
 
-static void advance_deadline(int64_t now_us,
-                             uint32_t period_us,
-                             int64_t & deadline_us,
-                             uint32_t & missed_periods)
-{
-    const int64_t elapsed_periods = (now_us - deadline_us) / period_us + 1;
-    missed_periods += static_cast<uint32_t>(elapsed_periods - 1);
-    deadline_us += elapsed_periods * period_us;
-}
-
 static void acquisition_task(void *)
 {
     BenchSettings settings = initial_settings;
@@ -172,7 +163,6 @@ static void acquisition_task(void *)
     esp_timer_handle_t timer = nullptr;
 
     ESP_ERROR_CHECK(esp_timer_create(&timer_config, &timer));
-    ESP_ERROR_CHECK(esp_timer_start_periodic(timer, 1000));
 
     while (true)
     {
@@ -207,7 +197,7 @@ static void acquisition_task(void *)
         int64_t now_us = esp_timer_get_time();
         if (now_us >= next_motor_us)
         {
-            advance_deadline(
+            advance_acquisition_deadline(
               now_us, settings.motor_period_us, next_motor_us, samples.motor_missed_periods);
             samples.motor = motor_encoder.read_angle();
             // Não reter o ângulo do motor durante a leitura do outro encoder.
@@ -219,14 +209,20 @@ static void acquisition_task(void *)
 
         if (now_us >= next_pendulum_us)
         {
-            advance_deadline(now_us,
-                             settings.pendulum_period_us,
-                             next_pendulum_us,
-                             samples.pendulum_missed_periods);
+            advance_acquisition_deadline(now_us,
+                                         settings.pendulum_period_us,
+                                         next_pendulum_us,
+                                         samples.pendulum_missed_periods);
             samples.pendulum = pendulum_encoder.read_angle();
             ++samples.sequence;
             xQueueOverwrite(latest_samples, &samples);
         }
+
+        // Em taxas altas a conferência de CONF roda depois das duas leituras:
+        // ela custa ~330 us e, no início do passe, deslocaria o timestamp da
+        // amostra e encostaria na guarda de 1,5 período.
+        motor_encoder.service_config();
+        pendulum_encoder.service_config();
 
         if (reply_pending)
             xQueueOverwrite(acquisition_replies, &pending_reply);
@@ -235,16 +231,25 @@ static void acquisition_task(void *)
 
         if (settings.telemetry_enabled && now_us >= next_telemetry_us)
         {
-            advance_deadline(now_us,
-                             settings.telemetry_period_ms * 1000,
-                             next_telemetry_us,
-                             telemetry_missed_periods);
+            advance_acquisition_deadline(now_us,
+                                         settings.telemetry_period_ms * 1000,
+                                         next_telemetry_us,
+                                         telemetry_missed_periods);
             telemetry_sequence += telemetry_missed_periods + 1;
             telemetry_missed_periods = 0;
             const TelemetryFrame frame{samples, telemetry_sequence, now_us};
             xQueueOverwrite(telemetry_frames, &frame);
         }
 
+        // Esperar o prazo mais próximo, descontando o trabalho já executado.
+        // A grade periódica de 1 ms arredondava a espera para o próximo tick,
+        // somando até 1 ms de atraso a uma aquisição configurada para 2 ms.
+        const int64_t wait_us = acquisition_wait_us(esp_timer_get_time(),
+                                                    next_motor_us,
+                                                    next_pendulum_us,
+                                                    next_telemetry_us,
+                                                    settings.telemetry_enabled);
+        ESP_ERROR_CHECK(esp_timer_start_once(timer, wait_us));
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     }
 }
@@ -280,6 +285,10 @@ static void IRAM_ATTR control_task(void *)
     // Armar mantém a ponte ligada com alvo zero; o LQR só aplica torque quando habilitado.
     bool armed = false;
     EncoderSamples samples;
+    // Depois de aplicar ajustes, a primeira amostra publicada antes da troca
+    // não pode entrar no estimador: comparada com a amostra de 1 ms do conjunto
+    // novo, ela dispararia a falha 4 de temporização.
+    int64_t controller_not_before_us = 0;
     uint32_t missed_periods = 0;
     int64_t last_wake_us = 0;
     int64_t next_telemetry_us = 0;
@@ -332,6 +341,7 @@ static void IRAM_ATTR control_task(void *)
             controller.apply_settings(settings);
             controller.restore_balance(saved_balance[static_cast<unsigned>(settings.read_mode)]);
             motor_driver.apply_settings(settings);
+            controller_not_before_us = now_us;
             if (driver_initialized)
                 driver_error = ESP_OK;
             applying_settings = false;
@@ -347,7 +357,9 @@ static void IRAM_ATTR control_task(void *)
             xQueuePeek(latest_samples, &samples, 0);
             now_us =
               esp_timer_get_time();  // O timestamp publicado no outro núcleo já pode ter avançado.
-            controller.update(samples, now_us);
+            if (samples.motor.time_us > controller_not_before_us &&
+                samples.pendulum.time_us > controller_not_before_us)
+                controller.update(samples, now_us);
         }
         SettingsCommand command;
         if (xQueueReceive(control_commands, &command, 0) == pdTRUE)

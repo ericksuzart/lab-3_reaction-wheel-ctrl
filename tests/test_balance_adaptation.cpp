@@ -230,7 +230,10 @@ static void check_validation_survives_short_torque_peaks(bool displaced)
         const int64_t now=1000000+step*5000LL;
         const bool pulse=step>0 && step%400==0;
         const float reference=controller.get_state().balance_reference_rad;
-        const float angle=reference+(pulse ? (displaced ? .035F : .012F) : 0);
+        // A regressão da velocidade espalha o pulso de uma amostra na janela;
+        // degraus maiores produzem o mesmo pico de torque que a validação deve
+        // ignorar.
+        const float angle=reference+(pulse ? (displaced ? .055F : .025F) : 0);
         samples.pendulum={wrap_angle(angle),wrap_angle(angle),now,true};
         samples.motor={0,0,now,true};
         controller.update(samples,now);

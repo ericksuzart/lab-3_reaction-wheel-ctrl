@@ -6,12 +6,14 @@ import re
 import sys
 import time
 from collections import deque
-from dataclasses import replace
+from dataclasses import fields, is_dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import dearpygui.dearpygui as dpg
 
+from .agent_bridge import (AGENT_PROTOCOL_VERSION, DEFAULT_AGENT_HOST, DEFAULT_AGENT_PORT,
+                           AgentBridge)
 from .control import (FAULT_LABELS, STAGE_LABELS, motor_diagnostic_text, motor_drive_text,
                      current_sense_text, inductance_text)
 from .calibration import EncoderCalibration
@@ -31,6 +33,14 @@ from .motion import (MODE_LABELS as MOTOR_MODE_LABELS, MotorCommand, motion_text
 CURVE_LABELS = {"raw_curve": "Antes do filtro", "curve": "Após o filtro", "i2c_curve": "I2C"}
 CURVE_SERIES = (("raw_curve", "raw"), ("curve", "filtered"), ("i2c_curve", "i2c"))
 
+# Botões que iniciam rotinas longas e recebem o visual de alternância enquanto rodam.
+MOTOR_TEST_BUTTONS = {"CALIBRATE": "calibrate_motor", "MEASURE_RL": "measure_rl",
+                      "MEASURE_KV": "measure_kv", "TEST_DRIVE": "test_drive"}
+ROUTINE_BUTTONS = ("start_lqr_calibration", "start_vertical_center",
+                   "start_center_calibration", "motor_calibrate", "pendulum_calibrate",
+                   "pendulum_calibrate_center", "calibrate_motor", "measure_rl",
+                   "measure_kv", "test_drive")
+
 _LINK_ERROR_PREFIX = re.compile(r"^[\w.]+(?:Error|Exception):\s*")
 
 
@@ -38,6 +48,43 @@ def link_error_text(message):
     """Remove o tipo da exceção para o operador ver apenas a causa."""
     cause = _LINK_ERROR_PREFIX.sub("", message or "").strip()
     return cause or "erro desconhecido"
+
+
+# A ponte do agente só existe enquanto a GUI está aberta; os limites evitam
+# respostas grandes e mantêm cada quadro curto.
+AGENT_SAMPLE_LIMIT = 600
+AGENT_PENDING_LIMIT = 8
+
+
+def _agent_value(value):
+    """Converte dataclasses e tuplas do estado em valores serializáveis em JSON."""
+    if is_dataclass(value) and not isinstance(value, type):
+        return {field.name: _agent_value(getattr(value, field.name)) for field in fields(value)}
+    if isinstance(value, dict):
+        return {str(key): _agent_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_agent_value(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def _agent_calibration_update(update):
+    """Resumo serializável da calibração automática (o modelo não vai no status)."""
+    if update is None:
+        return None
+    return {"active": update.active, "phase": update.phase,
+            "progress": update.progress, "message": update.message}
+
+
+def _agent_sample(sample):
+    """Amostra do histórico com as idades que a GUI calcula para os encoders."""
+    if sample is None:
+        return None
+    data = _agent_value(sample)
+    data["pendulum_age_ms"] = sample.pendulum_age_ms
+    data["motor_age_ms"] = sample.motor_age_ms
+    return data
 
 
 class BenchWindow:
@@ -50,7 +97,7 @@ class BenchWindow:
             csv_path=getattr(args, "csv", None), raw_log_path=getattr(args, "raw_log", None))
         self.presented_state = BenchState()
         self.twin_panel = TwinPanel()
-        self.history = deque(maxlen=60000)  # 300 s com envio a cada 5 ms.
+        self.history = deque(maxlen=60000)  # 60000 amostras: 300 s a 200 Hz, 120 s a 500 Hz.
         self.latest = None
         self.last_received_s = time.monotonic()
         self.last_plot_s = 0.0
@@ -67,6 +114,9 @@ class BenchWindow:
         self.calibration = None
         self.calibration_stage = None
         self.calibration_deadline_s = 0.0
+        # A calibração usa os ajustes que a placa está executando; enquanto o SET
+        # dela corre, o formulário não pode ser reescrito com o conjunto ativo.
+        self.calibration_applying = False
         self.control_status = None
         self.motion_status = None
         self.motion_torque_initialized = False
@@ -81,14 +131,26 @@ class BenchWindow:
         self.spin_calibration = False
         self.spin_finished = False
         self.center_capture_start_us = None
+        self.vertical_center_calibration = None
         self.lqr_calibrating = False
+        self.active_test_tag = None
+        self.active_test_seen = False
+        self.active_test_since = 0.0
         self.lqr_enable_confirmed = False
         self.alignment_calibration_pending = False
         self.alignment_save_active = False
         self.balance_status = None
         self.visible_plots = set()
+        self.agent_bridge = None
 
     def build(self):
+        # O contexto pode ser reaproveitado por outra janela nos testes.
+        if not dpg.does_alias_exist("routine_active_theme"):
+            with dpg.theme(tag="routine_active_theme"):
+                with dpg.theme_component(dpg.mvButton):
+                    dpg.add_theme_color(dpg.mvThemeCol_Button, (196, 112, 26))
+                    dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered, (224, 132, 40))
+                    dpg.add_theme_color(dpg.mvThemeCol_ButtonActive, (164, 90, 18))
         # A fonte inclui acentos e símbolos usados nos rótulos em português.
         font_path = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
         if font_path.exists():
@@ -723,6 +785,19 @@ class BenchWindow:
                 dpg.add_text("Aguardando início. A calibração só é salva na NVS após passar na "
                              "validação de 25 s.", tag="lqr_calibration_status", wrap=0)
                 dpg.add_text("", tag="lqr_calibration_result", wrap=0)
+            with dpg.collapsing_header(label="Centro pela vertical", default_open=True,
+                                       indent=18, tag="vertical_center_panel"):
+                dpg.add_text("Segure a haste o mais vertical possível e mantenha parada: o zero "
+                             "da haste passa a ser essa pose, aplicado por SET; Salvar na placa "
+                             "persiste. Exige telemetria de pelo menos 60 Hz (envio de até 16 ms; "
+                             "aquisição de 1 ms atende).", wrap=0)
+                with dpg.group(horizontal=True):
+                    dpg.add_button(label="Calibrar centro na vertical", tag="start_vertical_center",
+                                   enabled=False, callback=self.start_vertical_center_calibration)
+                    dpg.add_button(label="Cancelar", tag="cancel_vertical_center", enabled=False,
+                                   callback=lambda: self.cancel_vertical_center("Calibração do centro cancelada."))
+                dpg.add_progress_bar(tag="vertical_center_progress", default_value=0, width=-1)
+                dpg.add_text("Aguardando início.", tag="vertical_center_status", wrap=0)
             with dpg.collapsing_header(label="Centro pelos batentes", default_open=False,
                                        indent=18, tag="center_stops_panel"):
                 dpg.add_text("Com o motor parado, percorra lentamente o curso de 180° e permaneça "
@@ -747,8 +822,17 @@ class BenchWindow:
                     self.build_setting(name)
 
     def start_lqr_calibration(self):
+        if self.lqr_calibrating:
+            dpg.set_value("lqr_calibration_status",
+                          "A calibração automática do LQR já está em andamento; use Cancelar calibração.")
+            return False
+        if self.control_status is not None and self.control_status.driver_error:
+            dpg.set_value("lqr_calibration_status",
+                          "Use Parar motor para limpar a falha do driver antes de iniciar a calibração.")
+            return False
         if (not self.connected or self.active_settings is None or self.request_action is not None
                 or self.calibration is not None or self.center_capture_start_us is not None
+                or self.vertical_center_calibration is not None
                 or self.lqr_calibrating or self.motor_powered
                 or self.control_status is None or self.control_status.calibrating
                 or self.motor_drive_diagnostic is None
@@ -804,15 +888,184 @@ class BenchWindow:
         dpg.set_value("lqr_calibration_status", "Parada solicitada; aguardando a placa.")
         return True
 
-    def start_center_calibration(self):
-        if (not self.connected or self.active_settings is None or self.latest is None
-                or self.motor_drive_diagnostic is None or self.motor_powered
-                or self.control_status is None or self.control_status.calibrating
+    def start_vertical_center_calibration(self):
+        """Usa a pose vertical em que a haste é mantida como novo zero (SET).
+
+        O operador segura a haste o mais vertical possível e mantém parada; a
+        rotina espera o repouso, confere a dispersão e envia o zero por SET.
+        Salvar na placa continua sendo o passo de persistência.
+        """
+        reason = self.read_only_routine_block_reason()
+        if reason is not None:
+            dpg.set_value("vertical_center_status", reason)
+            return False
+        if not self.latest[0].pendulum_valid:
+            dpg.set_value("vertical_center_status",
+                          "A leitura da haste está inválida; aguarde e repita.")
+            return False
+        rate_hz = self.telemetry_rate_hz()
+        if rate_hz < 60.0:
+            dpg.set_value("vertical_center_status",
+                          f"A taxa de amostras está em ~{rate_hz:.0f} Hz; a medição do centro precisa "
+                          "de 60 Hz ou mais. Reduza o envio de telemetria a 16 ms ou menos "
+                          "(aquisição de 1 ms atende) e repita.")
+            return False
+        try:
+            if self.read_settings_form() != self.active_settings:
+                raise ValueError("Aplique ou recarregue os campos editados antes de medir o centro")
+        except ValueError as error:
+            dpg.set_value("vertical_center_status", str(error))
+            return False
+        self.vertical_center_calibration = {
+            "started": time.monotonic(), "settings": self.active_settings,
+            "still_since": None, "text_s": 0.0,
+        }
+        dpg.set_value("vertical_center_progress", 0.05)
+        dpg.set_value("vertical_center_status",
+                      "Segure a haste na vertical (o mais vertical possível) e mantenha parada.")
+        self.configure_settings_buttons()
+        return True
+
+    def cancel_vertical_center(self, message):
+        self.vertical_center_calibration = None
+        dpg.set_value("vertical_center_progress", 0.0)
+        dpg.set_value("vertical_center_status", message)
+        self.configure_settings_buttons()
+
+    def _history_since(self, time_us):
+        """Amostras do histórico a partir do instante pedido, em ordem."""
+        points = []
+        for sample in reversed(self.history):
+            if sample.time_us < time_us:
+                break
+            points.append(sample)
+        points.reverse()
+        return points
+
+    def telemetry_rate_hz(self):
+        """Taxa efetiva de amostras recebidas, medida na janela recente do histórico."""
+        if self.latest is None:
+            return 0.0
+        points = self._history_since(self.latest[0].time_us - 1500000)
+        if len(points) < 20:
+            return 0.0
+        span_s = (points[-1].time_us - points[0].time_us) / 1e6
+        return len(points) / span_s if span_s > 0 else 0.0
+
+    @staticmethod
+    def _vertical_hold_metrics(points):
+        """Repouso da janela: média bruta (pose) e desvio-padrão do ângulo filtrado."""
+        if len(points) < 12:
+            return None
+        valid = [sample for sample in points if sample.pendulum_valid]
+        if len(valid) < 12 or len(valid) < 0.8 * len(points):
+            return None
+        duration_s = (points[-1].time_us - points[0].time_us) / 1e6
+        if duration_s < 0.25:
+            return None
+        filtered = [sample.pendulum_angle_rad for sample in valid]
+        mean_filtered = sum(filtered) / len(filtered)
+        variance = sum((value - mean_filtered) ** 2 for value in filtered) / len(filtered)
+        std_deg = math.degrees(math.sqrt(variance))
+        raw = [sample.pendulum_raw_angle_rad for sample in valid
+               if sample.pendulum_raw_angle_rad is not None]
+        if len(raw) < 12:
+            return None
+        total = raw[0]
+        previous = None
+        angles = []
+        for angle in raw:
+            if previous is not None:
+                total += math.remainder(angle - previous, math.tau)
+            angles.append(total)
+            previous = angle
+        return {"mean_raw_deg": math.degrees(math.remainder(sum(angles) / len(angles), math.tau)),
+                "std_deg": std_deg, "duration_s": duration_s, "samples": len(valid)}
+
+    def update_vertical_center(self, now_s):
+        """Espera a haste parada na vertical e aplica o zero dessa pose."""
+        center = self.vertical_center_calibration
+        if center is None:
+            return
+        if (not self.connected or self.latest is None or self.control_status is None
+                or self.motor_powered or self.lqr_calibrating
+                or self.control_status.calibrating or self.control_status.enabled
                 or self.request_action is not None or self.calibration is not None
-                or self.lqr_calibrating
-                or time.monotonic() - self.last_received_s > 1
-                or time.monotonic() - self.last_motor_drive_s > 1):
-            dpg.set_value("center_calibration_status", "Aguarde leituras recentes com o motor desarmado.")
+                or self.center_capture_start_us is not None
+                or self.active_settings is not center["settings"]
+                or now_s - self.last_received_s > 1.0
+                or not self.drive_state_fresh()):
+            self.cancel_vertical_center("Calibração do centro interrompida; confira o motor e a conexão.")
+            return
+        if now_s - center["started"] > 120:
+            self.cancel_vertical_center("Tempo esgotado: a haste não ficou parada na vertical.")
+            return
+        metrics = self._vertical_hold_metrics(
+            self._history_since(self.latest[0].time_us - 500000))
+        still = (metrics is not None and metrics["std_deg"] <= 0.4
+                 and metrics["duration_s"] >= 0.4)
+        if still:
+            if center["still_since"] is None:
+                center["still_since"] = now_s
+            dpg.set_value("vertical_center_progress", 0.6)
+            if now_s - center["still_since"] >= 0.3:
+                self.apply_vertical_center_zero(metrics["mean_raw_deg"], metrics["std_deg"])
+                return
+        else:
+            center["still_since"] = None
+            dpg.set_value("vertical_center_progress", 0.2)
+        if now_s - center["text_s"] >= 0.3:
+            center["text_s"] = now_s
+            if metrics is None:
+                dpg.set_value("vertical_center_status",
+                              "Segure a haste na vertical e mantenha parada (aguardando amostras).")
+            else:
+                dpg.set_value("vertical_center_status",
+                              f"Segure a haste na vertical e mantenha parada · θ "
+                              f"{metrics['mean_raw_deg']:+.1f}° · "
+                              f"oscilação {metrics['std_deg']:.2f}° · o zero será esta pose.")
+
+    def apply_vertical_center_zero(self, mean_deg, std_deg):
+        """Calcula o zero a partir da pose medida e envia por SET."""
+        center, self.vertical_center_calibration = self.vertical_center_calibration, None
+        settings = center["settings"]
+        try:
+            if (not self.connected or time.monotonic() - self.last_received_s > 1
+                    or not self.drive_state_fresh()):
+                raise ValueError("Sem leituras recentes; repita a medição")
+            direction = -1 if settings.pendulum_reverse else 1
+            new_zero_mdeg = round(settings.pendulum_zero_mdeg
+                                  + direction * mean_deg * 1000) % 360000
+            proposed = replace(settings, pendulum_zero_mdeg=new_zero_mdeg)
+            validate_settings(proposed)
+            if self.read_settings_form() != self.active_settings:
+                raise ValueError("O formulário mudou durante a medição; aplique e repita")
+        except ValueError as error:
+            dpg.set_value("vertical_center_progress", 0.0)
+            dpg.set_value("vertical_center_status", str(error))
+            self.configure_settings_buttons()
+            return None
+        self.write_settings_form(proposed)
+        if not self.send_request("SET", proposed):
+            dpg.set_value("vertical_center_progress", 0.0)
+            dpg.set_value("vertical_center_status",
+                          "Centro medido, mas o SET não foi enviado; use Aplicar alterações.")
+            self.configure_settings_buttons()
+            return None
+        dpg.set_value("vertical_center_progress", 1.0)
+        dpg.set_value("vertical_center_status",
+                      f"Centro medido: pose {mean_deg:+.2f}° (oscilação {std_deg:.2f}°) → zero "
+                      f"{settings.pendulum_zero_mdeg / 1000:.3f}° → {new_zero_mdeg / 1000:.3f}°, "
+                      "enviado à sessão (SET); a confirmação aparece no status de ajustes. "
+                      "Salvar na placa grava na NVS.")
+        self.configure_settings_buttons()
+        return {"pose_deg": mean_deg, "std_deg": std_deg,
+                "zero_mdeg": new_zero_mdeg, "settings": proposed}
+
+    def start_center_calibration(self):
+        reason = self.read_only_routine_block_reason()
+        if reason is not None:
+            dpg.set_value("center_calibration_status", reason)
             return
         if not self.latest[0].pendulum_i2c_valid:
             dpg.set_value("center_calibration_status", "O encoder da haste precisa de referência I2C válida.")
@@ -827,13 +1080,17 @@ class BenchWindow:
         self.configure_settings_buttons()
 
     def finish_center_calibration(self):
+        """Calcula o centro do curso e só escreve o zero no formulário.
+
+        Devolve o resultado medido ou None quando a captura não serve; o
+        chamador continua sendo responsável por Aplicar e Salvar.
+        """
         if self.center_capture_start_us is None or self.active_settings is None:
-            return
+            return None
         points = [sample for sample in self.history if sample.time_us >= self.center_capture_start_us]
         try:
-            if (not self.connected or time.monotonic() - self.last_received_s > 1
-                    or time.monotonic() - self.last_motor_drive_s > 1 or self.motor_powered):
-                raise ValueError("Aguarde leituras recentes com o motor desarmado; repita a medição")
+            if not self.connected or self.motor_powered:
+                raise ValueError("Aguarde leituras com o motor desarmado; repita a medição")
             if self.history and self.history[0].time_us > self.center_capture_start_us:
                 raise ValueError("A captura ultrapassou o histórico disponível; repita a medição")
             if any(not sample.pendulum_i2c_valid for sample in points):
@@ -844,12 +1101,13 @@ class BenchWindow:
                                      settings.pendulum_reverse)
         except ValueError as error:
             self.end_center_calibration(str(error))
-            return
+            return None
         dpg.set_value("setting_pendulum_zero_mdeg", result["pendulum_zero_mdeg"] / 1000)
         self.end_center_calibration(
             f"Curso medido: {result['stroke_mdeg'] / 1000:.3f}° · "
             f"zero no formulário: {result['pendulum_zero_mdeg'] / 1000:.3f}°. "
             "Revise e use Aplicar alterações; Salvar na placa grava na NVS.")
+        return result
 
     def copy_identified_values(self):
         """Leva ao formulário os valores medidos que ainda não estão aplicados."""
@@ -1026,15 +1284,24 @@ class BenchWindow:
         dpg.configure_item("motor_dial_hint", show=motor_height >= 470)
 
     def change_filter_type(self):
-        fir = FILTER_TYPE_LABELS[dpg.get_value("setting_filter_type")] == 1
-        dpg.configure_item("setting_filter_order", min_value=2 if fir else 1, max_value=64 if fir else 10)
-        dpg.set_value("setting_filter_order", 16 if fir else 1)
+        filter_type = FILTER_TYPE_LABELS[dpg.get_value("setting_filter_type")]
+        if filter_type == 2:
+            dpg.configure_item("setting_filter_order", min_value=1, max_value=64)
+            dpg.set_value("setting_filter_order", 1)
+        else:
+            fir = filter_type == 1
+            dpg.configure_item("setting_filter_order", min_value=2 if fir else 1,
+                               max_value=64 if fir else 10)
+            dpg.set_value("setting_filter_order", 16 if fir else 1)
         self.update_filter_hint()
 
     def update_filter_hint(self):
-        fir = FILTER_TYPE_LABELS[dpg.get_value("setting_filter_type")] == 1
+        filter_type = FILTER_TYPE_LABELS[dpg.get_value("setting_filter_type")]
         order = dpg.get_value("setting_filter_order")
-        if fir:
+        if filter_type == 2:
+            hint = ("Sem filtro: a leitura analógica chega crua ao estimador. "
+                    "Ordem e cortes são ignorados; use só para comparar o equilíbrio.")
+        elif filter_type == 1:
             motor_ms = dpg.get_value("setting_motor_period_us") * order / 2
             pendulum_ms = dpg.get_value("setting_pendulum_period_us") * order / 2
             hint = f"FIR: {order + 1} coeficientes. Atraso nominal: motor {motor_ms:g} ms · haste {pendulum_ms:g} ms."
@@ -1215,6 +1482,12 @@ class BenchWindow:
         self.dirty = True
 
     def start_calibration(self, sender, app_data, name):
+        """Coleta a curva com o conjunto que a placa está executando.
+
+        O ajuste compara a tensão do ADC com o ângulo I2C usando o zero, o sentido
+        e os períodos ativos, que são os mesmos que o firmware aplica. Edições
+        ainda não aplicadas ficam no formulário e não bloqueiam a coleta.
+        """
         try:
             if self.motor_powered:
                 raise ValueError("Desarme o motor antes de calibrar o encoder")
@@ -1222,9 +1495,7 @@ class BenchWindow:
                     or self.calibration is not None or self.lqr_calibrating):
                 raise ValueError("Aguarde a conexão e a confirmação dos ajustes")
             if self.active_settings.read_mode != "ANALOG" or not self.active_settings.telemetry_enabled:
-                raise ValueError("Ative a leitura analógica e o envio de telemetria antes de calibrar")
-            if self.read_settings_form() != self.active_settings:
-                raise ValueError("Aplique os campos editados antes de calibrar")
+                raise ValueError("Aplique a leitura analógica e o envio de telemetria antes de calibrar")
         except ValueError as error:
             dpg.set_value(f"{name}_calibration_status", str(error))
             return
@@ -1246,7 +1517,12 @@ class BenchWindow:
             dpg.set_value("pendulum_calibration_status", "Coletando perto do centro. Percorra lentamente −16° a +16°.")
 
     def start_motor_spin_calibration(self, sender=None, app_data=None, user_data=None):
-        """Calibra o encoder do motor girando-o pelo próprio acionamento."""
+        """Calibra o encoder do motor girando-o pelo próprio acionamento.
+
+        O giro é em malha aberta e a coleta usa o zero, o sentido e os períodos
+        que a placa está executando. Edições ainda não aplicadas ficam no
+        formulário e não impedem o giro nem são aplicadas por ele.
+        """
         name = "motor"
         try:
             if (not self.connected or self.active_settings is None or self.request_action is not None
@@ -1256,15 +1532,12 @@ class BenchWindow:
                 raise ValueError("Desarme o motor antes de girar para calibrar")
             if self.control_status is not None and self.control_status.calibrating:
                 raise ValueError("Aguarde o ensaio em andamento terminar ou use Parar motor")
-            settings = self.read_settings_form()
-            if settings.read_mode != "ANALOG" or not settings.telemetry_enabled:
-                raise ValueError("Ative a leitura analógica e o envio de telemetria antes de calibrar")
-            if settings != self.active_settings:
-                raise ValueError("Aplique os campos editados antes de calibrar")
+            if self.active_settings.read_mode != "ANALOG" or not self.active_settings.telemetry_enabled:
+                raise ValueError("Aplique a leitura analógica e o envio de telemetria antes de calibrar")
         except ValueError as error:
             dpg.set_value(f"{name}_calibration_status", str(error))
             return
-        self.calibration = EncoderCalibration(name, settings)
+        self.calibration = EncoderCalibration(name, self.active_settings)
         self.calibration_deadline_s = time.monotonic() + 45
         self.spin_calibration = True
         self.spin_finished = False
@@ -1286,6 +1559,7 @@ class BenchWindow:
         self.calibration_stage = None
         self.spin_calibration = False
         self.spin_finished = False
+        self.calibration_applying = False
         self.configure_settings_buttons()
 
     def cancel_calibration(self, sender=None, app_data=None):
@@ -1323,7 +1597,9 @@ class BenchWindow:
             return
         try:
             minimum_mv, maximum_mv, _ = self.calibration.calculate()
-            proposed = replace(self.active_settings, **{
+            # Parte do conjunto que a placa executou na coleta: edições pendentes
+            # de outras rotinas não entram neste SET nem são descartadas.
+            proposed = replace(self.calibration.settings, **{
                 f"{name}_min_mv": minimum_mv, f"{name}_max_mv": maximum_mv,
                 f"{name}_adc_correction_mv": self.calibration.correction_mv})
             validate_settings(proposed)
@@ -1331,10 +1607,25 @@ class BenchWindow:
             self.end_calibration(f"Calibração não aplicada: {error}")
             return
         self.calibration_stage = "SET"
-        self.write_settings_form(proposed)
+        self.show_calibration_form(name, proposed)
+        self.calibration_applying = True
         dpg.set_value(f"{name}_calibration_status", "Aplicando calibração na placa...")
         if not self.send_request("SET", proposed):
             self.end_calibration("Não foi possível enviar a calibração à placa.")
+
+    def show_calibration_form(self, name, settings):
+        """Leva ao formulário só os campos que a calibração alterou.
+
+        O conjunto ativo vira a base do formulário e a curva nova aparece nos
+        campos do encoder; as demais edições pendentes continuam como estão.
+        """
+        self.form_settings = settings
+        form = settings_to_form(settings)
+        for field in ("min_mv", "max_mv"):
+            dpg.set_value(f"setting_{name}_{field}", form[f"{name}_{field}"])
+        nonlinear = any(getattr(settings, f"{name}_adc_correction_mv"))
+        dpg.set_value(f"{name}_adc_correction_status",
+                      "ADC: correção por 32 faixas." if nonlinear else "ADC: conversão linear.")
 
     @staticmethod
     def setting_fields():
@@ -1351,14 +1642,28 @@ class BenchWindow:
             nonlinear = any(getattr(settings, f"{name}_adc_correction_mv"))
             dpg.set_value(f"{name}_adc_correction_status",
                           "ADC: correção por 32 faixas." if nonlinear else "ADC: conversão linear.")
-        fir = settings.filter_type == 1
-        dpg.configure_item("setting_filter_order", min_value=2 if fir else 1, max_value=64 if fir else 10)
+        if settings.filter_type == 2:
+            dpg.configure_item("setting_filter_order", min_value=1, max_value=64)
+        else:
+            fir = settings.filter_type == 1
+            dpg.configure_item("setting_filter_order", min_value=2 if fir else 1,
+                               max_value=64 if fir else 10)
         self.update_filter_hint()
 
     def read_settings_form(self):
         form = {name: dpg.get_value(f"setting_{name}") for name in self.setting_fields()}
         form["read_mode"] = dpg.get_value("mode")
         return form_to_settings(form, base=getattr(self, "form_settings", self.active_settings))
+
+    def form_has_pending_edits(self, settings=None):
+        """Campos do formulário diferentes do conjunto que a placa executa."""
+        base = self.active_settings if settings is None else settings
+        if base is None:
+            return False
+        try:
+            return self.read_settings_form() != base
+        except ValueError:
+            return True
 
     @property
     def motor_powered(self):
@@ -1461,7 +1766,7 @@ class BenchWindow:
         if self.request_action is not None:
             return "Aguarde a confirmação da placa antes de aplicar ou salvar."
         if (self.calibration is not None or self.center_capture_start_us is not None
-                or self.lqr_calibrating):
+                or self.vertical_center_calibration is not None or self.lqr_calibrating):
             return "Aguarde a calibração terminar para aplicar ou salvar ajustes."
         if self.active_settings is None:
             return "Aguarde os ajustes confirmados da placa."
@@ -1469,10 +1774,86 @@ class BenchWindow:
             return "Desarme o motor para aplicar ou salvar ajustes."
         return None
 
+    def drive_state_fresh(self):
+        """Estado do acionamento recente, ou driver em falha (ponte desligada pelo firmware)."""
+        if self.control_status is not None and self.control_status.driver_error:
+            return True
+        return (self.motor_drive_diagnostic is not None
+                and time.monotonic() - self.last_motor_drive_s <= 1)
+
+    def read_only_routine_block_reason(self):
+        """Motivo para não iniciar uma rotina que só observa a placa, sem acionar o motor."""
+        if not self.connected:
+            return "Conecte a placa antes de iniciar."
+        if self.active_settings is None:
+            return "Aguarde os ajustes confirmados da placa."
+        if self.latest is None or time.monotonic() - self.last_received_s > 1:
+            return "Aguarde leituras recentes da telemetria."
+        if self.control_status is None or self.motor_drive_diagnostic is None:
+            return "Aguarde o estado do acionamento."
+        if not self.drive_state_fresh():
+            return "Aguarde o diagnóstico recente do acionamento."
+        if self.request_action is not None:
+            return "Aguarde a confirmação do pedido pendente."
+        if (self.calibration is not None or self.center_capture_start_us is not None
+                or self.vertical_center_calibration is not None or self.lqr_calibrating):
+            return "Aguarde a calibração em andamento terminar."
+        if self.control_status.calibrating:
+            return "Aguarde o ensaio em andamento terminar ou use Parar motor."
+        if self.control_status.enabled:
+            return "Use Parar motor para desligar o controle antes de medir."
+        if self.motor_powered:
+            return "Desarme o motor (Parar motor) antes de medir."
+        return None
+
+    def set_routine_button_active(self, tag, active):
+        """Mostra o botão da rotina em andamento como alternado (toggle) e volta ao normal."""
+        current = dpg.get_item_theme(tag)
+        theme = dpg.get_alias_id("routine_active_theme")
+        if active:
+            if current not in (theme, "routine_active_theme"):
+                dpg.bind_item_theme(tag, theme)
+        elif current:
+            dpg.bind_item_theme(tag, 0)
+
+    def active_routine_buttons(self):
+        """Botões de rotinas longas que estão em andamento agora."""
+        active = set()
+        if self.lqr_calibrating:
+            active.add("start_lqr_calibration")
+        if self.vertical_center_calibration is not None:
+            active.add("start_vertical_center")
+        if self.center_capture_start_us is not None:
+            active.add("start_center_calibration")
+        if self.calibration is not None:
+            if self.calibration.near_center:
+                active.add("pendulum_calibrate_center")
+            else:
+                active.add(f"{self.calibration.name}_calibrate")
+        if self.active_test_tag is not None:
+            active.add(self.active_test_tag)
+        return active
+
+    def update_routine_buttons(self):
+        """Atualiza o visual de alternância e limpa o ensaio do motor ao terminar."""
+        if self.active_test_tag is not None:
+            calibrating = self.control_status is not None and self.control_status.calibrating
+            if calibrating:
+                self.active_test_seen = True
+            elif self.active_test_seen or time.monotonic() - self.active_test_since > 3:
+                self.active_test_tag = None
+                self.active_test_seen = False
+        active = self.active_routine_buttons()
+        for tag in ROUTINE_BUTTONS:
+            self.set_routine_button_active(tag, tag in active)
+
     def configure_settings_buttons(self):
+        self.update_routine_buttons()
         center_collecting = self.center_capture_start_us is not None
+        vertical_collecting = self.vertical_center_calibration is not None
         idle = (self.connected and self.request_action is None and self.calibration is None
-                and not center_collecting and not self.lqr_calibrating)
+                and not center_collecting and not vertical_collecting
+                and not self.lqr_calibrating)
         dpg.configure_item("get_settings", enabled=idle)
         dpg.configure_item("stop_motor", enabled=self.connected)
         dpg.configure_item("reconnect",
@@ -1485,6 +1866,17 @@ class BenchWindow:
                            and not active_test and self.active_settings is not None)
         for tag in ("finish_center_calibration", "cancel_center_calibration"):
             dpg.configure_item(tag, enabled=self.connected and center_collecting)
+        dpg.configure_item("start_vertical_center", enabled=idle and not self.motor_powered
+                           and not active_test and self.active_settings is not None
+                           and self.control_status is not None and not self.control_status.enabled)
+        dpg.configure_item("cancel_vertical_center",
+                           enabled=self.connected and vertical_collecting)
+        # O botão da rotina em andamento fica habilitado e colorido (toggle);
+        # um novo clique só repete o aviso de que ela já está em andamento.
+        for tag in ("start_lqr_calibration", "start_vertical_center",
+                    "start_center_calibration"):
+            if tag in self.active_routine_buttons():
+                dpg.configure_item(tag, enabled=True)
         driver_fault = ((self.control_status is not None and self.control_status.driver_error != 0)
                         or (self.motor_diagnostic is not None and self.motor_diagnostic.fault != 0))
         available = (idle and self.active_settings is not None and not active_test and not driver_fault
@@ -1630,6 +2022,10 @@ class BenchWindow:
             if action != "DISABLE":
                 return False
             self.end_center_calibration("Medição dos batentes interrompida por Parar motor.")
+        if self.vertical_center_calibration is not None:
+            if action != "DISABLE":
+                return False
+            self.cancel_vertical_center("Calibração do centro interrompida por Parar motor.")
         if not self.connected or (action != "DISABLE" and (
                 self.request_action is not None or self.calibration_stage == "collect")):
             return False
@@ -1649,6 +2045,11 @@ class BenchWindow:
             dpg.set_value("command_status", f"Pedido não enviado: {error}")
             return False
         self.sync_pending_request()
+        tag = MOTOR_TEST_BUTTONS.get(action)
+        if tag is not None:
+            self.active_test_tag = tag
+            self.active_test_seen = False
+            self.active_test_since = time.monotonic()
         self.configure_settings_buttons()
         dpg.set_value("command_status", "Pedido enviado à sessão; aguardando transmissão e confirmação.")
         return True
@@ -1657,12 +2058,261 @@ class BenchWindow:
         request = self.session.state.pending_request
         self.request_action = request.action if request is not None else None
 
-    def get_settings(self):
+    # ---- Ponte local do agente -------------------------------------------------
+    def start_agent_bridge(self, port=None):
+        """Sobe a ponte local; porta ocupada só desabilita o agente, sem fechar a GUI."""
+        if self.agent_bridge is not None:
+            return self.agent_bridge
+        port = DEFAULT_AGENT_PORT if port is None else port
+        bridge = AgentBridge(self.handle_agent_request, port=port)
         try:
-            self.discarded_changes = (self.active_settings is not None
-                                      and self.read_settings_form() != self.active_settings)
-        except ValueError:
-            self.discarded_changes = True
+            bridge.start()
+        except (OSError, ValueError) as error:
+            print(f"Ponte do agente indisponível em {DEFAULT_AGENT_HOST}:{port}: {error}. "
+                  "A GUI continua sem agente.", file=sys.stderr, flush=True)
+            return None
+        self.agent_bridge = bridge
+        return bridge
+
+    def close_agent_bridge(self):
+        bridge, self.agent_bridge = self.agent_bridge, None
+        if bridge is not None:
+            bridge.close()
+
+    @property
+    def agent_port(self):
+        return self.agent_bridge.port if self.agent_bridge is not None else None
+
+    def drain_agent_requests(self):
+        """Executa os pedidos pendentes na thread da GUI; a ponte nunca derruba o laço."""
+        bridge = self.agent_bridge
+        if bridge is None:
+            return
+        try:
+            bridge.handle_pending(AGENT_PENDING_LIMIT)
+        except Exception as error:  # noqa: BLE001 - falha da ponte não pode encerrar a GUI
+            print(f"Ponte do agente encerrada após falha: {error}", file=sys.stderr, flush=True)
+            self.close_agent_bridge()
+
+    def handle_agent_request(self, method, params=None):
+        """Atende um pedido do agente na thread da GUI; ValueError vira erro na resposta."""
+        if params is None:
+            params = {}
+        if not isinstance(params, dict):
+            raise ValueError("params precisa ser um objeto JSON")
+        handlers = {
+            "ping": self._agent_ping,
+            "status": self._agent_status,
+            "samples": self._agent_samples,
+            "settings": self._agent_settings,
+            "apply": self._agent_apply,
+            "save": self._agent_save,
+            "arm": self._agent_arm,
+            "stop": self._agent_stop,
+            "enable": self._agent_enable,
+            "disable": self._agent_disable,
+            "lqr.start": self._agent_lqr_start,
+            "lqr.cancel": self._agent_lqr_cancel,
+            "center.start": self._agent_center_start,
+            "center.finish": self._agent_center_finish,
+            "center.cancel": self._agent_center_cancel,
+        }
+        handler = handlers.get(method)
+        if handler is None:
+            raise ValueError(f"Método desconhecido: {method!r}")
+        return handler(params)
+
+    def _agent_ping(self, params):
+        bridge = self.agent_bridge
+        return {"pong": True,
+                "host": bridge.host if bridge is not None else DEFAULT_AGENT_HOST,
+                "port": self.agent_port, "protocol_version": AGENT_PROTOCOL_VERSION}
+
+    def _agent_status(self, params):
+        state = self.session.state
+        sample, stats = self.latest if self.latest is not None else (None, None)
+        now_s = time.monotonic()
+        return {
+            "connected": self.connected,
+            "connection": state.connection,
+            "serial_port": state.port,
+            "link_error": state.link_error,
+            "agent": {"host": self.agent_bridge.host if self.agent_bridge is not None
+                               else DEFAULT_AGENT_HOST,
+                      "port": self.agent_port, "protocol_version": AGENT_PROTOCOL_VERSION},
+            "active_settings": _agent_value(self.active_settings),
+            "saved_settings": _agent_value(state.saved_settings),
+            "latest_sample": _agent_sample(sample),
+            "latest_sample_age_s": now_s - self.last_received_s if sample is not None else None,
+            "stats": _agent_value(stats),
+            "control_status": _agent_value(self.control_status),
+            "motor_drive": _agent_value(self.motor_drive_diagnostic),
+            "motor_diagnostic": _agent_value(self.motor_diagnostic),
+            "current_sense": _agent_value(state.current_sense),
+            "last_reply": _agent_value(state.last_reply),
+            "balance": _agent_value(self.balance_status),
+            "motion": _agent_value(self.motion_status),
+            "diagnostics": _agent_value(self.diagnostics),
+            "lqr_calibrating": self.lqr_calibrating,
+            "lqr_calibration": _agent_calibration_update(state.lqr_calibration),
+            "center_capture": self.center_capture_start_us is not None,
+            "center_capture_start_us": self.center_capture_start_us,
+            "pending_request": _agent_value(state.pending_request),
+            "request_action": self.request_action,
+        }
+
+    def _agent_samples(self, params):
+        count = params.get("count", 100)
+        if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= AGENT_SAMPLE_LIMIT:
+            raise ValueError(f"samples: count precisa ser um inteiro entre 1 e {AGENT_SAMPLE_LIMIT}")
+        samples = list(self.history)[-count:]
+        return {"count": len(samples), "samples": [_agent_sample(sample) for sample in samples]}
+
+    def _agent_settings(self, params):
+        return _agent_value(self.active_settings)
+
+    def _agent_merged_settings(self, params):
+        overrides = params.get("settings")
+        if not isinstance(overrides, dict) or not overrides:
+            raise ValueError("settings precisa ser um objeto JSON com os ajustes")
+        current = self.active_settings
+        if current is None:
+            raise ValueError("Ajustes ativos ainda não foram confirmados pela placa")
+        known = {field.name for field in fields(current)}
+        unknown = sorted(set(overrides) - known)
+        if unknown:
+            raise ValueError("Ajustes desconhecidos: " + ", ".join(unknown))
+        values = {}
+        for name, value in overrides.items():
+            if isinstance(getattr(current, name), tuple) and isinstance(value, list):
+                value = tuple(value)
+            values[name] = value
+        try:
+            merged = replace(current, **values)
+        except TypeError as error:
+            raise ValueError(f"Ajustes inválidos: {error}") from None
+        validate_settings(merged)
+        return merged
+
+    def _agent_apply(self, params):
+        settings = self._agent_merged_settings(params)
+        reason = self.settings_block_reason()
+        if reason is not None:
+            raise ValueError(reason)
+        request_id = self._agent_send("SET", settings=settings)
+        return {"request_id": request_id, "settings": _agent_value(settings)}
+
+    def _agent_save(self, params):
+        settings = None
+        if params.get("settings") is not None:
+            settings = self._agent_merged_settings(params)
+        reason = self.settings_block_reason()
+        if reason is not None:
+            raise ValueError(reason)
+        request_id = self._agent_send("SAVE", settings=settings)
+        # SAVE é persistência; com settings novos a sessão envia SET antes, e a
+        # resposta deixa claro que os valores só valem na NVS após o SAVE.
+        return {"request_id": request_id, "applies_before_save": settings is not None}
+
+    def _agent_arm(self, params):
+        if self.motor_powered:
+            raise ValueError("O motor já está energizado; use stop antes de armar")
+        return {"request_id": self._agent_send("ARM", blocked_reason=self.arm_block_reason())}
+
+    def _agent_enable(self, params):
+        return {"request_id": self._agent_send("ENABLE", blocked_reason=self.lqr_block_reason())}
+
+    def _agent_stop(self, params):
+        return {"request_id": self._agent_send("DISABLE")}
+
+    def _agent_disable(self, params):
+        return {"request_id": self._agent_send("DISABLE")}
+
+    def _agent_lqr_start(self, params):
+        if not self.connected:
+            raise ValueError("Placa desconectada; conecte a placa pela GUI antes de calibrar")
+        if self.lqr_calibrating:
+            raise ValueError("A calibração automática do LQR já está em andamento")
+        # Mesmo caminho do botão: valida os pré-requisitos e enfileira START na sessão.
+        if not self.start_lqr_calibration():
+            message = dpg.get_value("lqr_calibration_status") or "Calibração do LQR não iniciada"
+            raise ValueError(message)
+        return {"started": True, "lqr_calibrating": self.lqr_calibrating}
+
+    def _agent_lqr_cancel(self, params):
+        if not self.connected:
+            raise ValueError("Placa desconectada; conecte a placa pela GUI antes de cancelar")
+        if not self.lqr_calibrating:
+            raise ValueError("A calibração automática do LQR não está em andamento")
+        try:
+            queued = self.session.cancel_lqr_calibration()
+        except RuntimeError as error:
+            raise ValueError(str(error)) from None
+        if queued:
+            dpg.set_value("lqr_calibration_status", "Cancelamento solicitado; aguardando a placa.")
+            self.configure_settings_buttons()
+            return {"cancel_requested": True, "command": "CANCEL"}
+        # A rotina ainda não publicou o primeiro estado: o DISABLE do botão
+        # Cancelar interrompe a mesma rotina sem esperar essa atualização.
+        if not self.cancel_lqr_calibration():
+            message = dpg.get_value("lqr_calibration_status") or "Calibração não cancelada"
+            raise ValueError(message)
+        return {"cancel_requested": True, "command": "DISABLE"}
+
+    def _agent_center_start(self, params):
+        if self.center_capture_start_us is not None:
+            raise ValueError("A medição dos batentes já está em andamento")
+        self.start_center_calibration()
+        if self.center_capture_start_us is None:
+            message = dpg.get_value("center_calibration_status") or "Medição dos batentes não iniciada"
+            raise ValueError(message)
+        return {"started": True, "start_time_us": self.center_capture_start_us}
+
+    def _agent_center_finish(self, params):
+        if self.center_capture_start_us is None:
+            raise ValueError("A medição dos batentes não está em andamento")
+        result = self.finish_center_calibration()
+        if result is None:
+            message = dpg.get_value("center_calibration_status") or "Medição dos batentes não concluída"
+            raise ValueError(message)
+        # A medição só altera o formulário; SET e SAVE continuam explícitos.
+        return {
+            "finished": True,
+            "stroke_mdeg": result["stroke_mdeg"],
+            "pendulum_zero_mdeg": result["pendulum_zero_mdeg"],
+            "message": dpg.get_value("center_calibration_status"),
+            "applied": False,
+            "saved": False,
+        }
+
+    def _agent_center_cancel(self, params):
+        if self.center_capture_start_us is None:
+            raise ValueError("A medição dos batentes não está em andamento")
+        self.end_center_calibration("Medição cancelada.")
+        return {"cancelled": True}
+
+    def _agent_request_id(self):
+        request = self.session.state.pending_request
+        return request.request_id if request is not None else None
+
+    def _agent_send(self, action, blocked_reason=None, settings=None):
+        """Envia um comando pelos mesmos guards dos botões; devolve o request_id."""
+        if not self.connected:
+            raise ValueError("Placa desconectada; conecte a placa pela GUI antes de enviar comandos")
+        if action != "DISABLE":
+            if self.request_action is not None:
+                raise ValueError("Aguarde a confirmação do pedido pendente na placa")
+            if self.lqr_calibrating:
+                raise ValueError("Calibração automática do LQR em andamento; use stop antes")
+            if blocked_reason is not None:
+                raise ValueError(blocked_reason)
+        if not self.send_request(action, settings=settings):
+            message = dpg.get_value("command_status") or f"Pedido {action} recusado pela GUI"
+            raise ValueError(message)
+        return self._agent_request_id()
+
+    def get_settings(self):
+        self.discarded_changes = self.form_has_pending_edits()
         self.send_request("GET")
 
     def apply_settings(self):
@@ -1731,10 +2381,11 @@ class BenchWindow:
         self.update_motor_parameters_hint()
         mode = "analógica" if settings.read_mode == "ANALOG" else "I2C"
         enabled = "ativa" if settings.telemetry_enabled else "desativada"
-        filter_label = "IIR" if settings.filter_type == 0 else "FIR"
+        filter_label = {0: "IIR", 1: "FIR", 2: "sem filtro"}.get(settings.filter_type, "?")
         active_filter = (
-            f"{filter_label} ordem {settings.filter_order} · motor {settings.motor_filter_cutoff_hz} Hz · "
-            f"haste {settings.pendulum_filter_cutoff_hz} Hz"
+            ("sem filtro analógico (bypass)" if settings.filter_type == 2 else
+             f"{filter_label} ordem {settings.filter_order} · motor {settings.motor_filter_cutoff_hz} Hz · "
+             f"haste {settings.pendulum_filter_cutoff_hz} Hz")
             if settings.read_mode == "ANALOG"
             else "sem filtro"
         )
@@ -1865,6 +2516,8 @@ class BenchWindow:
                                    f"{metrics['after_rmse_deg']:.3f}°. Zero conservado.")
                     if self.calibration.warning:
                         result += " Referência I2C com aviso magnético."
+                    if self.form_has_pending_edits():
+                        result += " Campos editados continuam pendentes; use Aplicar alterações."
                     self.end_calibration(result)
         else:
             messages = {
@@ -1889,10 +2542,7 @@ class BenchWindow:
         self.discarded_changes = False
 
     def update_settings_state(self, state):
-        try:
-            edited = state.active_settings is not None and self.read_settings_form() != state.active_settings
-        except ValueError:
-            edited = True
+        edited = self.form_has_pending_edits(state.active_settings)
         if state.pending_request is not None:
             phase = "enviado; aguardando confirmação" if state.pending_request.transmitted else "aguardando transmissão"
             text = f"{state.pending_request.action}: {phase}."
@@ -1908,6 +2558,7 @@ class BenchWindow:
 
     def update(self):
         self.resize_layout()
+        self.drain_agent_requests()
         now_s = time.monotonic()
         previous = self.presented_state
         state = self.session.poll(now_s)
@@ -1932,6 +2583,8 @@ class BenchWindow:
             self.latest = None
             if self.center_capture_start_us is not None:
                 self.end_center_calibration("Placa reiniciada; medição dos batentes descartada.")
+            if self.vertical_center_calibration is not None:
+                self.cancel_vertical_center("Placa reiniciada; calibração do centro descartada.")
             self.end_calibration("Placa reiniciada; calibração interrompida.")
             self.clear_diagnostics()
             self.control_status = self.motion_status = self.motor_result = None
@@ -1941,12 +2594,18 @@ class BenchWindow:
             self.alignment_save_active = False
             if self.lqr_calibrating:
                 self.reset_lqr_calibration_display("Placa reiniciada; calibração do LQR interrompida.")
+            self.active_test_tag = None
+            self.active_test_seen = False
             dpg.set_value("motor_drive_diagnostic", "A placa reiniciou; a ponte volta desligada.")
         if state.settings_generation != previous.settings_generation:
             if state.active_settings is not None:
                 reply = state.last_reply
-                show_form = (self.active_settings is None or state.active_settings != self.active_settings
-                             or (reply is not None and reply.action == "GET"))
+                # A calibração já levou ao formulário só o que ela alterou;
+                # reescrever tudo aqui apagaria as edições ainda pendentes.
+                show_form = ((self.active_settings is None
+                              or state.active_settings != self.active_settings
+                              or (reply is not None and reply.action == "GET"))
+                             and not self.calibration_applying)
                 self.receive_settings(state.active_settings, show_form)
             else:
                 self.active_settings = None
@@ -1960,6 +2619,13 @@ class BenchWindow:
             self.lock_lqr_calibration_form(update.active)
             dpg.set_value("lqr_calibration_progress", update.progress)
             dpg.set_value("lqr_calibration_status", update.message)
+            # O fim da calibração (sucesso, falha ou cancelamento) também aparece
+            # na barra de comandos: durante a rotina o operador costuma estar na
+            # aba 1 e o motivo da parada não pode ficar só na aba 2.
+            ended = (previous.lqr_calibration is not None
+                     and previous.lqr_calibration.active and not update.active)
+            if ended:
+                dpg.set_value("command_status", update.message)
             if update.model is not None and update.settings is not None:
                 validation = update.model.get("validation")
                 if validation is not None:
@@ -1980,6 +2646,8 @@ class BenchWindow:
             self.end_calibration("Calibração interrompida: conexão encerrada.")
             if self.center_capture_start_us is not None:
                 self.end_center_calibration("Conexão encerrada; medição descartada.")
+            if self.vertical_center_calibration is not None:
+                self.cancel_vertical_center("Conexão encerrada; calibração do centro descartada.")
             self.latest = None
             self.alignment_calibration_pending = False
             self.alignment_save_active = False
@@ -1987,6 +2655,8 @@ class BenchWindow:
                 self.reset_lqr_calibration_display("Conexão encerrada; calibração do LQR interrompida.")
             else:
                 self.lock_lqr_calibration_form(False)
+            self.active_test_tag = None
+            self.active_test_seen = False
             self.control_status = self.motion_status = self.motor_result = None
             self.motor_diagnostic = self.motor_drive_diagnostic = self.balance_status = None
             self.clear_diagnostics()
@@ -2174,6 +2844,7 @@ class BenchWindow:
         self.motor_diagnostic = state.motor_diagnostic
         self.motor_drive_diagnostic = state.motor_drive
         self.balance_status = state.balance_status
+        self.update_vertical_center(now_s)
         self.presented_state = state
         if self.dirty and not self.paused and now_s - self.last_plot_s >= 1 / 60:
             following = self.latest is not None and dpg.get_value("follow")
@@ -2232,6 +2903,13 @@ def watch_gui(args):
         dpg.render_dearpygui_frame()
         bench.after_render()
         print("Interface aberta. Feche a janela ou use Ctrl+C para encerrar.", flush=True)
+        if getattr(args, "no_agent", False):
+            print("Agente local desativado (--no-agent).", flush=True)
+        else:
+            bridge = bench.start_agent_bridge(getattr(args, "agent_port", DEFAULT_AGENT_PORT))
+            if bridge is not None:
+                print(f"Agente local: {bridge.host}:{bridge.port} (somente esta máquina)",
+                      flush=True)
         bench.session.start()
         while dpg.is_dearpygui_running():
             dpg.run_callbacks(dpg.get_callback_queue())
@@ -2240,6 +2918,7 @@ def watch_gui(args):
             bench.after_render()
             time.sleep(0.001)
     finally:
+        bench.close_agent_bridge()
         bench.twin_panel.close()
         bench.session.close()
         dpg.destroy_context()

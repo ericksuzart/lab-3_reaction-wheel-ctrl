@@ -56,15 +56,31 @@ class Controller
 
 
    private:
+    // Janela curta de amostras para estimar a velocidade por regressão linear.
+    // A diferença de uma única amostra a 1 ms tem ruído de quantização alto
+    // (um passo do AS5600 = 1,53 rad/s); a regressão sobre ~6 ms reduz esse
+    // ruído sem o atraso de fase de um filtro passa-baixas mais lento.
+    struct RateWindow
+    {
+        static constexpr int capacity = 16;
+        int64_t time_us[capacity] = {};
+        double angle_rad[capacity] = {};
+        int count = 0;
+        int head = 0;
+        double last_unwrapped_rad = 0.0;
+        bool initialized = false;
+    };
+
     IRAM_ATTR ControlFault check_samples(const EncoderSamples & samples,
                                         int64_t now_us) const;
     IRAM_ATTR bool estimate_speed(const AngleSample & sample,
                         AngleSample & previous,
+                        RateWindow & window,
                         bool & ready,
                         float & speed_rad_s,
                         uint32_t period_us,
-                        float time_constant_s,
-                        float speed_scale);
+                        float time_constant_s);
+    IRAM_ATTR void reset_rate_window(RateWindow & window);
     IRAM_ATTR ControlFault check_limits() const;
     IRAM_ATTR void update_balance(int64_t now_us, float requested_nm, float limit_nm);
     uint32_t balance_sensor_signature() const;
@@ -76,6 +92,8 @@ class Controller
     ControlState state;
     AngleSample previous_pendulum;
     AngleSample previous_motor;
+    RateWindow pendulum_rate_window;
+    RateWindow motor_rate_window;
     bool pendulum_ready = false;
     bool motor_ready = false;
     int64_t next_control_us = 0;
@@ -98,8 +116,6 @@ class Controller
     float torque_limit_nm = 0.0F;
     float pendulum_rate_time_constant_s = 0.0F;
     float motor_rate_time_constant_s = 0.0F;
-    float pendulum_speed_scale = 0.0F;
-    float motor_speed_scale = 0.0F;
     float balance_recovering_angle_rad = 0.0F;
     float balance_max_reference_rad = 0.0F;
     float balance_max_step_rate_rad_s = 0.0F;

@@ -25,6 +25,19 @@ def stroke(start_deg=350, span_deg=180, reverse=False):
             for i, angle in enumerate(angles)]
 
 
+def still_samples(angle_deg=-2.2, count=240, base_us=1000000, jitter_deg=0.0):
+    """Amostras a 5 ms com a haste parada (ou oscilando, para testar o timeout)."""
+    radians = math.radians(angle_deg)
+    samples = []
+    for index in range(count):
+        offset = math.radians(jitter_deg * math.sin(index * 0.6))
+        angle = (radians + offset) % math.tau
+        samples.append(SimpleNamespace(
+            time_us=base_us + index * 5000, pendulum_time_us=base_us + index * 5000,
+            pendulum_angle_rad=angle, pendulum_raw_angle_rad=angle, pendulum_valid=True))
+    return samples
+
+
 class LqrTests(unittest.TestCase):
     def test_real_controller_with_quantized_sensors_and_voltage_saturation(self):
         root = Path(__file__).resolve().parents[1]
@@ -109,7 +122,6 @@ class LqrTests(unittest.TestCase):
             with self.subTest(replacement=replacement), self.assertRaises(ValueError):
                 calibrate_stops(readings)
 
-
 class CenterGuiTests(unittest.TestCase):
     def setUp(self):
         self.window = BenchWindow(SimpleNamespace())
@@ -118,7 +130,8 @@ class CenterGuiTests(unittest.TestCase):
         self.window.session._state = replace(self.window.session.state, connection=CONNECTION_CONNECTED,
                                              active_settings=self.window.active_settings)
         self.addCleanup(self.window.twin_panel.close)
-        self.window.control_status = SimpleNamespace(calibrating=False, driver_error=0)
+        self.window.control_status = SimpleNamespace(calibrating=False, driver_error=0,
+                                                     enabled=False)
         self.window.motor_drive_diagnostic = SimpleNamespace(enable_requested=False)
         self.window.last_received_s = self.window.last_motor_drive_s = time.monotonic()
         self.points = [SimpleNamespace(time_us=t, pendulum_i2c_time_us=t,
@@ -148,20 +161,168 @@ class CenterGuiTests(unittest.TestCase):
                              for call in self.set_value.call_args_list))
         self.assertIsNone(self.window.center_capture_start_us)
 
-    def test_powered_bridge_or_stale_state_prevents_capture(self):
+    def test_powered_bridge_or_stale_telemetry_prevents_capture(self):
         self.window.motor_drive_diagnostic.enable_requested = True
         self.window.start_center_calibration()
         self.assertIsNone(self.window.center_capture_start_us)
         self.window.motor_drive_diagnostic.enable_requested = False
-        self.window.last_motor_drive_s -= 2
+        self.window.last_received_s -= 2
         self.window.start_center_calibration()
         self.assertIsNone(self.window.center_capture_start_us)
+
+    def test_stale_drive_diagnostic_does_not_block_read_only_capture(self):
+        self.window.control_status = SimpleNamespace(calibrating=False, driver_error=0x108,
+                                                     enabled=False)
+        self.window.last_motor_drive_s -= 600
+        self.window.start_center_calibration()
+        self.assertIsNotNone(self.window.center_capture_start_us)
 
     def test_stop_cancels_capture_and_remains_available(self):
         self.window.start_center_calibration()
         self.assertTrue(self.window.send_request("DISABLE"))
         self.assertIsNone(self.window.center_capture_start_us)
         self.assertFalse(not self.window.session._commands)
+
+
+class VerticalCenterGuiTests(unittest.TestCase):
+    def setUp(self):
+        self.window = BenchWindow(SimpleNamespace())
+        self.window.connected = True
+        self.window.active_settings = BenchSettings()
+        self.window.session._state = replace(self.window.session.state,
+                                             connection=CONNECTION_CONNECTED,
+                                             active_settings=self.window.active_settings)
+        self.addCleanup(self.window.twin_panel.close)
+        self.window.control_status = SimpleNamespace(calibrating=False, driver_error=0,
+                                                     enabled=False)
+        self.window.motor_drive_diagnostic = SimpleNamespace(enable_requested=False)
+        self.window.last_received_s = self.window.last_motor_drive_s = time.monotonic()
+        # Histórico recente a 200 Hz: suficiente para o guard de taxa da medição.
+        seeded = [SimpleNamespace(time_us=400000 + index * 5000, pendulum_valid=True,
+                                  pendulum_angle_rad=0.0, pendulum_raw_angle_rad=0.0)
+                  for index in range(40)]
+        self.window.history.extend(seeded)
+        self.window.latest = (SimpleNamespace(pendulum_valid=True,
+                                             time_us=seeded[-1].time_us,
+                                             pendulum_angle_rad=0.0,
+                                             pendulum_raw_angle_rad=0.0), None)
+        self.set_value = patch("pendulum_bench.gui.dpg.set_value").start()
+        patch.object(self.window, "configure_settings_buttons").start()
+        patch.object(self.window, "read_settings_form",
+                     side_effect=lambda: self.window.active_settings).start()
+        self.write_settings_form = patch.object(self.window, "write_settings_form").start()
+        self.addCleanup(patch.stopall)
+
+    def feed(self, samples, now):
+        for sample in samples:
+            self.window.history.append(sample)
+            self.window.latest = (sample, None)
+            self.window.last_received_s = now
+            self.window.update_vertical_center(now)
+            now += 0.005
+        return now
+
+    def test_still_pose_becomes_the_new_zero(self):
+        now = time.monotonic()
+        self.assertTrue(self.window.start_vertical_center_calibration())
+        self.assertIsNotNone(self.window.vertical_center_calibration)
+        self.feed(still_samples(-2.2, base_us=2000000), now)
+        self.assertIsNone(self.window.vertical_center_calibration)
+        written = self.write_settings_form.call_args.args[0]
+        self.assertEqual(written.pendulum_zero_mdeg, (0 - 2200) % 360000)
+        self.assertEqual(self.window.session._next_command().action, "SET")
+        messages = [entry.args[1] for entry in self.set_value.call_args_list
+                    if entry.args and entry.args[0] == "vertical_center_status"]
+        self.assertTrue(any("Centro medido" in text for text in messages), messages)
+
+    def test_reversed_encoder_uses_opposite_direction(self):
+        self.window.active_settings = replace(BenchSettings(), pendulum_reverse=1,
+                                              pendulum_zero_mdeg=100000)
+        now = time.monotonic()
+        self.assertTrue(self.window.start_vertical_center_calibration())
+        self.feed(still_samples(-2.2, base_us=2000000), now)
+        written = self.write_settings_form.call_args.args[0]
+        self.assertEqual(written.pendulum_zero_mdeg, (100000 + 2200) % 360000)
+
+    def test_large_pose_is_applied_as_zero(self):
+        now = time.monotonic()
+        self.assertTrue(self.window.start_vertical_center_calibration())
+        self.feed(still_samples(80.0, base_us=2000000), now)
+        written = self.write_settings_form.call_args.args[0]
+        self.assertEqual(written.pendulum_zero_mdeg, 80000)
+
+    def test_batched_updates_still_apply_the_zero(self):
+        now = time.monotonic()
+        self.assertTrue(self.window.start_vertical_center_calibration())
+        samples = still_samples(-2.2, base_us=2000000)
+        index = 0
+        while index < len(samples) and self.window.vertical_center_calibration is not None:
+            batch = samples[index:index + 4]
+            index += 4
+            self.window.history.extend(batch)
+            self.window.latest = (batch[-1], None)
+            now += 0.02
+            self.window.last_received_s = now
+            self.window.update_vertical_center(now)
+        self.assertIsNone(self.window.vertical_center_calibration)
+        written = self.write_settings_form.call_args.args[0]
+        self.assertEqual(written.pendulum_zero_mdeg, (0 - 2200) % 360000)
+
+    def test_guards_require_disarmed_fresh_plate_and_single_capture(self):
+        self.window.motor_drive_diagnostic.enable_requested = True
+        self.assertFalse(self.window.start_vertical_center_calibration())
+        self.window.motor_drive_diagnostic.enable_requested = False
+        self.window.last_received_s -= 2
+        self.assertFalse(self.window.start_vertical_center_calibration())
+        self.window.last_received_s = time.monotonic()
+        self.assertTrue(self.window.start_vertical_center_calibration())
+        self.assertFalse(self.window.start_vertical_center_calibration())
+        self.assertTrue(self.window.send_request("DISABLE"))
+        self.assertIsNone(self.window.vertical_center_calibration)
+        self.write_settings_form.assert_not_called()
+
+    def test_latched_driver_fault_with_stale_drive_data_still_starts(self):
+        self.window.control_status = SimpleNamespace(calibrating=False, driver_error=0x108,
+                                                     enabled=False)
+        self.window.last_motor_drive_s = time.monotonic() - 600
+        self.assertTrue(self.window.start_vertical_center_calibration())
+        self.assertIsNotNone(self.window.vertical_center_calibration)
+        self.window.cancel_vertical_center("cancelada")
+
+    def test_blocked_start_reports_the_specific_reason(self):
+        self.window.motor_drive_diagnostic.enable_requested = True
+        self.assertFalse(self.window.start_vertical_center_calibration())
+        self.assertIn("Desarme o motor", self.set_value.call_args.args[1])
+        self.window.motor_drive_diagnostic.enable_requested = False
+        self.window.last_motor_drive_s = time.monotonic() - 2
+        self.assertFalse(self.window.start_vertical_center_calibration())
+        self.assertIn("acionamento", self.set_value.call_args.args[1])
+        self.window.last_motor_drive_s = time.monotonic()
+        self.window.last_received_s = time.monotonic() - 2
+        self.assertFalse(self.window.start_vertical_center_calibration())
+        self.assertIn("telemetria", self.set_value.call_args.args[1])
+
+    def test_moving_rod_times_out_without_applying(self):
+        now = time.monotonic()
+        self.assertTrue(self.window.start_vertical_center_calibration())
+        moving = still_samples(-2.2, count=int(130 / 0.005), base_us=2000000, jitter_deg=1.2)
+        self.feed(moving, now)
+        self.assertIsNone(self.window.vertical_center_calibration)
+        self.write_settings_form.assert_not_called()
+        self.assertFalse(self.window.session._commands)
+
+    def test_low_telemetry_rate_blocks_the_calibration(self):
+        self.window.history.clear()
+        for index in range(20):
+            self.window.history.append(SimpleNamespace(time_us=1000000 + index * 20000,
+                                                       pendulum_valid=True,
+                                                       pendulum_angle_rad=0.0,
+                                                       pendulum_raw_angle_rad=0.0))
+        self.window.latest = (SimpleNamespace(pendulum_valid=True, time_us=1380000,
+                                             pendulum_angle_rad=0.0,
+                                             pendulum_raw_angle_rad=0.0), None)
+        self.assertFalse(self.window.start_vertical_center_calibration())
+        self.assertIn("Hz", self.set_value.call_args.args[1])
 
 
 class AutomaticGuiTests(unittest.TestCase):

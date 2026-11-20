@@ -15,6 +15,12 @@ mostra um ponteiro relativo e uma seta de rotação derivada de ω_roda relativa
 sem modelo identificado usa-se direction = +1 apenas para desenhar a posição
 relativa, com o sentido absoluto declarado desconhecido.
 
+A geometria não assume que a haste fica no curso de ±90° dos batentes: o
+drawlist é dimensionado para qualquer ângulo medido, de modo que a roda e as
+linhas de referência, batentes e limite caibam na área e acima da faixa dos
+rótulos inferiores. Quando |θ| > 100°, o aviso pede para conferir o apoio e o
+zero da haste; o desenho continua fiel ao ângulo medido.
+
 O texto de status usa uma linha fixa por grandeza no formato
 "PARÂMETRO: VALOR", sem notas de origem nem prosa; valor ausente aparece como
 "—". Os números mantêm largura e precisão fixas, o texto é reescrito no máximo
@@ -50,13 +56,42 @@ def _finite_or_none(value, label):
 
 
 def _layout(width, height):
-    """Geometria que mantém haste, roda e linhas dentro da área desenhada."""
-    # O pivô fica um pouco abaixo do centro para o rótulo da referência caber
-    # acima e os batentes abaixo, mesmo em desenhos altos.
-    pivot_x, pivot_y = width / 2.0, height * .66
-    length = min(width * .40, height * .46)
+    """Geometria que mantém o desenho dentro da área para qualquer ângulo.
+
+    A haste pode apontar para qualquer direção, não só para o curso de ±90° dos
+    batentes. A área útil é [0, width] x [top_margin, height - bottom_band], com
+    a faixa inferior de 46 px reservada aos rótulos "Batentes"/"Limite LQR". No
+    pior caso:
+    - para cima, o rótulo da referência fica em pivot_y - 1.1·length - 16, logo
+      pivot_y >= 1.1·length + 16 + top_margin;
+    - para baixo, a roda chega a pivot_y + length + wheel_radius, logo
+      pivot_y <= height - bottom_band - wheel_gap - length - wheel_radius;
+    - nas laterais, as linhas de 1.1·length exigem 1.1·length <= width/2 e a
+      roda exige length + wheel_radius <= width/2.
+    Somando as duas condições verticais, 2.1·length + wheel_radius <= height -
+    top_margin - bottom_band - 16 - wheel_gap. Com wheel_radius = 0.16·length
+    isso dá length <= (height - 74)/2.26. O pivô fica no centro da faixa
+    vertical que sobra, então a folga extra (quando a largura é o limite)
+    distribui-se longe dos rótulos.
+    """
+    top_margin = 6.0
+    bottom_band = 46.0
+    wheel_gap = 6.0
+    label_offset = 16.0  # distância do rótulo à ponta da linha de referência
+    # Primeira conta com wheel_radius = 0.16·length: 2.26·length <= height - 74
+    # e 2.32·length <= width (1.1·length e length + raio até a borda).
+    length = min(width / 2.32, (height - top_margin - bottom_band
+                                - label_offset - wheel_gap) / 2.26)
     wheel_radius = max(6.0, length * .16)
-    return pivot_x, pivot_y, length, wheel_radius
+    # Reaplica os limites com o raio já limitado pelo mínimo de 6 px.
+    length = max(0.0, min(length,
+                          width / 2.2,
+                          width / 2.0 - wheel_radius,
+                          (height - top_margin - bottom_band - label_offset
+                           - wheel_gap - wheel_radius) / 2.1))
+    top = 1.1 * length + label_offset + top_margin
+    bottom = height - bottom_band - wheel_gap - length - wheel_radius
+    return width / 2.0, top + max(0.0, bottom - top) / 2.0, length, wheel_radius
 
 
 def _mirrored_point(origin, radius, angle_rad):
@@ -94,6 +129,7 @@ class TwinView:
         self.marker_model_angle_rad = None
         self.marker_endpoint = None
         self.rotation_screen_sign = None
+        self.out_of_course = False
         self.warning_text = "Animação/simulação não valida a física."
         self.wrap_width = max(80, int(self.width) - 16)
         # Texto legível: o desenho acompanha os quadros, mas o status_tag só é
@@ -146,6 +182,16 @@ class TwinView:
         if stops_rad is not None:
             for stop in stops_rad:
                 _finite_or_none(stop, "batente")
+        # Curso nominal dos batentes: ±90°. A folga de 10° evita o aviso com a
+        # haste apoiada no batente; acima disso ela está caída ou apoiada fora
+        # do curso, e a animação continua fiel ao ângulo medido sem validar a
+        # física.
+        self.out_of_course = (abs(math.remainder(frame.pendulum_angle_rad, math.tau))
+                              > math.radians(100))
+        self.warning_text = (
+            "Animação/simulação não valida a física. Haste fora do curso dos "
+            "batentes (±90°): confira o apoio e o zero da haste."
+            if self.out_of_course else "Animação/simulação não valida a física.")
         dpg.delete_item(self.drawlist, children_only=True)
         pivot_x, pivot_y, length, wheel_radius = _layout(self.width, self.height)
         self.pivot_point = (pivot_x, pivot_y)

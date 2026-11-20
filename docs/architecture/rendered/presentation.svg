@@ -15,7 +15,7 @@ reverse link acquisition to link--><path d="M625.39,272.36 C654.24,320.9 697.34,
 link control to link--><path d="M1029.2,319.02 C1015.98,340.36 1003.82,363.19 995,386 C974.37,439.37 966.15,504.1 962.93,551.53 " fill="none" id="control-&gt;link" style="stroke: #475569; stroke-width: 2.0;"/><polygon fill="#475569" points="962.59,556.65,967.1732,547.9325,962.9188,551.6608,959.1905,547.4064,962.59,556.65" style="stroke: #475569; stroke-width: 2.0;"/><text fill="#000000" font-family="DejaVu Sans" font-size="20" lengthAdjust="spacingAndGlyphs" textLength="195" x="1010" y="419.5645">estado e resultados</text><!--MD5=[fec223c629e2f7657d74324f3d62d363]
 reverse link control to link--><path d="M1216.4,323.59 C1236.86,360.77 1246.78,401.9 1227,439 C1199.79,490.04 1150.78,529.07 1102.19,557.42 " fill="none" id="control&lt;-link" style="stroke: #475569; stroke-width: 2.0; stroke-dasharray: 7.0,7.0;"/><polygon fill="#475569" points="1213.85,319.08,1214.8005,328.8829,1216.3122,323.4317,1221.7633,324.9434,1213.85,319.08" style="stroke: #475569; stroke-width: 2.0;"/><text fill="#000000" font-family="DejaVu Sans" font-size="20" lengthAdjust="spacingAndGlyphs" textLength="149" x="1252" y="419.5645">ações e limites</text><!--MD5=[48d5be8d195717b493cdf59375236c3a]
 link link to bench--><path d="M1107.47,618.5 C1211.08,618.5 1353.74,618.5 1481.44,618.5 " fill="none" id="link-bench" style="stroke: #475569; stroke-width: 2.0;"/><polygon fill="#475569" points="1486.74,618.5,1477.74,614.5,1481.74,618.5,1477.74,622.5,1486.74,618.5" style="stroke: #475569; stroke-width: 2.0;"/><polygon fill="#475569" points="1102.18,618.5,1111.18,622.5,1107.18,618.5,1111.18,614.5,1102.18,618.5" style="stroke: #475569; stroke-width: 2.0;"/><text fill="#000000" font-family="DejaVu Sans" font-size="20" lengthAdjust="spacingAndGlyphs" textLength="42" x="1273.5" y="596.0645">USB</text><!--MD5=[26a6ac051edd81e75a640e4976802f88]
-link link to nvs--><path d="M961,685.18 C961,732.85 961,797.1 961,844.78 " fill="none" id="link-nvs" style="stroke: #475569; stroke-width: 2.0;"/><polygon fill="#475569" points="961,849.93,965,840.93,961,844.93,957,840.93,961,849.93" style="stroke: #475569; stroke-width: 2.0;"/><polygon fill="#475569" points="961,680.15,957,689.15,961,685.15,965,689.15,961,680.15" style="stroke: #475569; stroke-width: 2.0;"/><text fill="#000000" font-family="DejaVu Sans" font-size="20" lengthAdjust="spacingAndGlyphs" textLength="162" x="976" y="797.5645">salvar / carregar</text><!--MD5=[4c87338ef397fdd776dc0ef5c9e15268]
+link link to nvs--><path d="M961,685.18 C961,732.85 961,797.1 961,844.78 " fill="none" id="link-nvs" style="stroke: #475569; stroke-width: 2.0;"/><polygon fill="#475569" points="961,849.93,965,840.93,961,844.93,957,840.93,961,849.93" style="stroke: #475569; stroke-width: 2.0;"/><polygon fill="#475569" points="961,680.15,957,689.15,961,685.15,965,689.15,961,680.15" style="stroke: #475569; stroke-width: 2.0;"/><text fill="#000000" font-family="DejaVu Sans" font-size="20" lengthAdjust="spacingAndGlyphs" textLength="162" x="976" y="797.5645">salvar / carregar</text><!--MD5=[0a0de95e62eab8c74cfcf2d4154a1dd5]
 @startuml
 
 top to bottom direction
@@ -65,7 +65,7 @@ PlantUML version 1.2020.02(Sun Mar 01 10:22:07 UTC 2020)
 (GPL source distribution)
 Java Runtime: OpenJDK Runtime Environment
 JVM: OpenJDK 64-Bit Server VM
-Java Version: 17.0.20.1+1-1-deb12u1-Debian
+Java Version: 17.0.21+9-1-deb12u1-Debian
 Operating System: Linux
 Default Encoding: UTF-8
 Language: en

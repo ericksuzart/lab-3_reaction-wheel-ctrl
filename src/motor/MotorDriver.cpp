@@ -224,8 +224,12 @@ void MotorDriver::apply_settings(const BenchSettings & requested)
         pending_adc_calibration = nullptr;
     }
     settings = requested;
-    // A fração da rampa de corrente é calculada por multiplicação no tick.
-    control_period_inverse_us = 1.0F / static_cast<float>(settings.control_period_us);
+    // A rampa suaviza o degrau de alvo. O alvo só muda quando o LQR roda e o
+    // estado muda; com o LQR mais rápido que a aquisição, usar só o período do
+    // LQR encurtaria a rampa e devolveria o degrau. Vale o maior dos dois.
+    const int32_t ramp_period_us = std::max<int32_t>(settings.control_period_us,
+                                                     static_cast<int32_t>(settings.motor_period_us));
+    control_period_inverse_us = 1.0F / static_cast<float>(ramp_period_us);
     voltage_limit_v = static_cast<float>(settings.motor_voltage_limit_mv) / 1000.0F;
     offset_a_mv = offset_b_mv = -1;
     calibrated = false;

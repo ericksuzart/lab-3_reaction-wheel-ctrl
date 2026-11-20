@@ -9,6 +9,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from pendulum_bench.lqr import design_settings
 from pendulum_bench.recording import load_recording
 from pendulum_bench.settings import BenchSettings, validate_settings
 from scripts.benchmark_control import (
@@ -192,6 +193,38 @@ class CompareTests(unittest.TestCase):
         for configs in PRESETS.values():
             for config in configs:
                 validate_settings(replace(BenchSettings(), **config["settings"]))
+
+    def test_lqr_preset_gains_match_the_validated_model(self):
+        # Os ganhos dos presets precisam acompanhar o modelo e os pesos do
+        # conjunto validado; sem isso a placa é medida com outra sintonia.
+        model_path = (Path(__file__).resolve().parents[1] / "docs" / "measurements"
+                      / "lqr_model_2026-11-03.json")
+        model = json.loads(model_path.read_text(encoding="utf-8"))
+        validated = model["latest_validated_analog"]
+        base = dict(model, state_weights=validated["state_weights"],
+                    torque_weight=validated["torque_weight"])
+        expected = {}
+        for period_us in (5000, 2000, 1000, 500, 250):
+            design = design_settings(dict(base, control_period_us=period_us))
+            expected[period_us] = (design["lqr_angle_gain_micro"],
+                                   design["lqr_pendulum_rate_gain_micro"],
+                                   design["lqr_wheel_rate_gain_micro"])
+        for preset in ("lqr-rates", "candidatos"):
+            for config in PRESETS[preset]:
+                settings = config["settings"]
+                period_us = settings.get("control_period_us")
+                if period_us is None:
+                    continue
+                with self.subTest(preset=preset, label=config["label"]):
+                    gains = (settings["lqr_angle_gain_micro"],
+                             settings["lqr_pendulum_rate_gain_micro"],
+                             settings["lqr_wheel_rate_gain_micro"])
+                    self.assertEqual(gains, expected[period_us])
+        # O envio de 2 ms é o que permite a captura enxergar a aquisição de 2 ms.
+        for label in ("D aquisição 2 ms + 500 Hz", "E aquisição 2 ms + 1 kHz"):
+            config = next(config for config in PRESETS["candidatos"]
+                          if config["label"] == label)
+            self.assertEqual(config["settings"]["telemetry_period_ms"], 2)
 
 
 if __name__ == "__main__":

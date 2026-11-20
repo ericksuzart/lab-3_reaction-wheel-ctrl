@@ -3,6 +3,7 @@
 from dataclasses import replace
 from collections import deque
 import math
+from types import SimpleNamespace
 import unittest
 from queue import Queue
 import threading
@@ -12,7 +13,8 @@ from pendulum_bench.lqr import design_settings, identify_pendulum, identify_whee
 from pendulum_bench import TelemetrySample
 from pendulum_bench.control import ControlStatus, MotorDiagnostic, MotorDriveDiagnostic, MotorResult
 from pendulum_bench.lqr_calibration import (
-    CANCEL_LQR_CALIBRATION, START_LQR_CALIBRATION, LqrCalibration, position_motion,
+    CANCEL_LQR_CALIBRATION, START_LQR_CALIBRATION, LqrCalibration,
+    calibration_motor_period_us, position_motion, stop_rest_angle_ok,
 )
 from pendulum_bench.protocol import COMMAND, MOTOR_COMMAND, SET_COMMAND, FrameDecoder
 from pendulum_bench.settings import ACTIONS, BenchSettings, SettingsReply, settings_from_values
@@ -138,6 +140,32 @@ class IdentificationTests(unittest.TestCase):
         for invalid in (readings[::20], list(reversed(readings))):
             with self.subTest(count=len(invalid)), self.assertRaises(ValueError):
                 identify_wheel(invalid, pulses)
+
+
+class StopRestAngleTests(unittest.TestCase):
+    def test_support_range_accepts_80_to_100_degrees_only(self):
+        for angle_deg in (80, 90, 100, -80, -90, -100, 270):
+            with self.subTest(angle_deg=angle_deg):
+                self.assertTrue(stop_rest_angle_ok(math.radians(angle_deg)))
+        for angle_deg in (79, 101, -79, -101, 0, 35, -46):
+            with self.subTest(angle_deg=angle_deg):
+                self.assertFalse(stop_rest_angle_ok(math.radians(angle_deg)))
+
+
+class CalibrationPeriodTests(unittest.TestCase):
+    def test_large_wheel_limit_shortens_motor_period_below_wrap_guard(self):
+        guard = math.pi / 2
+        cases = (("ANALOG", 20000, 5000), ("ANALOG", 100000, 5000),
+                 ("ANALOG", 500000, 2827), ("ANALOG", 1000000, 1413),
+                 ("I2C", 500000, 2000), ("I2C", 100000, 2000))
+        for read_mode, wheel_limit_mrad_s, expected_us in cases:
+            with self.subTest(read_mode=read_mode, wheel_limit_mrad_s=wheel_limit_mrad_s):
+                settings = BenchSettings(read_mode=read_mode,
+                                         wheel_limit_mrad_s=wheel_limit_mrad_s)
+                period_us = calibration_motor_period_us(settings)
+                self.assertGreaterEqual(period_us, 1000)
+                self.assertEqual(period_us, expected_us)
+                self.assertLess(wheel_limit_mrad_s / 1000 * period_us / 1e6, guard)
 
 
 class SimulatedBoard:
@@ -328,6 +356,125 @@ class AutomaticSequenceTests(unittest.TestCase):
                 return board, notices, phases
         self.fail(f"A rotina não concluiu: {calibration.phase} · {notices[-1]}")
 
+    def test_slow_host_frame_does_not_abort_the_routine(self):
+        board = SimulatedBoard()
+        calibration = LqrCalibration(board.write, lambda value: None, 0)
+        calibration.pending = None
+        calibration.original = calibration.settings = board.settings
+        calibration._enter("offsets_wheel", 0)
+        calibration.last_sample_s = 0
+        # A thread da GUI segura o GIL durante um quadro lento; os eventos chegam
+        # atrasados, mas a placa continuou adquirindo.
+        calibration.update(None, .6)
+        self.assertTrue(calibration.active)
+        self.assertEqual(calibration.phase, "offsets_wheel")
+        self.assertIsNone(calibration.failure)
+
+    def test_late_motor_confirmation_tolerates_a_slow_host_frame(self):
+        board = SimulatedBoard()
+        calibration = LqrCalibration(board.write, lambda value: None, 0)
+        calibration.original = calibration.settings = board.settings
+        calibration.pending = (1, "MOTOR", 0, None, None)
+        calibration.last_sample_s = 0
+        calibration._tick(.3)
+        self.assertIsNotNone(calibration.pending)
+        with self.assertRaisesRegex(ValueError, "Sem confirmação serial"):
+            calibration._tick(.5)
+
+    def test_tune_blocks_may_take_seconds_without_aborting(self):
+        board = SimulatedBoard()
+        calibration = LqrCalibration(board.write, lambda value: None, 0)
+        calibration.settings = board.settings
+        calibration.model = {}
+        calibration.pending = None
+        calibration.phase = "tune"
+        calibration.phase_started_s = 0
+        calibration.last_sample_s = 0
+        calibration.tuner = iter(({"progress": 1.0, "best": {
+            "settings": {}, "state_weights": [1, 1, 1], "torque_weight": 1}},))
+        # A sintonia roda em bloco e nenhuma amostra é processada por segundos;
+        # a placa continua adquirindo e a rotina não pode abortar por isso.
+        calibration._tick(3.0)
+        self.assertTrue(calibration.active)
+        self.assertIsNone(calibration.failure)
+        self.assertEqual(calibration.phase, "tune")
+        calibration.last_board_us = 12345
+        calibration._tick(3.1)  # StopIteration: aplica os ganhos
+        self.assertTrue(calibration.active)
+        self.assertEqual(calibration.phase, "apply")
+        self.assertEqual(calibration.last_board_us, 0)
+
+    def test_tune_tolerates_truncated_or_delayed_frames(self):
+        board = SimulatedBoard()
+        calibration = LqrCalibration(board.write, lambda value: None, 0)
+        calibration.settings = board.settings
+        calibration.phase = "tune"
+        calibration.last_board_us = 1000
+        calibration._sample(SimpleNamespace(time_us=10_000_000), 1.0)
+        self.assertEqual(calibration.last_board_us, 10_000_000)
+
+    def test_other_phases_still_require_fresh_samples(self):
+        board = SimulatedBoard()
+        calibration = LqrCalibration(board.write, lambda value: None, 0)
+        calibration.settings = board.settings
+        calibration.phase = "offsets_wheel"
+        calibration.phase_started_s = 0
+        calibration.last_sample_s = 0
+        with self.assertRaisesRegex(ValueError, "deixou de atualizar"):
+            calibration._tick(1.5)
+
+    def test_board_timestamp_gap_aborts_the_routine(self):
+        board = SimulatedBoard()
+        calibration = LqrCalibration(board.write, lambda value: None, 0)
+        calibration.pending = None
+        calibration.original = calibration.settings = board.settings
+        calibration._enter("offsets_wheel", 0)
+        board.step(50, "idle")
+        sample = next(event for event in board.events if isinstance(event, TelemetrySample))
+        calibration.update(sample, .1)
+        self.assertTrue(calibration.active)
+        late = replace(sample, time_us=sample.time_us + 600000)
+        calibration.update(late, .2)
+        self.assertEqual(calibration.phase, "rollback_stop")
+        self.assertIn("deixou de atualizar", calibration.failure)
+
+    def _wheel_phase_calibration(self):
+        board = SimulatedBoard()
+        calibration = LqrCalibration(board.write, lambda value: None, 0)
+        calibration.pending = None
+        calibration.original = calibration.settings = board.settings
+        board.step(50, "idle")
+        sample = next(event for event in board.events if isinstance(event, TelemetrySample))
+        calibration.update(sample, .1)
+        calibration._enter("wheel", .1)
+        calibration.steps = []
+        calibration.pending = None
+        calibration.history.clear()
+        return sample, calibration
+
+    @staticmethod
+    def _wheel_sample(sample, angle_deg, time_us):
+        angle = math.radians(angle_deg)
+        return replace(sample, time_us=time_us, pendulum_time_us=time_us - 1000,
+                       motor_time_us=time_us - 1000, pendulum_angle_rad=angle,
+                       pendulum_raw_angle_rad=angle)
+
+    def test_small_pendulum_settling_does_not_abort_the_wheel_measurement(self):
+        sample, calibration = self._wheel_phase_calibration()
+        base = sample.time_us
+        calibration.update(self._wheel_sample(sample, 88.0, base + 250000), .35)
+        calibration.update(self._wheel_sample(sample, 89.2, base + 500000), .60)
+        self.assertTrue(calibration.active)
+        self.assertIsNone(calibration.failure)
+
+    def test_wheel_measurement_aborts_when_pendulum_leaves_the_support(self):
+        sample, calibration = self._wheel_phase_calibration()
+        base = sample.time_us
+        calibration.update(self._wheel_sample(sample, 88.0, base + 250000), .35)
+        calibration.update(self._wheel_sample(sample, 70.0, base + 500000), .60)
+        self.assertEqual(calibration.phase, "rollback_stop")
+        self.assertIn("saiu do apoio", calibration.failure)
+
     def test_preparation_never_increases_the_applied_torque_limit(self):
         for torque_limit_unm in (5000, 10000, 75000, 200000):
             with self.subTest(torque_limit_unm=torque_limit_unm):
@@ -339,6 +486,36 @@ class AutomaticSequenceTests(unittest.TestCase):
                 self.assertEqual(calibration.settings.current_limit_ma, board.settings.current_limit_ma)
                 self.assertEqual(calibration.settings.motor_voltage_limit_mv,
                                  board.settings.motor_voltage_limit_mv)
+
+    def test_preparation_keeps_the_active_control_period(self):
+        for control_period_us in (2000, 1000):
+            with self.subTest(control_period_us=control_period_us):
+                board = SimulatedBoard()
+                board.settings = replace(board.settings, control_period_us=control_period_us)
+                calibration = LqrCalibration(board.write, lambda notice: None, 0)
+                calibration.original = board.settings
+                calibration._prepare_settings()
+                self.assertEqual(calibration.settings.control_period_us, control_period_us)
+
+    def test_sequence_keeps_the_active_control_period_in_the_saved_gains(self):
+        for control_period_us in (2000, 1000):
+            with self.subTest(control_period_us=control_period_us):
+                board = SimulatedBoard()
+                board.settings = board.original = replace(
+                    board.settings, control_period_us=control_period_us)
+                board, notices, _ = self.run_sequence(board=board)
+                self.assertEqual(notices[-1]["phase"], "complete", notices[-1])
+                saved = board.stored_settings
+                self.assertEqual(saved.control_period_us, control_period_us)
+                # Para a fonte analógica o modelo do aviso já contém os pesos da
+                # sintonia; os ganhos gravados são o design nesse período.
+                expected = design_settings(notices[-1]["model"])
+                self.assertEqual(saved.lqr_angle_gain_micro,
+                                 expected["lqr_angle_gain_micro"])
+                self.assertEqual(saved.lqr_pendulum_rate_gain_micro,
+                                 expected["lqr_pendulum_rate_gain_micro"])
+                self.assertEqual(saved.lqr_wheel_rate_gain_micro,
+                                 expected["lqr_wheel_rate_gain_micro"])
 
     def test_complete_sequence_saves_validated_settings_and_reads_them_back(self):
         board, notices, phases = self.run_sequence()
@@ -480,11 +657,27 @@ class AutomaticSequenceTests(unittest.TestCase):
         self.assertNotIn("SAVE", board.actions)
 
     def test_identification_finishes_before_a_closer_measured_stop(self):
+        # A guarda de apoio exige o batente medido perto de ±90°, então um
+        # ensaio integrado não alcança mais um repouso medido a menos de 65°.
+        # A regra de encerramento antecipado continua verificada diretamente.
         board = SimulatedBoard()
-        board.theta = board.right_stop_rad = math.radians(61)
-        board, notices, _ = self.run_sequence(board=board)
-        self.assertEqual(notices[-1]["phase"], "complete", notices[-1])
-        self.assertAlmostEqual(notices[-1]["model"]["a"][1][0], GRAVITY, delta=8)
+        calibration = LqrCalibration(board.write, lambda value: None, 0)
+        calibration.pending = None
+        calibration.settings = board.settings
+        calibration.phase = "identify"
+        calibration.probe_stopped = True
+        calibration.held_angle_rad = 0
+        calibration.rest_angle_rad = math.radians(60)
+        board.events.clear()
+        board.step(50, "idle")
+        sample = next(event for event in board.events if isinstance(event, TelemetrySample))
+        for angle_deg, expected_phase in ((54, "identify"), (56, "identify_stop")):
+            moved = replace(sample, time_us=1000000 + angle_deg,
+                            pendulum_time_us=1000000 + angle_deg,
+                            pendulum_angle_rad=math.radians(angle_deg))
+            calibration.update(moved, .1 + angle_deg / 1000)
+            self.assertEqual(calibration.phase, expected_phase)
+        self.assertEqual(board.actions[-1], "DISABLE")
 
     def test_initial_center_position_waits_for_support_before_actuating(self):
         board = SimulatedBoard()
@@ -498,6 +691,74 @@ class AutomaticSequenceTests(unittest.TestCase):
                 board.theta, board.rate = board.left_stop_rad, 0
         board, notices, _ = self.run_sequence(place_on_stop, board=board)
         self.assertEqual(notices[-1]["phase"], "complete", notices[-1])
+
+    def test_known_zero_off_support_blocks_wheel_measurement_and_guides(self):
+        board = SimulatedBoard()
+        # Haste parada a -46° do zero aplicado, fora da faixa de apoio de 80-100°.
+        off_support_theta = math.radians(-46 - 4.28)
+        notices = []
+        calibration = LqrCalibration(board.write, notices.append, 0)
+        for index in range(4000):
+            board.theta, board.rate = off_support_theta, 0
+            board.step(index, calibration.phase)
+            while board.events:
+                calibration.update(board.events.popleft(), board.t)
+            calibration.update(None, board.t)
+            if not calibration.active:
+                break
+        self.assertTrue(calibration.active, notices[-1])
+        self.assertEqual(calibration.phase, "offsets_wheel")
+        self.assertNotIn("MOTOR", board.actions)
+        self.assertEqual(board.mode, "off")
+        guidance = [notice["message"] for notice in notices
+                    if "Apoie a haste no batente" in notice["message"]]
+        self.assertTrue(guidance)
+        self.assertIn("-46.0", guidance[-1])
+        self.assertIn("±90°", guidance[-1])
+        self.assertIn("refaça o centro dos batentes", guidance[-1])
+
+    def test_supported_pendulum_and_stopped_wheel_start_the_wheel_steps(self):
+        board = SimulatedBoard()
+        board.theta, board.rate = board.right_stop_rad, 0
+        notices = []
+        calibration = LqrCalibration(board.write, notices.append, 0)
+        for index in range(15000):
+            board.step(index, calibration.phase)
+            while board.events:
+                calibration.update(board.events.popleft(), board.t)
+            calibration.update(None, board.t)
+            if not calibration.active or (calibration.phase == "wheel"
+                                          and calibration.step_index == len(calibration.steps)):
+                break
+        self.assertTrue(calibration.active, notices[-1])
+        self.assertEqual(calibration.phase, "wheel")
+        self.assertEqual(board.actions.count("MOTOR"), 6)
+        self.assertEqual(board.mode, "torque")
+
+    def test_wheel_measurement_does_not_start_without_stop_support(self):
+        board = SimulatedBoard()
+        off_support_theta = math.radians(-46 - 4.28)
+        notices = []
+        calibration = LqrCalibration(board.write, notices.append, 0)
+        for index in range(20000):
+            if calibration.phase in ("align_wheel", "wheel_rest"):
+                board.theta, board.rate = off_support_theta, 0
+            board.step(index, calibration.phase)
+            while board.events:
+                calibration.update(board.events.popleft(), board.t)
+            calibration.update(None, board.t)
+            if not calibration.active:
+                break
+        self.assertFalse(calibration.active)
+        self.assertEqual(notices[-1]["phase"], "error")
+        self.assertIn("não foi iniciada por falta de apoio nos batentes", notices[-1]["message"])
+        self.assertIn("-46.0", notices[-1]["message"])
+        self.assertIn("refaça o centro dos batentes", notices[-1]["message"])
+        self.assertNotIn("MOTOR", board.actions)
+        self.assertEqual(board.mode, "off")
+        waiting = [notice["message"] for notice in notices
+                   if "Aguardando a roda parar com a haste" in notice["message"]]
+        self.assertTrue(waiting)
 
     def test_wait_for_operator_has_no_arbitrary_deadline_and_keeps_motor_off(self):
         board, notices = SimulatedBoard(), []

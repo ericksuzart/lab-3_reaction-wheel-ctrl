@@ -34,7 +34,7 @@ SNAPSHOT_MISSING_MESSAGE = "Ajustes ativos ainda não recebidos; recarregue a pl
 ADC_CURVE_FIELDS = ("motor_adc_correction_mv", "pendulum_adc_correction_mv")
 CHECKBOX_SETTINGS = ("motor_reverse", "pendulum_reverse", "telemetry_enabled", "balance_adaptation_enabled")
 READ_MODE_LABELS = {"Analógico": "ANALOG", "I2C": "I2C"}
-FILTER_TYPE_LABELS = {"IIR · Butterworth": 0, "FIR · Hamming": 1}
+FILTER_TYPE_LABELS = {"IIR · Butterworth": 0, "FIR · Hamming": 1, "Sem filtro": 2}
 
 SETTING_LABELS = {
     "read_mode": "Leitura do ângulo",
