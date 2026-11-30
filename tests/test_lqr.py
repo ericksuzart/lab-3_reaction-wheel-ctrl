@@ -106,14 +106,25 @@ class LqrTests(unittest.TestCase):
         result = calibrate_stops(stroke())
         self.assertAlmostEqual(result["pendulum_zero_mdeg"], 80000, delta=10)
         self.assertAlmostEqual(result["stroke_mdeg"], 180000, delta=20)
+        self.assertAlmostEqual(result["stop_lower_mdeg"], -90000, delta=20)
+        self.assertAlmostEqual(result["stop_upper_mdeg"], 90000, delta=20)
         result = calibrate_stops(stroke(reverse=True), zero_mdeg=12000, reverse=1)
         self.assertAlmostEqual(result["pendulum_zero_mdeg"], 92000, delta=10)
+        self.assertAlmostEqual(result["stop_lower_mdeg"], -90000, delta=20)
+        self.assertAlmostEqual(result["stop_upper_mdeg"], 90000, delta=20)
 
-    def test_incomplete_stroke_or_missing_endpoint_dwell_is_rejected(self):
-        with self.assertRaises(ValueError):
-            calibrate_stops(stroke(span_deg=40))
+    def test_short_stroke_is_measured_without_assuming_180_degrees(self):
+        result = calibrate_stops(stroke(span_deg=40))
+        self.assertAlmostEqual(result["pendulum_zero_mdeg"], 10000, delta=10)
+        self.assertAlmostEqual(result["stroke_mdeg"], 40000, delta=20)
+        self.assertAlmostEqual(result["stop_lower_mdeg"], -20000, delta=20)
+        self.assertAlmostEqual(result["stop_upper_mdeg"], 20000, delta=20)
+
+    def test_missing_endpoint_dwell_or_stationary_capture_is_rejected(self):
         with self.assertRaises(ValueError):
             calibrate_stops(stroke()[100:-100])
+        with self.assertRaises(ValueError):
+            calibrate_stops(stroke(span_deg=0))
 
     def test_encoder_gap_reset_or_jump_is_rejected(self):
         for replacement in ((1, 1.0), (20000000, 1.0), (3020000, math.pi)):
@@ -152,6 +163,31 @@ class CenterGuiTests(unittest.TestCase):
         self.assertEqual(self.window.active_settings.pendulum_zero_mdeg, 0)
         self.assertTrue(not self.window.session._commands)
         self.assertIsNone(self.window.center_capture_start_us)
+        stops = self.window.twin_panel.measured_stops
+        self.assertAlmostEqual(stops[0], -math.pi / 2, places=6)
+        self.assertAlmostEqual(stops[1], math.pi / 2, places=6)
+        self.assertEqual(self.window.twin_panel.measured_stops_key, (80000, 0))
+        # O zero medido ainda não foi aplicado: os batentes guardados não valem.
+        self.assertIsNone(self.window.twin_panel.measured_stops_for(self.window.active_settings))
+        applied = replace(self.window.active_settings, pendulum_zero_mdeg=80000)
+        self.assertEqual(self.window.twin_panel.measured_stops_for(applied), stops)
+        self.assertIsNone(self.window.twin_panel.measured_stops_for(
+            replace(applied, pendulum_reverse=1)))
+
+    def test_short_course_is_accepted_and_measured_stops_follow_the_course(self):
+        points = [SimpleNamespace(time_us=t, pendulum_i2c_time_us=t,
+                                  pendulum_i2c_angle_rad=a, pendulum_i2c_valid=True)
+                  for t, a in stroke(span_deg=165)]
+        self.window.history.clear()
+        self.window.history.extend(points)
+        self.window.latest = (points[0], None)
+        self.window.start_center_calibration()
+        self.window.finish_center_calibration()
+        self.set_value.assert_any_call("setting_pendulum_zero_mdeg", 72.5)
+        stops = self.window.twin_panel.measured_stops
+        self.assertAlmostEqual(math.degrees(stops[0]), -82.5, places=3)
+        self.assertAlmostEqual(math.degrees(stops[1]), 82.5, places=3)
+        self.assertEqual(self.window.twin_panel.measured_stops_key, (72500, 0))
 
     def test_failure_rejects_calibration_without_changing_zero(self):
         self.window.start_center_calibration()

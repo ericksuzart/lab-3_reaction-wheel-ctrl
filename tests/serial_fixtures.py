@@ -245,3 +245,23 @@ def calibration_samples(name, settings, minimum_mv=-35, maximum_mv=3350, sweep_d
             f"{name}_i2c_error": 0,
             f"{name}_i2c_magnet_status": 0x20,
         })
+
+
+def static_samples(name, offset_deg=0.0, drift_deg=0.0, noise_deg=0.1, count=420, period_us=5000):
+    """Pose parada: ADC desviado da referência I2C, com ruído e deriva opcionais."""
+    base = parse_line("T,1,1,1,11000,ANALOG,10500,1.0,1,0,525,10000,2.0,1,0,1050,0,0")
+    i2c_angle_rad = math.radians(88.0)
+    for index in range(count):
+        time_us = 1000000 + index * period_us
+        noise_rad = math.radians(noise_deg) * math.sin(index * 2.399963)
+        angle_rad = (i2c_angle_rad + math.radians(offset_deg + drift_deg * index / count)
+                     + noise_rad) % math.tau
+        yield replace(base, sequence=index + 1, sample_sequence=index + 1, time_us=time_us + 2000, **{
+            f"{name}_time_us": time_us,
+            f"{name}_raw_angle_rad": angle_rad,
+            f"{name}_i2c_time_us": time_us + 1000,
+            f"{name}_i2c_angle_rad": i2c_angle_rad,
+            f"{name}_i2c_valid": True,
+            f"{name}_i2c_error": 0,
+            f"{name}_i2c_magnet_status": 0x20,
+        })

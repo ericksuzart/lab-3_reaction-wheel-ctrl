@@ -17,7 +17,7 @@ from .agent_bridge import (AGENT_PROTOCOL_VERSION, DEFAULT_AGENT_HOST, DEFAULT_A
                            AgentBridge)
 from .control import (FAULT_LABELS, STAGE_LABELS, motor_diagnostic_text, motor_drive_text,
                      current_sense_text, inductance_text)
-from .calibration import EncoderCalibration
+from .calibration import AngleAlignment, EncoderCalibration
 from .lqr import calibrate_stops
 from .diagnostics import diagnostic_summary, diagnostic_text, magnet_warning, system_diagnostic_text
 from .settings import SETTING_LIMITS, BenchSettings, minimum_fir_order, validate_settings
@@ -27,10 +27,16 @@ from .plot_data import curves_data
 from .settings_view import (SETTING_LABELS, SETTING_SCALES, SETTING_STEPS, DRIVER_SETTINGS,
                             FILTER_TYPE_LABELS, LQR_SETTINGS, MOTOR_SETTINGS, READ_MODE_LABELS,
                             settings_to_form, form_to_settings)
-from .twin_panel import TwinPanel
+from .twin_panel import MODE_LIVE, TwinPanel
 from .motion import (MODE_LABELS as MOTOR_MODE_LABELS, MotorCommand, motion_text,
                      dial_point, dial_angle, dial_target_position, available_torque_unm, validate_motor_command)
 
+# Largura da coluna do gêmeo: ao vivo, o status fica abaixo do desenho e a coluna
+# só precisa do desenho. Reprodução e simulação têm campos largos e pedem ~500 px.
+TWIN_COLUMN_WIDTH = 320
+TWIN_COLUMN_WIDTH_OFFLINE = 510
+# Largura mínima que "Escala e zoom" reserva na faixa dos gráficos.
+PLOT_OPTIONS_MIN_WIDTH = 200
 CURVE_LABELS = {"raw_curve": "Antes do filtro", "curve": "Após o filtro", "i2c_curve": "I2C"}
 # Na faixa de exibição o nome fica curto e a cor identifica a série no gráfico.
 CURVE_SHORT_LABELS = {"raw_curve": "Antes", "curve": "Após", "i2c_curve": "I2C"}
@@ -43,8 +49,8 @@ MOTOR_TEST_BUTTONS = {"CALIBRATE": "calibrate_motor", "MEASURE_RL": "measure_rl"
                       "MEASURE_KV": "measure_kv", "TEST_DRIVE": "test_drive"}
 ROUTINE_BUTTONS = ("start_lqr_calibration", "start_vertical_center",
                    "start_center_calibration", "motor_calibrate", "pendulum_calibrate",
-                   "pendulum_calibrate_center", "calibrate_motor", "measure_rl",
-                   "measure_kv", "test_drive")
+                   "pendulum_calibrate_center", "pendulum_align_i2c", "calibrate_motor",
+                   "measure_rl", "measure_kv", "test_drive")
 
 _LINK_ERROR_PREFIX = re.compile(r"^[\w.]+(?:Error|Exception):\s*")
 
@@ -268,17 +274,24 @@ class BenchWindow:
 
     def build_monitor_tab(self):
         with dpg.child_window(tag="monitor_content", border=False, width=-1, height=-1):
-            # A área útil fica toda nas duas colunas: o status dos encoders fica
-            # acima do gêmeo, e a altura das colunas é calculada em resize_layout.
+            # Resumo dos encoders e controles dos gráficos dividem a faixa acima
+            # das colunas: a coluna dos gráficos fica só com os dois desenhos e
+            # recebe a altura que as faixas de controles consumiam.
+            with dpg.group(tag="monitor_strip"):
+                with dpg.group(tag="monitor_strip_status", horizontal=True):
+                    self.build_sensor_summary()
+                    dpg.add_text("", tag="monitor_notice", color=(170, 180, 195),
+                                 wrap=0)
+                with dpg.group(tag="monitor_plot_strip", horizontal=True):
+                    self.build_plot_controls()
+                    self.build_curve_toggles()
+                    self.build_plot_options()
             with dpg.group(tag="monitor_main"):
                 with dpg.child_window(tag="monitor_twin_column", border=False, width=620,
                                       height=520):
-                    self.build_sensor_summary()
                     self.twin_panel.build()
                 with dpg.child_window(tag="monitor_plot_column", border=False, width=-1,
                                       height=520):
-                    self.build_plot_controls()
-                    self.build_curve_toggles()
                     with dpg.group(horizontal=True, tag="monitor_plot_pair"):
                         for name, label in (("pendulum", "Haste"), ("motor", "Motor")):
                             with dpg.plot(label=label, tag=f"{name}_plot", height=200, width=-1):
@@ -297,8 +310,6 @@ class BenchWindow:
                                 for suffix, curve_label in CURVE_LABELS.items():
                                     dpg.add_line_series([], [], label=curve_label,
                                                         tag=f"{name}_{suffix}", parent=f"{name}_y")
-                    self.build_plot_options()
-            dpg.add_text("", tag="monitor_notice", color=(170, 180, 195), wrap=0)
 
     def build_plot_controls(self):
         """Pausa, janela e limite do histórico em uma única faixa."""
@@ -681,6 +692,11 @@ class BenchWindow:
                             dpg.add_text("Motor desligado: percorra devagar de −16° a +16°, "
                                          "nos dois sentidos. Refina a curva ADC sem alterar o zero "
                                          "ou os extremos.", wrap=0)
+                            dpg.add_button(label="Alinhar ao I2C e salvar",
+                                           tag="pendulum_align_i2c",
+                                           callback=self.start_offset_alignment, enabled=False)
+                            dpg.add_text("Haste parada: mede o desvio médio contra o I2C e desloca "
+                                         "mínimo e máximo. Zero, amplitude e tabela não mudam.", wrap=0)
                         if name == "motor":
                             dpg.add_text("Gira 1,25 volta em malha aberta e coleta a curva do ADC. "
                                          "Mantenha a haste presa e a roda livre; exige leitura "
@@ -958,8 +974,9 @@ class BenchWindow:
                 dpg.add_text("Aguardando início.", tag="vertical_center_status", wrap=0)
             with dpg.collapsing_header(label="Centro pelos batentes", default_open=False,
                                        indent=18, tag="center_stops_panel"):
-                dpg.add_text("Com o motor parado, percorra lentamente o curso de 180° e permaneça "
-                             "2 s em cada batente. O ponto médio vai para o zero da haste.", wrap=0)
+                dpg.add_text("Com o motor parado, percorra lentamente até os dois batentes e "
+                             "permaneça 2 s em cada um. O curso é o medido e o ponto médio vai "
+                             "para o zero da haste.", wrap=0)
                 with dpg.group(horizontal=True):
                     dpg.add_button(label="Iniciar medição dos batentes",
                                    tag="start_center_calibration", enabled=False,
@@ -1261,8 +1278,16 @@ class BenchWindow:
             self.end_center_calibration(str(error))
             return None
         dpg.set_value("setting_pendulum_zero_mdeg", result["pendulum_zero_mdeg"] / 1000)
+        # Os batentes ficam no referencial do zero novo; o gêmeo só os usa depois
+        # que esse zero for aplicado e confirmado na placa.
+        self.twin_panel.set_measured_stops(
+            (math.radians(result["stop_lower_mdeg"] / 1000),
+             math.radians(result["stop_upper_mdeg"] / 1000)),
+            result["pendulum_zero_mdeg"], settings.pendulum_reverse)
         self.end_center_calibration(
             f"Curso medido: {result['stroke_mdeg'] / 1000:.3f}° · "
+            f"batentes em {result['stop_lower_mdeg'] / 1000:.3f}° e "
+            f"{result['stop_upper_mdeg'] / 1000:.3f}° · "
             f"zero no formulário: {result['pendulum_zero_mdeg'] / 1000:.3f}°. "
             "Revise e use Aplicar alterações; Salvar na placa grava na NVS.")
         return result
@@ -1369,11 +1394,17 @@ class BenchWindow:
         viewport_width, viewport_height = (dpg.get_viewport_client_width(),
                                            dpg.get_viewport_client_height())
         self.resize_header(viewport_width)
-        content_height = dpg.get_item_rect_size("monitor_content")[1]
-        notice_height = dpg.get_item_rect_size("monitor_notice")[1]
+        content_size = dpg.get_item_rect_size("monitor_content")
+        # Antes do primeiro quadro o conteúdo da aba ainda não tem medida.
+        content_width = content_size[0] or viewport_width - 18
+        content_height = content_size[1]
+        # A faixa de cima não expõe medida antes do primeiro quadro.
+        strip_height = dpg.get_item_state("monitor_strip").get("rect_size", (0, 0))[1]
+        sensor_width = dpg.get_item_rect_size("sensor_summary")[0]
         config_height = dpg.get_item_rect_size("config_content")[1] or content_height
         size = (viewport_width, viewport_height, dpg.get_value("plot_options"),
-                dpg.get_value("bench_tabs"), content_height, notice_height, config_height)
+                dpg.get_value("bench_tabs"), content_width, content_height, config_height,
+                strip_height, sensor_width, self.twin_panel.mode)
         if size == self.layout_size:
             return
         self.layout_size = size
@@ -1385,55 +1416,64 @@ class BenchWindow:
             mode = "narrow"
         dpg.configure_item("monitor_main", horizontal=mode != "narrow")
         dpg.configure_item("monitor_plot_pair", horizontal=mode == "wide")
-        # Sobra para as colunas: a área da aba menos o aviso do rodapé e margens.
-        main_height = max(320, content_height - notice_height - 12)
-        if mode == "wide":
-            twin_width = max(720, int(viewport_width * 0.36))
-            plot_column_width = viewport_width - twin_width - 80
-            plot_width = max(300, (plot_column_width - 40) // 2)
-        elif mode == "medium":
-            # Gêmeo à esquerda e gráficos empilhados à direita; a coluna dos
-            # gráficos fica com pelo menos 560 px para os controles caberem.
-            twin_width = min(660, max(460, viewport_width - 660))
-            plot_column_width = viewport_width - twin_width - 80
-            plot_width = max(280, plot_column_width - 30)
-        else:
+        # Os controles cabem em uma linha depois dos seletores de curva quando a
+        # aba é larga o bastante; abaixo disso empilham, sempre dentro da borda.
+        controls_width = dpg.get_item_rect_size("monitor_plot_controls")[0] or 480
+        toggles_width = dpg.get_item_rect_size("monitor_curve_toggles")[0] or 486
+        plot_strip_row = mode != "narrow" and (
+            controls_width + toggles_width + PLOT_OPTIONS_MIN_WIDTH <= content_width - 40)
+        dpg.configure_item("monitor_plot_strip", horizontal=plot_strip_row)
+        # Sobra para as colunas: a área da aba menos a faixa de cima (resumo dos
+        # encoders, aviso da bancada e controles dos gráficos) e o espaçamento
+        # entre a faixa e as colunas.
+        main_height = max(320, content_height - strip_height - 4)
+        dpg.configure_item("monitor_notice", wrap=max(200, content_width - sensor_width - 48))
+        # O gêmeo ocupa só a largura que o desenho e o status usam; o resto da
+        # aba fica com os gráficos, até a borda útil. Cada gráfico ainda fica
+        # 30 px mais estreito que a coluna para o rótulo do último tick do eixo
+        # X não encostar na borda.
+        if mode == "narrow":
             twin_width = -1
-            plot_column_width = viewport_width - 70
-            plot_width = max(280, viewport_width - 110)
-        # Controles, seleção de curvas e "Escala e zoom" compõem a moldura fixa;
-        # o resto da coluna fica para os gráficos. Sem legenda dentro de cada
-        # gráfico, a moldura cabe em três faixas.
-        plot_fixed = 92 + (100 if dpg.get_value("plot_options") else 0)
+            plot_column_width = content_width
+            plot_width = max(280, content_width - 40)
+        else:
+            twin_width = (TWIN_COLUMN_WIDTH if self.twin_panel.mode == MODE_LIVE
+                          else TWIN_COLUMN_WIDTH_OFFLINE)
+            plot_column_width = max(420, content_width - twin_width - 8)
+            plot_width = (max(300, (plot_column_width - 40) // 2) if mode == "wide"
+                          else max(280, plot_column_width - 30))
+        # A coluna dos gráficos fica só com os desenhos: os controles, a seleção
+        # de curvas e "Escala e zoom" já estão na faixa de cima, que cresce
+        # sozinha quando "Escala e zoom" abre.
+        plot_gap = 8
         if mode == "wide":
-            plot_height = max(160, min(620, main_height - plot_fixed))
+            plot_height = max(160, min(620, main_height - plot_gap))
             twin_height = plot_column_height = main_height
         elif mode == "medium":
-            plot_height = max(118, (main_height - plot_fixed) // 2)
+            plot_height = max(118, (main_height - plot_gap) // 2)
             twin_height = plot_column_height = main_height
         else:
-            plot_height = max(130, (main_height - 260) // 3)
-            plot_column_height = plot_fixed + 2 * plot_height + 12
+            plot_height = max(130, (main_height - 180) // 3)
+            plot_column_height = 2 * plot_height + plot_gap
             # Em 900x650 a coluna do gêmeo rola na vertical (documentado): o
             # conteúdo (desenho, status e modelo) não cabe inteiro.
-            twin_height = max(300, main_height - plot_column_height - 8)
+            twin_height = max(300, main_height - plot_column_height - plot_gap)
         dpg.configure_item("monitor_twin_column", width=twin_width, height=twin_height)
         dpg.configure_item("monitor_plot_column",
                            width=-1 if mode == "narrow" else plot_column_width,
                            height=plot_column_height)
         for name in ("pendulum", "motor"):
             dpg.configure_item(f"{name}_plot", height=plot_height, width=plot_width)
-        panel_width = max(300, twin_width if twin_width > 0 else viewport_width - 70)
+        panel_width = max(300, twin_width if twin_width > 0 else content_width)
         self.twin_panel.resize(panel_width, twin_height)
-        # Avisos de sensor (ímã, erro I2C) são longos: quebram dentro da coluna
-        # em vez de esticar a linha do resumo.
-        sensor_wrap = max(160, panel_width - 330)
+        # Avisos de sensor (ímã, erro I2C) são longos: quebram dentro da faixa em
+        # vez de esticar a linha do resumo.
+        sensor_wrap = max(200, content_width - 400)
         for name in ("pendulum", "motor"):
             dpg.configure_item(f"{name}_state", wrap=sensor_wrap)
             dpg.configure_item(f"{name}_i2c_state", wrap=sensor_wrap)
-            dpg.configure_item(f"{name}_age", wrap=max(160, panel_width - 440))
-        hint_width = plot_column_width if mode != "narrow" else viewport_width - 70
-        dpg.configure_item("plot_options_hint", wrap=max(200, hint_width - 40))
+            dpg.configure_item(f"{name}_age", wrap=max(160, content_width - 480))
+        dpg.configure_item("plot_options_hint", wrap=max(200, content_width - 120))
         # Controle manual e dial dividem a altura da aba de configuração.
         # Em janelas baixas o painel cresce para caber o dial e o botão; a aba
         # passa a rolar em vez de esconder o botão.
@@ -1746,6 +1786,15 @@ class BenchWindow:
                 dpg.set_value(f"{name}_{suffix}", [[], []])
         self.dirty = True
 
+    def calibration_block_reason(self):
+        """Motivo para recusar uma coleta de calibração; None libera."""
+        if (not self.connected or self.active_settings is None or self.request_action is not None
+                or self.calibration is not None or self.lqr_calibrating):
+            return "Aguarde a conexão e a confirmação dos ajustes"
+        if self.active_settings.read_mode != "ANALOG" or not self.active_settings.telemetry_enabled:
+            return "Aplique a leitura analógica e o envio de telemetria antes de calibrar"
+        return None
+
     def start_calibration(self, sender, app_data, name):
         """Coleta a curva com o conjunto que a placa está executando.
 
@@ -1756,11 +1805,9 @@ class BenchWindow:
         try:
             if self.motor_powered:
                 raise ValueError("Desarme o motor antes de calibrar o encoder")
-            if (not self.connected or self.active_settings is None or self.request_action is not None
-                    or self.calibration is not None or self.lqr_calibrating):
-                raise ValueError("Aguarde a conexão e a confirmação dos ajustes")
-            if self.active_settings.read_mode != "ANALOG" or not self.active_settings.telemetry_enabled:
-                raise ValueError("Aplique a leitura analógica e o envio de telemetria antes de calibrar")
+            reason = self.calibration_block_reason()
+            if reason is not None:
+                raise ValueError(reason)
         except ValueError as error:
             dpg.set_value(f"{name}_calibration_status", str(error))
             return
@@ -1780,6 +1827,23 @@ class BenchWindow:
         if self.calibration is not None:
             self.calibration = EncoderCalibration("pendulum", self.active_settings, near_center=True)
             dpg.set_value("pendulum_calibration_status", "Coletando perto do centro. Percorra lentamente −16° a +16°.")
+
+    def start_offset_alignment(self, sender=None, app_data=None):
+        """Mede o desvio ADC↔I2C com a haste parada e desloca os extremos do ADC."""
+        try:
+            if self.motor_powered:
+                raise ValueError("Desarme o motor antes de alinhar o encoder")
+            reason = self.calibration_block_reason()
+            if reason is not None:
+                raise ValueError(reason)
+        except ValueError as error:
+            dpg.set_value("pendulum_calibration_status", str(error))
+            return
+        self.calibration = AngleAlignment("pendulum", self.active_settings)
+        self.calibration_stage = "collect"
+        self.calibration_deadline_s = time.monotonic() + 30
+        dpg.set_value("pendulum_calibration_status", "Coletando: mantenha a haste parada.")
+        self.configure_settings_buttons()
 
     def start_motor_spin_calibration(self, sender=None, app_data=None, user_data=None):
         """Calibra o encoder do motor girando-o pelo próprio acionamento.
@@ -1842,14 +1906,20 @@ class BenchWindow:
         if now_s >= self.calibration_deadline_s:
             if self.spin_calibration:
                 self.send_request("DISABLE")
-            self.end_calibration("Tempo esgotado. Confira ADC/I2C e o giro do motor.")
+            self.end_calibration("Tempo esgotado: mantenha a haste parada e repita."
+                                 if isinstance(self.calibration, AngleAlignment)
+                                 else "Tempo esgotado. Confira ADC/I2C e o giro do motor.")
             return
         name = self.calibration.name
         positions, coverage_deg, ready = self.calibration.progress()
-        guide = ("Percorra −16° a +16°." if self.calibration.near_center else
-                 "Gire devagar." if not self.spin_calibration else "Giro com o motor.")
-        message = (f"Coletando: {positions} posições · {coverage_deg:.0f}° · "
-                   f"{self.calibration.samples} amostras. {guide}")
+        if isinstance(self.calibration, AngleAlignment):
+            message = (f"Coletando: {self.calibration.samples} amostras · "
+                       f"desvio {coverage_deg:+.2f}°. Mantenha a haste parada.")
+        else:
+            guide = ("Percorra −16° a +16°." if self.calibration.near_center else
+                     "Gire devagar." if not self.spin_calibration else "Giro com o motor.")
+            message = (f"Coletando: {positions} posições · {coverage_deg:.0f}° · "
+                       f"{self.calibration.samples} amostras. {guide}")
         if self.calibration.warning:
             message += " I2C com aviso de campo magnético."
         dpg.set_value(f"{name}_calibration_status", message)
@@ -2085,7 +2155,9 @@ class BenchWindow:
         if self.center_capture_start_us is not None:
             active.add("start_center_calibration")
         if self.calibration is not None:
-            if self.calibration.near_center:
+            if isinstance(self.calibration, AngleAlignment):
+                active.add("pendulum_align_i2c")
+            elif self.calibration.near_center:
                 active.add("pendulum_calibrate_center")
             else:
                 active.add(f"{self.calibration.name}_calibrate")
@@ -2222,6 +2294,7 @@ class BenchWindow:
         dpg.configure_item("motor_calibrate", enabled=available and not powered)
         dpg.configure_item("pendulum_calibrate", enabled=available and not powered)
         dpg.configure_item("pendulum_calibrate_center", enabled=available and not powered)
+        dpg.configure_item("pendulum_align_i2c", enabled=available and not powered)
         for name in ("motor", "pendulum"):
             collecting = (self.calibration is not None and self.calibration.name == name
                           and self.calibration_stage == "collect")
@@ -2537,6 +2610,8 @@ class BenchWindow:
         return {
             "finished": True,
             "stroke_mdeg": result["stroke_mdeg"],
+            "stop_lower_mdeg": result["stop_lower_mdeg"],
+            "stop_upper_mdeg": result["stop_upper_mdeg"],
             "pendulum_zero_mdeg": result["pendulum_zero_mdeg"],
             "message": dpg.get_value("center_calibration_status"),
             "applied": False,
@@ -2763,12 +2838,18 @@ class BenchWindow:
                         self.end_calibration("Limites aplicados; use Salvar na placa para gravar.")
                 elif action == "SAVE":
                     minimum_mv, maximum_mv, residual_rad = self.calibration.calculate()
-                    result = (f"Salvo na NVS: {minimum_mv / 1000:.3f}–{maximum_mv / 1000:.3f} V · "
-                              f"resíduo do ajuste {residual_rad:.4f} rad.")
-                    if self.calibration.validation is not None:
+                    if isinstance(self.calibration, AngleAlignment):
                         metrics = self.calibration.validation
-                        result += (f" Erro RMS local {metrics['before_rmse_deg']:.3f}° → "
-                                   f"{metrics['after_rmse_deg']:.3f}°. Zero conservado.")
+                        result = (f"Salvo na NVS: desvio ADC↔I2C "
+                                  f"{metrics['before_deg']:+.3f}° → {metrics['after_deg']:+.3f}° · "
+                                  f"mín/máx {minimum_mv / 1000:.3f}–{maximum_mv / 1000:.3f} V.")
+                    else:
+                        result = (f"Salvo na NVS: {minimum_mv / 1000:.3f}–{maximum_mv / 1000:.3f} V · "
+                                  f"resíduo do ajuste {residual_rad:.4f} rad.")
+                        if self.calibration.validation is not None:
+                            metrics = self.calibration.validation
+                            result += (f" Erro RMS local {metrics['before_rmse_deg']:.3f}° → "
+                                       f"{metrics['after_rmse_deg']:.3f}°. Zero conservado.")
                     if self.calibration.warning:
                         result += " Referência I2C com aviso magnético."
                     if self.form_has_pending_edits():

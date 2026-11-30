@@ -4,9 +4,9 @@ from dataclasses import replace
 import math
 import unittest
 
-from pendulum_bench.calibration import EncoderCalibration
+from pendulum_bench.calibration import AngleAlignment, EncoderCalibration
 from pendulum_bench.settings import BenchSettings, validate_settings
-from serial_fixtures import calibration_samples
+from serial_fixtures import calibration_samples, static_samples
 
 
 class CalibrationTests(unittest.TestCase):
@@ -103,6 +103,104 @@ class CalibrationTests(unittest.TestCase):
             self.assertTrue(calibration.progress()[2])
             with self.assertRaises(ValueError):
                 calibration.calculate()
+
+
+def firmware_angle(voltage_mv, settings, name="pendulum"):
+    """Mesma interpolação do firmware sobre a tabela de 32 faixas."""
+    corrections = getattr(settings, f"{name}_adc_correction_mv")
+    minimum_mv = getattr(settings, f"{name}_min_mv")
+    span_mv = getattr(settings, f"{name}_max_mv") - minimum_mv
+    lower_mv = float(minimum_mv)
+    fraction = 0.0
+    for segment in range(33):
+        upper_mv = minimum_mv + span_mv * (segment + 1) / 32 + (
+            corrections[segment] if segment < 31 else 0)
+        if voltage_mv <= upper_mv or segment == 31:
+            fraction = (segment + (voltage_mv - lower_mv) / (upper_mv - lower_mv)) / 32
+            break
+        lower_mv = upper_mv
+    fraction = min(1.0, max(0.0, fraction))
+    direction = -1 if getattr(settings, f"{name}_reverse") else 1
+    zero_rad = getattr(settings, f"{name}_zero_mdeg") * math.tau / 360000
+    return (direction * (fraction * math.tau - zero_rad)) % math.tau
+
+
+class AlignmentTests(unittest.TestCase):
+    def test_alignment_cancels_a_rigid_offset_and_keeps_the_curve(self):
+        settings = BenchSettings(pendulum_min_mv=-35, pendulum_max_mv=3350)
+        alignment = AngleAlignment("pendulum", settings)
+        reference_rad = None
+        for sample in static_samples("pendulum", offset_deg=1.4):
+            alignment.add(sample)
+            reference_rad = sample.pendulum_i2c_angle_rad
+        self.assertTrue(alignment.progress()[2])
+        self.assertAlmostEqual(alignment.offset_deg(), 1.4, delta=0.05)
+        minimum_mv, maximum_mv, residual = alignment.calculate()
+        span_mv = settings.pendulum_max_mv - settings.pendulum_min_mv
+        shift_mv = round(math.radians(1.4) * span_mv / math.tau)
+        self.assertEqual(minimum_mv, settings.pendulum_min_mv + shift_mv)
+        self.assertEqual(maximum_mv, settings.pendulum_max_mv + shift_mv)
+        self.assertLess(abs(residual), math.radians(0.02))
+        self.assertEqual(alignment.correction_mv, settings.pendulum_adc_correction_mv)
+        # A tensão que antes lia 1,4° a mais passa a ler o ângulo da referência.
+        aligned = replace(settings, pendulum_min_mv=minimum_mv, pendulum_max_mv=maximum_mv)
+        voltage_mv = round(settings.pendulum_min_mv
+                           + span_mv * (reference_rad + math.radians(1.4)) / math.tau)
+        error = math.remainder(firmware_angle(voltage_mv, aligned) - reference_rad, math.tau)
+        self.assertAlmostEqual(math.degrees(error), 0, delta=0.1)
+
+    def test_alignment_refuses_a_moving_pose(self):
+        alignment = AngleAlignment("pendulum", BenchSettings())
+        for sample in static_samples("pendulum", offset_deg=1.0, drift_deg=1.0):
+            alignment.add(sample)
+        self.assertTrue(alignment.progress()[2])
+        with self.assertRaises(ValueError):
+            alignment.calculate()
+
+    def test_alignment_refuses_a_pose_with_large_scatter(self):
+        alignment = AngleAlignment("pendulum", BenchSettings())
+        for sample in static_samples("pendulum", offset_deg=1.0, noise_deg=2.5):
+            alignment.add(sample)
+        with self.assertRaises(ValueError):
+            alignment.calculate()
+
+    def test_alignment_refuses_an_offset_that_belongs_to_the_curve(self):
+        alignment = AngleAlignment("pendulum", BenchSettings())
+        for sample in static_samples("pendulum", offset_deg=5.0):
+            alignment.add(sample)
+        with self.assertRaises(ValueError):
+            alignment.calculate()
+
+    def test_alignment_accepts_any_sample_count(self):
+        # A divisão em quartos não pode deixar bloco vazio: a média vazia seria zero
+        # e a deriva estouraria a partir de 1,4° de desvio.
+        for count in (421, 423, 430):
+            alignment = AngleAlignment("pendulum", BenchSettings())
+            for sample in static_samples("pendulum", offset_deg=1.4, count=count):
+                alignment.add(sample)
+            minimum_mv, _, _ = alignment.calculate()
+            self.assertGreater(minimum_mv, BenchSettings().pendulum_min_mv)
+
+    def test_alignment_waits_for_enough_still_samples(self):
+        alignment = AngleAlignment("pendulum", BenchSettings())
+        for sample in static_samples("pendulum", offset_deg=1.0, count=60):
+            alignment.add(sample)
+        self.assertFalse(alignment.progress()[2])
+        with self.assertRaises(ValueError):
+            alignment.calculate()
+
+    def test_alignment_keeps_zero_and_reverse(self):
+        settings = replace(BenchSettings(), pendulum_zero_mdeg=28489, pendulum_reverse=0)
+        alignment = AngleAlignment("pendulum", settings)
+        for sample in static_samples("pendulum", offset_deg=0.8):
+            alignment.add(sample)
+        minimum_mv, maximum_mv, _ = alignment.calculate()
+        self.assertGreater(minimum_mv, settings.pendulum_min_mv)
+        proposed = replace(settings, pendulum_min_mv=minimum_mv, pendulum_max_mv=maximum_mv)
+        self.assertEqual(proposed.pendulum_zero_mdeg, settings.pendulum_zero_mdeg)
+        self.assertEqual(proposed.pendulum_reverse, settings.pendulum_reverse)
+        self.assertEqual(proposed.pendulum_adc_correction_mv, settings.pendulum_adc_correction_mv)
+        validate_settings(proposed)
 
 
 if __name__ == "__main__":

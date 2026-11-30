@@ -34,6 +34,7 @@ from pendulum_bench.lqr_calibration import CANCEL_LQR_CALIBRATION, START_LQR_CAL
 from pendulum_bench.session import BenchSession, LqrCalibrationUpdate, StreamStatsSnapshot
 from serial_fixtures import read_serial
 from pendulum_bench.protocol import COMMAND, SET_COMMAND, MSG_COMMAND, FrameDecoder
+from pendulum_bench.twin_panel import MODE_LIVE, MODE_REPLAY, MODE_SIMULATION
 from pendulum_bench.motion import (MotorCommand, MotionStatus, motor_command, dial_point,
                                    dial_angle, dial_target_position)
 from serial_fixtures import (
@@ -45,6 +46,7 @@ from serial_fixtures import (
     telemetry_frame,
     settings_frame,
     calibration_samples,
+    static_samples,
 )
 
 
@@ -1023,6 +1025,50 @@ class GuiTests(unittest.TestCase):
         self.assertAlmostEqual(dpg.get_value("setting_motor_min_mv"), sent.motor_min_mv / 1000)
         self.assertEqual(self.bench.active_settings.motor_min_mv, sent.motor_min_mv)
 
+    def test_offset_alignment_shifts_the_adc_endpoints_and_saves(self):
+        self.assertEqual(dpg.get_item_label("pendulum_align_i2c"), "Alinhar ao I2C e salvar")
+        active = self.bench.active_settings
+        self.bench.start_offset_alignment()
+        self.assertEqual(self.bench.calibration_stage, "collect")
+        for index, sample in enumerate(static_samples("pendulum", offset_deg=1.4)):
+            self.inject_sample((sample, StreamStats(received_frames=sample.sequence)))
+            if index == 99:
+                self.draw()
+                self.assertIn("desvio +1.", dpg.get_value("pendulum_calibration_status"))
+        self.draw()
+        self.assertEqual(self.bench.calibration_stage, "SET")
+        shift_mv = round(math.radians(1.4) * (active.pendulum_max_mv - active.pendulum_min_mv) / math.tau)
+        wanted = replace(active, pendulum_min_mv=active.pendulum_min_mv + shift_mv,
+                         pendulum_max_mv=active.pendulum_max_mv + shift_mv)
+        form = self.bench.read_settings_form()
+        self.assertEqual(form.pendulum_min_mv, wanted.pendulum_min_mv)
+        self.assertEqual(form.pendulum_max_mv, wanted.pendulum_max_mv)
+        self.assertEqual(form.pendulum_adc_correction_mv, active.pendulum_adc_correction_mv)
+        self.assertEqual(form.motor_min_mv, active.motor_min_mv)
+        request_id = self.session.state.pending_request.request_id
+        self.assertEqual(self.next_command(), settings_command(request_id, "SET", wanted))
+        self.inject(("reply", SettingsReply("SET", request_id, "OK", wanted)))
+        self.draw()
+        save_id = self.session.state.pending_request.request_id
+        self.assertEqual(self.next_command(), settings_command(save_id, "SAVE"))
+        self.inject(("reply", SettingsReply("SAVE", save_id, "OK", wanted)))
+        self.draw()
+        self.assertIsNone(self.bench.calibration)
+        status = dpg.get_value("pendulum_calibration_status")
+        self.assertIn("Salvo na NVS", status)
+        self.assertIn("desvio ADC", status)
+
+    def test_offset_alignment_refuses_a_pose_that_does_not_stay_still(self):
+        self.bench.start_offset_alignment()
+        for index, sample in enumerate(static_samples("pendulum", offset_deg=1.0, drift_deg=2.0)):
+            self.inject_sample((sample, StreamStats(received_frames=sample.sequence)))
+            if index % 100 == 99:
+                self.draw()
+        self.draw()
+        self.assertIsNone(self.bench.calibration)
+        self.assertIn("não está parada", dpg.get_value("pendulum_calibration_status"))
+        self.assertTrue(self.commands_empty())
+
     def test_calibration_uses_the_applied_read_mode_instead_of_the_edited_form(self):
         self.confirm_settings(replace(BenchSettings(), read_mode="I2C", telemetry_enabled=0), True)
         # O formulário pede analógico, mas a placa continua em I2C.
@@ -1032,6 +1078,9 @@ class GuiTests(unittest.TestCase):
         self.assertIn("Aplique a leitura analógica", dpg.get_value("motor_calibration_status"))
         self.assertTrue(self.commands_empty())
         self.bench.start_calibration(None, None, "pendulum")
+        self.assertIn("Aplique a leitura analógica", dpg.get_value("pendulum_calibration_status"))
+        self.assertIsNone(self.bench.calibration)
+        self.bench.start_offset_alignment()
         self.assertIn("Aplique a leitura analógica", dpg.get_value("pendulum_calibration_status"))
         self.assertIsNone(self.bench.calibration)
 
@@ -2098,6 +2147,65 @@ class GuiTests(unittest.TestCase):
             dpg.set_viewport_height(880)
             self.draw()
 
+    def test_plot_column_uses_the_free_band_next_to_the_twin(self):
+        """Os gráficos vão do fim do gêmeo até a borda útil, sem faixa vazia."""
+        try:
+            for width, height, min_plot in ((1366, 700, 750), (1280, 800, 650),
+                                            (1920, 1080, 640)):
+                with self.subTest(size=(width, height)):
+                    dpg.set_viewport_width(width)
+                    dpg.set_viewport_height(height)
+                    dpg.set_value("bench_tabs", "monitor_tab")
+                    for _ in range(4):
+                        self.draw()
+                    content = dpg.get_item_state("monitor_content")
+                    column = dpg.get_item_state("monitor_plot_column")
+                    twin = dpg.get_item_state("monitor_twin_column")
+                    content_right = content["pos"][0] + content["rect_size"][0]
+                    column_right = column["pos"][0] + column["rect_size"][0]
+                    twin_right = twin["pos"][0] + twin["rect_size"][0]
+                    # A coluna dos gráficos começa logo depois do gêmeo e termina
+                    # na borda útil da aba: nenhuma faixa vazia na lateral.
+                    self.assertEqual(column["pos"][0], twin_right + 8)
+                    self.assertLessEqual(content_right - column_right, 2)
+                    # O gráfico deixa só a folga do rótulo do último tick do X.
+                    plot = dpg.get_item_state("motor_plot")
+                    plot_right = plot["rect_min"][0] + plot["rect_size"][0]
+                    self.assertGreaterEqual(column_right - plot_right, 12)
+                    for name in ("pendulum", "motor"):
+                        self.assertGreaterEqual(dpg.get_item_rect_size(f"{name}_plot")[0],
+                                                min_plot, name)
+                    # O status do gêmeo cabe na coluna, sem cortar nem rolar.
+                    self.assertEqual(dpg.get_x_scroll_max("twin_status_box"), 0)
+                    self.assertEqual(dpg.get_y_scroll_max("monitor_twin_column"), 0)
+                    self.assertEqual(dpg.get_x_scroll_max("monitor_twin_column"), 0)
+        finally:
+            dpg.set_viewport_width(1180)
+            dpg.set_viewport_height(880)
+            self.draw()
+
+    def test_twin_offline_controls_fit_without_horizontal_scroll(self):
+        """Reprodução e simulação cabem na coluna do gêmeo, sem rolagem lateral."""
+        try:
+            dpg.set_viewport_width(1366)
+            dpg.set_viewport_height(700)
+            dpg.set_value("bench_tabs", "monitor_tab")
+            for mode in (MODE_REPLAY, MODE_SIMULATION):
+                with self.subTest(mode=mode):
+                    dpg.set_value("twin_mode", mode)
+                    self.bench.twin_panel.change_mode()
+                    for _ in range(3):
+                        self.draw()
+                    self.assertEqual(dpg.get_x_scroll_max("monitor_twin_column"), 0,
+                                     mode)
+                    self.assertEqual(dpg.get_x_scroll_max("twin_status_box"), 0, mode)
+        finally:
+            dpg.set_value("twin_mode", MODE_LIVE)
+            self.bench.twin_panel.change_mode()
+            dpg.set_viewport_width(1180)
+            dpg.set_viewport_height(880)
+            self.draw()
+
     def test_calibration_reflects_reduced_on_both_encoders(self):
         for tag, label in (
             ("motor_adc_column", "Motor · REDUCED (10–90% VCC)"),
@@ -2173,7 +2281,11 @@ class GuiTests(unittest.TestCase):
         self.draw()
         self.assertTrue(self.bench.motor_powered)
         self.assertFalse(dpg.get_item_configuration("pendulum_calibrate")["enabled"])
+        self.assertFalse(dpg.get_item_configuration("pendulum_align_i2c")["enabled"])
         self.bench.start_calibration(None, None, "pendulum")
+        self.assertIsNone(self.bench.calibration)
+        self.assertIn("Desarme o motor", dpg.get_value("pendulum_calibration_status"))
+        self.bench.start_offset_alignment()
         self.assertIsNone(self.bench.calibration)
         self.assertIn("Desarme o motor", dpg.get_value("pendulum_calibration_status"))
 

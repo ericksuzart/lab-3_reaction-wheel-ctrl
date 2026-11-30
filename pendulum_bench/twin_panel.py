@@ -75,20 +75,26 @@ class TwinPanel:
         self.job = None
         self.mode = MODE_LIVE
         self.settings = None
+        # Batentes medidos e o zero em que foram medidos. Só valem enquanto esse
+        # zero e o sentido continuarem aplicados; sem isso, viram hipótese.
+        self.measured_stops = None
+        self.measured_stops_key = None
 
     def build(self):
         # Modo, desenho e status ocupam a faixa de cima; o resumo do modelo fica
         # dentro do cabeçalho recolhível para não disputar altura com a vista.
         with dpg.group(tag="twin_panel"):
             with dpg.group(tag="twin_header", horizontal=True):
-                dpg.add_text("Gêmeo digital", color=(170, 180, 195))
+                dpg.add_text("Gêmeo digital", tag="twin_title", color=(170, 180, 195))
                 dpg.add_radio_button([MODE_LIVE, MODE_REPLAY, MODE_SIMULATION], tag="twin_mode",
                                      default_value=MODE_LIVE, horizontal=True,
                                      callback=self.change_mode)
             # Aviso de estado: a linha é reservada (um espaço) para o texto de
             # erro e de processamento, e não desloca o desenho quando aparece.
             dpg.add_text(" ", tag="twin_notice", wrap=0)
-            with dpg.group(horizontal=True, tag="twin_content"):
+            # O desenho fica sozinho na coluna e o status vai abaixo dele: a
+            # coluna fica estreita e os gráficos ganham a largura restante.
+            with dpg.group(tag="twin_content"):
                 with dpg.group(tag="twin_drawing"):
                     self.view = TwinView(parent="twin_drawing", width=280, height=220, tag="twin_draw")
                     self.view.build()
@@ -111,10 +117,13 @@ class TwinPanel:
                                     default_value=-90, width=100)
                 dpg.add_input_float(label="Batente superior (°)", tag="twin_stop_upper",
                                     default_value=90, width=100)
+            # Cada faixa cabe na coluna do gêmeo; campos largos ficam sozinhos
+            # ou com o botão que os usa.
             with dpg.group(tag="twin_replay_controls", show=False):
                 with dpg.group(horizontal=True):
                     dpg.add_input_text(label="Registro CSV / JSON / JSON.GZ",
                                        tag="twin_record_path", width=210)
+                with dpg.group(horizontal=True):
                     dpg.add_input_int(label="Trial JSON", tag="twin_trial",
                                       default_value=-1, width=80)
                     dpg.add_button(label="Abrir registro", tag="twin_load_recording",
@@ -122,6 +131,7 @@ class TwinPanel:
                 with dpg.group(horizontal=True):
                     dpg.add_button(label="Reproduzir / pausar", callback=self.toggle_play)
                     dpg.add_button(label="Avançar amostra", callback=self.step)
+                with dpg.group(horizontal=True):
                     dpg.add_slider_float(label="Velocidade (×)", tag="twin_speed", default_value=1,
                                          min_value=.1, max_value=4, width=100,
                                          callback=self.change_speed)
@@ -136,7 +146,7 @@ class TwinPanel:
                                    callback=self.compare)
             with dpg.group(tag="twin_simulation_controls", show=False):
                 dpg.add_text("Cálculo offline. Usa limites confirmados da sessão "
-                             "ou do registro aberto.", wrap=0)
+                             "ou do registro aberto.", tag="twin_simulation_notice", wrap=0)
                 with dpg.group(horizontal=True):
                     dpg.add_input_float(label="Desvio inicial (°)", tag="twin_initial_angle",
                                         default_value=3, width=90)
@@ -177,27 +187,46 @@ class TwinPanel:
 
     def resize(self, width, height):
         """Ajusta desenho, status e quebras de texto à coluna disponível."""
-        dpg.configure_item("twin_content", horizontal=True)
-        drawing_width = 280 if width >= 560 else 240
-        # Cabeçalho do modo, aviso, cabeçalho do modelo e espaçamentos ocupam
-        # ~90 px; o resto fica para o desenho e para o status ao lado.
-        drawing_height = max(200, min(440, height - 132))
+        dpg.configure_item("twin_content", horizontal=False)
+        # Em coluna estreita o título some para os três modos caberem; o painel
+        # continua identificado pela aba.
+        dpg.configure_item("twin_title", show=width >= 420)
+        drawing_width = 280 if width >= 300 else 240
+        # Cabeçalho do modo, aviso, status (7 linhas) e cabeçalho do modelo
+        # ocupam ~196 px. O aviso, quando aparece, pode quebrar em duas linhas:
+        # a altura medida dele sai do desenho em vez de criar rolagem.
+        notice_height = dpg.get_item_rect_size("twin_notice")[1]
+        drawing_height = max(180, min(440, height - 196 - notice_height))
         self.view.width = drawing_width
         self.view.height = drawing_height
         dpg.configure_item(self.view.drawlist, width=drawing_width, height=drawing_height)
-        # O status tem 6 grandezas + o aviso; em janelas baixas a caixa cresce
-        # até caber o texto (8 linhas + folga de espaçamento; a coluna já rola
-        # na vertical). Antes do primeiro quadro a fonte ainda não tem métrica.
+        # O status tem 5 grandezas + o aviso e ocupa a largura da coluna.
+        # Antes do primeiro quadro a fonte ainda não tem métrica.
         line_size = dpg.get_text_size("x")
-        status_height = max(drawing_height, 8 * line_size[1] if line_size else 0)
+        status_height = max(120, 7 * line_size[1] if line_size else 0)
         dpg.configure_item("twin_status_box", height=status_height)
-        text_width = max(200, width - drawing_width - 44)
+        text_width = max(200, width - 20)
         for tag in (self.view.status_tag, self.view.warning_tag):
             dpg.configure_item(tag, wrap=text_width)
         for tag in ("twin_model_status", "twin_notice"):
             dpg.configure_item(tag, wrap=max(200, width - 32))
+        dpg.configure_item("twin_simulation_notice", wrap=max(200, width - 40))
         dpg.configure_item("twin_approximations", wrap=max(200, width - 48))
         dpg.configure_item("twin_comparison_status", wrap=max(200, width - 40))
+
+    def set_measured_stops(self, stops_rad, zero_mdeg, reverse):
+        """Guarda os batentes medidos no referencial do zero informado."""
+        self.measured_stops = None if stops_rad is None else tuple(stops_rad)
+        self.measured_stops_key = (None if stops_rad is None
+                                   else (int(zero_mdeg), int(reverse)))
+
+    def measured_stops_for(self, settings):
+        """Batentes medidos, se os ajustes em uso têm o mesmo zero e sentido."""
+        if (self.measured_stops is None or settings is None
+                or self.measured_stops_key != (settings.pendulum_zero_mdeg,
+                                               settings.pendulum_reverse)):
+            return None
+        return self.measured_stops
 
     def reset_live(self):
         self.live = TwinLive(self.plant)
@@ -272,8 +301,8 @@ class TwinPanel:
             raise ValueError("Registro não contém todos os parâmetros necessários "
                              "(atuador, proteção angular e período).")
         actuator = ActuatorModel.from_settings(settings)
-        stops = None
-        if dpg.get_value("twin_use_stops"):
+        stops = self.measured_stops_for(settings)
+        if stops is None and dpg.get_value("twin_use_stops"):
             stops = (math.radians(dpg.get_value("twin_stop_lower")), math.radians(dpg.get_value("twin_stop_upper")))
         return settings, actuator, stops
 
@@ -476,10 +505,14 @@ class TwinPanel:
             settings = self.settings if self.mode == MODE_LIVE else (
                 self.recording.settings if self.recording is not None else self.settings)
             limit = None if settings is None else math.radians(settings.pendulum_limit_mdeg / 1000)
-            stops = None
-            if dpg.get_value("twin_use_stops"):
-                stops = (math.radians(dpg.get_value("twin_stop_lower")), math.radians(dpg.get_value("twin_stop_upper")))
-            self.view.update(frame, stops_rad=stops, stops_source="hipótese do usuário",
+            stops = self.measured_stops_for(settings)
+            stops_source = "medidos"
+            if stops is None:
+                stops_source = "hipótese do usuário"
+                if dpg.get_value("twin_use_stops"):
+                    stops = (math.radians(dpg.get_value("twin_stop_lower")),
+                             math.radians(dpg.get_value("twin_stop_upper")))
+            self.view.update(frame, stops_rad=stops, stops_source=stops_source,
                              lqr_limit_rad=limit,
                              direction=None if self.plant is None else self.plant.direction,
                              now_s=now_s)

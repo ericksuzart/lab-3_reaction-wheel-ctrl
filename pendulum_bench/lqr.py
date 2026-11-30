@@ -8,11 +8,18 @@ from pathlib import Path
 from .model import ActuatorModel, PlantModel
 
 
+# Curso mínimo para aceitar dois extremos distintos. O curso real é medido, não
+# presumido: os batentes podem ficar a menos de 180° um do outro.
+MIN_STROKE_RAD = math.radians(5)
+
+
 def calibrate_stops(readings, zero_mdeg=0, reverse=0):
-    """Mede um curso de 180°; exige permanência de 1 s em cada batente.
+    """Mede o centro e os dois batentes, sem supor um curso de 180°.
 
     Leituras são pares (timestamp_us, ângulo ajustado em rad), preferencialmente
     da referência I2C. O percurso é desenrolado antes da média para tratar 0/2π.
+    Exige permanência de 1 s em cada batente. O zero vai para o ponto médio dos
+    extremos medidos e os batentes devolvidos ficam no referencial desse zero.
     """
     positions = []
     previous_time_us = None
@@ -39,8 +46,8 @@ def calibrate_stops(readings, zero_mdeg=0, reverse=0):
         raise ValueError("Amostras insuficientes para medir os dois batentes")
     lower = min(value for _, value in positions)
     upper = max(value for _, value in positions)
-    if abs(upper - lower - math.pi) > math.radians(10):
-        raise ValueError(f"Curso medido de {math.degrees(upper - lower):.2f}°; percorra os dois batentes de 180°")
+    if upper - lower < MIN_STROKE_RAD:
+        raise ValueError("Sem dois extremos distintos; percorra o curso até os dois batentes")
     endpoints = []
     for endpoint in (lower, upper):
         started_us = None
@@ -59,9 +66,12 @@ def calibrate_stops(readings, zero_mdeg=0, reverse=0):
         endpoints.append(sum(values) / len(values))
     center_rad = sum(endpoints) / 2
     direction = -1 if reverse else 1
+    stroke_mdeg = round(math.degrees(endpoints[1] - endpoints[0]) * 1000)
     return {
         "pendulum_zero_mdeg": round(zero_mdeg + direction * math.degrees(center_rad) * 1000) % 360000,
-        "stroke_mdeg": round(math.degrees(endpoints[1] - endpoints[0]) * 1000),
+        "stroke_mdeg": stroke_mdeg,
+        "stop_lower_mdeg": -round(stroke_mdeg / 2),
+        "stop_upper_mdeg": round(stroke_mdeg / 2),
     }
 
 

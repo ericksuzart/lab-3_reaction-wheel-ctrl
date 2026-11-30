@@ -1,4 +1,4 @@
-"""Calibração da curva ADC usando o ângulo I2C como referência."""
+"""Calibração da curva ADC e do desvio contra a referência I2C."""
 
 from bisect import bisect_left, bisect_right
 import math
@@ -201,3 +201,96 @@ class EncoderCalibration:
         self.validation = {"before_rmse_deg": math.degrees(before), "after_rmse_deg": math.degrees(after),
                            "updated_knots": updated, "positions": len(points)}
         return minimum_mv, maximum_mv, after
+
+
+class AngleAlignment:
+    """Alinha a leitura analógica com a referência I2C numa pose parada.
+
+    Um desvio constante entre os dois caminhos é uma rotação da conversão: a
+    correção desloca mínimo e máximo em mV pela mesma diferença e preserva a
+    amplitude, a tabela de 31 correções e o zero compartilhado. A pose precisa
+    ficar parada; como um desvio rígido é o que se corrige, a dispersão e a
+    deriva das amostras limitam a aplicação.
+    """
+
+    # A coleta precisa cobrir alguns ciclos do ruído do ADC: 2 s reduzem o erro
+    # da média a centésimos de grau mesmo com a leitura oscilando ~1°.
+    SAMPLES = 100
+    DURATION_US = 2000000
+    MAXIMUM_SPREAD_RAD = math.radians(1.5)
+    MAXIMUM_DRIFT_RAD = math.radians(0.25)
+    MAXIMUM_OFFSET_RAD = math.radians(3.0)
+
+    def __init__(self, name, settings):
+        self.name = name
+        self.settings = settings
+        self.near_center = False
+        self.samples = 0
+        self.warning = False
+        self.validation = None
+        self.shift_mv = 0
+        self.differences = []
+        self.start_us = None
+        self.previous_us = None
+        self.direction = -1 if getattr(settings, f"{name}_reverse") else 1
+        self.span_mv = getattr(settings, f"{name}_max_mv") - getattr(settings, f"{name}_min_mv")
+        self.correction_mv = tuple(getattr(settings, f"{name}_adc_correction_mv"))
+
+    def add(self, sample):
+        name = self.name
+        angle_rad = getattr(sample, f"{name}_raw_angle_rad")
+        if (sample.read_mode != "ANALOG" or angle_rad is None
+                or not getattr(sample, f"{name}_valid")
+                or not getattr(sample, f"{name}_i2c_valid")):
+            return
+        time_us = getattr(sample, f"{name}_time_us")
+        if self.previous_us is not None and time_us <= self.previous_us:
+            return
+        if self.start_us is None:
+            self.start_us = time_us
+        self.previous_us = time_us
+        # A leitura anterior ao filtro evita que o atraso entre na média.
+        self.differences.append(
+            math.remainder(angle_rad - getattr(sample, f"{name}_i2c_angle_rad"), math.tau))
+        self.samples += 1
+        self.warning |= bool(getattr(sample, f"{name}_i2c_magnet_status") & 0x18)
+
+    @staticmethod
+    def _mean(differences):
+        return math.atan2(math.fsum(math.sin(value) for value in differences),
+                          math.fsum(math.cos(value) for value in differences))
+
+    def offset_deg(self):
+        return math.degrees(self._mean(self.differences)) if self.differences else 0.0
+
+    def progress(self):
+        duration_us = self.previous_us - self.start_us if self.start_us is not None else 0
+        ready = self.samples >= self.SAMPLES and duration_us >= self.DURATION_US
+        return self.samples, self.offset_deg(), ready
+
+    def calculate(self):
+        if not self.progress()[2]:
+            raise ValueError("Ainda faltam amostras paradas para medir o desvio")
+        offset_rad = self._mean(self.differences)
+        count = len(self.differences)
+        quarters = [self._mean(self.differences[count * index // 4:count * (index + 1) // 4])
+                    for index in range(4)]
+        spread_rad = math.sqrt(math.fsum(
+            math.remainder(value - offset_rad, math.tau) ** 2 for value in self.differences)
+            / len(self.differences))
+        if spread_rad > self.MAXIMUM_SPREAD_RAD or max(quarters) - min(quarters) > self.MAXIMUM_DRIFT_RAD:
+            raise ValueError("A leitura não está parada; mantenha a pose e repita a coleta")
+        if abs(offset_rad) > self.MAXIMUM_OFFSET_RAD:
+            raise ValueError("Desvio acima de 3°; refaça a calibração da curva do ADC")
+        # Deslocar mínimo e máximo pela mesma tensão gira a conversão, preserva a
+        # amplitude e não mexe no zero, que é comum aos dois caminhos.
+        self.shift_mv = round(self.direction * offset_rad * self.span_mv / math.tau)
+        residual_rad = math.remainder(
+            offset_rad - self.direction * self.shift_mv * math.tau / self.span_mv, math.tau)
+        self.validation = {"before_deg": math.degrees(offset_rad),
+                           "after_deg": math.degrees(residual_rad),
+                           "spread_deg": math.degrees(spread_rad),
+                           "samples": self.samples}
+        return (getattr(self.settings, f"{self.name}_min_mv") + self.shift_mv,
+                getattr(self.settings, f"{self.name}_max_mv") + self.shift_mv,
+                abs(residual_rad))
