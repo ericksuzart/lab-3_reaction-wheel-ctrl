@@ -36,11 +36,20 @@ class AS5600_driver
     // a task de aquisição chama service_config() depois das duas leituras, para
     // o custo (~330 us) não deslocar o timestamp das amostras.
     void service_config();
+    // Abaixo de 2 ms a referência I2C de comparação (~390 us) também sai do
+    // passe. A task de aquisição chama service_reference() entre as leituras e
+    // a espera, só quando a folga até o próximo prazo comporta a transação.
+    // Devolve true quando leu a referência nesta chamada.
+    bool service_reference(int64_t now_us, int64_t next_deadline_us);
 
    private:
     esp_err_t ensure_configuration(AngleSample & sample);
     esp_err_t read_analog(float & angle_rad, AngleSample & sample);
     esp_err_t read_i2c(float & angle_rad, AngleSample & sample);
+    esp_err_t read_reference();
+    void use_reference(AngleSample & sample) const;
+    int64_t reference_budget_us() const;
+    int64_t next_reference_deadline(int64_t now_us) const;
     float adjust_angle(float angle_rad) const;
     // Desembrulha o ângulo antes de filtrar.
     float filter_angle(float angle_rad, int64_t time_us);
@@ -82,13 +91,17 @@ class AS5600_driver
     // comparação (~390 us) é pulada: somar as duas transações estouraria a
     // guarda de 1,5 período do estimador na aquisição de 2 ms.
     bool config_checked_this_sample = false;
-    // No modo analógico, a referência I2C de comparação é lida a cada quatro
-    // amostras; a posição no ciclo indica se esta amostra atualiza ou reaproveita.
+    // No modo analógico acima de 2 ms a referência I2C de comparação é lida a
+    // cada quatro amostras; a posição no ciclo indica se esta amostra atualiza
+    // ou reaproveita. Abaixo de 2 ms ela é lida por service_reference().
     uint32_t i2c_reference_counter = 0;
-    // A referência é diagnóstico. Em aquisição abaixo de 2 ms (mais de 500 Hz)
-    // ela deixa de ser lida: a transação de ~390 us encostaria na guarda de 1,5
-    // período do estimador. A conferência de CONF continua, fora do passe.
-    bool reference_enabled = true;
+    // A referência é diagnóstico, mas precisa continuar disponível para a curva
+    // verde. Em aquisição abaixo de 2 ms (mais de 500 Hz) a transação de ~390 us
+    // sairia caro do passe; ela passa a ser lida fora dele, a 10 Hz, e o
+    // resultado fica em cache para as amostras seguintes.
+    bool reference_offpass = false;
+    AngleSample reference_sample;
+    int64_t next_reference_us = 0;
     bool deferred_config = false;
     bool settle_pending = false;
     // Zero e sentido derivados dos ajustes. Antes eram recalculados a cada

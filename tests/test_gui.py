@@ -1202,6 +1202,67 @@ class GuiTests(unittest.TestCase):
         self.draw()
         self.assertEqual(dpg.get_axis_limits("motor_y"), limits)
 
+    def test_enabling_a_curve_refits_manual_y_to_include_its_readings(self):
+        self.bench.history.clear()
+        first = replace(self.first, time_us=30000, motor_time_us=29500,
+                        motor_angle_rad=2.0, motor_raw_angle_rad=2.0,
+                        motor_i2c_time_us=29800, motor_i2c_angle_rad=1.0,
+                        motor_i2c_valid=True, motor_i2c_error=0,
+                        motor_i2c_magnet_status=0x20)
+        second = replace(first, sequence=3, time_us=35000, motor_time_us=34500,
+                         motor_angle_rad=2.2, motor_i2c_time_us=34800,
+                         motor_i2c_angle_rad=1.3)
+        self.receive(first)
+        self.receive(second)
+        i2c_speed = self.speed_between(1.0, 1.3, 29800, 34800)
+        self.set_curve_visibility("motor", "i2c_curve", False)
+        self.draw()
+        dpg.set_value("y_min", 39.0)
+        dpg.set_value("y_max", 41.0)
+        self.bench.apply_y_range()
+        self.draw()
+        self.assertFalse(dpg.get_value("motor_auto_y"))
+        self.assertAlmostEqual(dpg.get_axis_limits("motor_y")[0], 39.0)
+        # Marcar a curva precisa mostrar a leitura guardada e ampliar o eixo
+        # manual, sem religar o auto-fit.
+        self.set_curve_visibility("motor", "i2c_curve", True)
+        self.draw()
+        lower, upper = dpg.get_axis_limits("motor_y")
+        self.assertLess(lower, i2c_speed)
+        self.assertGreater(upper, i2c_speed)
+        self.assertAlmostEqual(dpg.get_value("motor_i2c_curve")[1][-1], i2c_speed)
+        self.assertFalse(dpg.get_value("motor_auto_y"))
+        self.assertAlmostEqual(dpg.get_axis_limits("pendulum_y")[0], 39.0)
+        self.assertAlmostEqual(dpg.get_axis_limits("pendulum_y")[1], 41.0)
+
+    def test_enabling_a_curve_while_paused_keeps_the_frozen_window(self):
+        self.bench.history.clear()
+        first = replace(self.first, time_us=30000, motor_time_us=29500,
+                        motor_angle_rad=2.0, motor_i2c_time_us=29800,
+                        motor_i2c_angle_rad=1.0, motor_i2c_valid=True,
+                        motor_i2c_error=0, motor_i2c_magnet_status=0x20)
+        second = replace(first, sequence=3, time_us=35000, motor_time_us=34500,
+                         motor_angle_rad=2.1, motor_i2c_time_us=34800,
+                         motor_i2c_angle_rad=1.1)
+        self.receive(first)
+        self.receive(second)
+        self.set_curve_visibility("motor", "i2c_curve", False)
+        self.draw()
+        self.bench.toggle_pause()
+        later = replace(second, sequence=4, time_us=40000, motor_time_us=39500,
+                        motor_angle_rad=2.2, motor_i2c_time_us=39800,
+                        motor_i2c_angle_rad=1.4)
+        self.receive(later)
+        # A amostra recebida durante a pausa não pode entrar na curva que foi
+        # habilitada agora: a janela está congelada no instante da pausa.
+        self.set_curve_visibility("motor", "i2c_curve", True)
+        times, _speeds = dpg.get_value("motor_i2c_curve")
+        self.assertEqual(len(times), 2)
+        self.assertAlmostEqual(times[-1], 0.0348)
+        self.bench.toggle_pause()
+        self.draw()
+        self.assertAlmostEqual(dpg.get_value("motor_i2c_curve")[0][-1], 0.0398)
+
     def test_pause_freezes_curve_but_keeps_consuming_then_resumes(self):
         before = dpg.get_value("pendulum_curve")
         self.bench.toggle_pause()

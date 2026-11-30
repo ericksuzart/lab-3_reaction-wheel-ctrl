@@ -365,7 +365,9 @@ static void test_encoder_outputs()
     const auto transient = motor.read_angle();
     assert(transient.valid && transient.error == ESP_OK);  // CONF é diagnóstico
     assert(adc_reads > reads_before);                     // ADC continua sendo lido
-    assert(!transient.i2c_valid);                         // referência I2C também falhou
+    // A referência de comparação é independente do ADC: a falha de CONF não
+    // apaga a última leitura I2C válida guardada para a curva verde.
+    assert(transient.i2c_valid);
     devices[0].read_error = ESP_OK;
     assert(motor.read_angle().valid);  // checagem de CONF foi reagendada
     clock_us += 100001;                // vence o novo prazo: reescreve e descarta o settle
@@ -815,11 +817,13 @@ static void test_config_checks_are_staggered()
     assert(motor_checks >= 2 && pendulum_checks >= 2);
 }
 
-static void test_fast_acquisition_disables_the_i2c_reference()
+static void test_fast_acquisition_reads_the_reference_outside_the_pass()
 {
     // Abaixo de 2 ms por encoder (mais de 500 Hz) a referência I2C de
-    // comparação, que é diagnóstico, deixa de ser lida: a transação de ~390 us
-    // encostaria na guarda de 1,5 período. A conferência de CONF continua.
+    // comparação sai do passe: a transação de ~390 us encostaria na guarda de
+    // 1,5 período. A task de aquisição a lê em service_reference(), só quando a
+    // folga até o próximo prazo comporta a transação, e as amostras seguintes
+    // levam o resultado em cache. A curva verde continua viva a 10 Hz.
     AS5600_driver motor;
     BenchSettings settings;
     settings.motor_min_mv = 400;
@@ -838,14 +842,65 @@ static void test_fast_acquisition_disables_the_i2c_reference()
     {
         const auto sample = motor.read_angle();
         assert(sample.valid);
-        assert(!sample.i2c_valid);  // Sem referência de comparação em 1 kHz.
+        assert(!sample.i2c_valid);  // Nada lido no passe de 1 kHz.
+        assert(sample.i2c_time_us == 0);
     }
     assert(devices[0].angle_reads == reads_fast);
     assert(configuration_reads == configs_fast);  // Conferência fora do passe.
     motor.service_config();
     assert(configuration_reads == configs_fast + 1);
 
-    // De volta a 2 ms (500 Hz), a referência volta na 5ª amostra (a 1ª paga CONF).
+    // Sem folga para a transação (~500 us a 400 kHz), o serviço adia.
+    int64_t now_us = clock_us;
+    assert(!motor.service_reference(now_us, now_us + 400));
+    assert(devices[0].angle_reads == reads_fast);
+
+    // Com folga, lê uma vez e a amostra seguinte já recebe a referência.
+    assert(motor.service_reference(now_us, now_us + 1000));
+    assert(devices[0].angle_reads == reads_fast + 1);
+    const auto cached = motor.read_angle();
+    assert(cached.valid && cached.i2c_valid && cached.i2c_error == ESP_OK);
+    assert(cached.i2c_time_us > 0);
+    assert(std::abs(cached.i2c_angle_rad - full_turn_rad / 2) < 1e-6);
+
+    // A grade de 100 ms impede ler de novo logo no passe seguinte.
+    now_us = clock_us;
+    assert(!motor.service_reference(now_us, now_us + 1000));
+    assert(devices[0].angle_reads == reads_fast + 1);
+
+    // Uma falha na referência só invalida a curva verde; o ADC continua válido.
+    devices[0].status_error = ESP_FAIL;
+    clock_us += 100001;
+    now_us = clock_us;
+    assert(motor.service_reference(now_us, now_us + 1000));
+    const auto failed = motor.read_angle();
+    assert(failed.valid && failed.error == ESP_OK);
+    assert(!failed.i2c_valid && failed.i2c_error == ESP_FAIL);
+
+    // Uma amostra analógica inválida (ADC saturado) não apaga a referência.
+    devices[0].status_error = ESP_OK;
+    clock_us += 100001;
+    now_us = clock_us;
+    assert(motor.service_reference(now_us, now_us + 1000));
+    const int64_t reference_us = clock_us;
+    measured_mv = 4095;
+    const auto saturated = motor.read_angle();
+    assert(!saturated.valid && std::strcmp(saturated.stage, "ADC_SATURATED") == 0);
+    assert(saturated.i2c_valid);
+    assert(saturated.i2c_time_us > 0 && saturated.i2c_time_us < reference_us + 10000);
+    measured_mv = 1600;
+
+    // No modo I2C o serviço não faz nada: a leitura principal já é a referência.
+    settings.read_mode = ReadMode::I2C;
+    assert(motor.prepare_settings(settings) == ESP_OK);
+    motor.commit_settings(settings);
+    const int reads_before = devices[0].angle_reads;
+    now_us = clock_us;
+    assert(!motor.service_reference(now_us, now_us + 100000));
+    assert(devices[0].angle_reads == reads_before);
+
+    // De volta a 2 ms (500 Hz), a referência volta ao passe na 5ª amostra.
+    settings.read_mode = ReadMode::ANALOG;
     settings.motor_period_us = 2000;
     assert(motor.prepare_settings(settings) == ESP_OK);
     motor.commit_settings(settings);
@@ -853,7 +908,7 @@ static void test_fast_acquisition_disables_the_i2c_reference()
     assert(motor.read_angle().valid);
     const auto reference = read_reference_sample(motor);
     assert(reference.valid && reference.i2c_valid && reference.i2c_error == ESP_OK);
-    assert(devices[0].angle_reads == reads_fast + 1);
+    assert(devices[0].angle_reads == reads_before + 1);
 }
 
 static void test_fast_acquisition_defers_the_config_check()
@@ -1079,7 +1134,7 @@ int main()
     test_i2c_comparison();
     test_analog_acquisition_cost();
     test_config_checks_are_staggered();
-    test_fast_acquisition_disables_the_i2c_reference();
+    test_fast_acquisition_reads_the_reference_outside_the_pass();
     test_fast_acquisition_defers_the_config_check();
     test_adc_curve();
     test_reduced_output_range();

@@ -103,6 +103,9 @@ class BenchWindow:
         self.last_plot_s = 0.0
         self.connected = False
         self.paused = False
+        # Fim do trecho congelado pela pausa, para habilitar uma curva durante
+        # a pausa sem incluir amostras recebidas depois dela.
+        self.paused_end_s = None
         self.request_action = None
         self.active_settings = None
         self.dirty = False
@@ -1388,14 +1391,81 @@ class BenchWindow:
 
     def toggle_pause(self):
         self.paused = not self.paused
+        self.paused_end_s = (self.latest[0].time_us / 1e6
+                             if self.paused and self.latest is not None else None)
         dpg.configure_item("pause", label="Retomar gráfico" if self.paused else "Pausar gráfico")
         message = "Gráfico pausado; recepção e CSV continuam." if self.paused else ""
         dpg.set_value("monitor_notice", message)
         self.dirty = True
 
+    def refresh_curves(self, following):
+        """Reconstrói as curvas visíveis a partir do histórico.
+
+        Com `following`, a janela acompanha a última amostra. Sem ele, mantém
+        os limites atuais do eixo X: a pausa e a troca de visibilidade não
+        deslocam o gráfico.
+        """
+        following = bool(following) and self.latest is not None
+        if following:
+            end_s = self.latest[0].time_us / 1e6
+            window_s = dpg.get_value("window_s")
+            if not math.isfinite(window_s) or window_s <= 0:
+                window_s = self.args.window
+                dpg.set_value("window_s", window_s)
+            start_s, end_s = max(0, end_s - window_s), max(window_s, end_s)
+            for name in ("pendulum", "motor"):
+                dpg.set_axis_limits(f"{name}_x", start_s, end_s)
+        for name in ("pendulum", "motor"):
+            if not following:
+                start_s, end_s = dpg.get_axis_limits(f"{name}_x")
+                if self.paused and self.paused_end_s is not None:
+                    # Durante a pausa o histórico continua crescendo; a curva
+                    # habilitada mostra só o trecho congelado.
+                    end_s = min(end_s, self.paused_end_s)
+            visible = []
+            for point in reversed(self.history):
+                if point.time_us / 1e6 < start_s:
+                    break
+                if point.time_us / 1e6 <= end_s:
+                    visible.append(point)
+            visible.reverse()
+            sources = tuple(source for suffix, source in CURVE_SERIES
+                            if dpg.get_value(f"{name}_show_{suffix}"))
+            data_by_source = curves_data(visible, (name,), sources)
+            for suffix, source in CURVE_SERIES:
+                if source not in sources:
+                    continue
+                dpg.set_value(f"{name}_{suffix}", data_by_source[(name, source)])
+
+    def fit_axis_to_curves(self, name):
+        """Ajusta o Y manual ao trecho exibido, incluindo a curva recém-mostrada."""
+        values = []
+        for suffix, _source in CURVE_SERIES:
+            if not dpg.get_value(f"{name}_show_{suffix}"):
+                continue
+            values.extend(value for value in dpg.get_value(f"{name}_{suffix}")[1]
+                          if math.isfinite(value))
+        if not values:
+            return
+        lower, upper = min(values), max(values)
+        padding = max((upper - lower) * 0.05, 0.01)
+        self.freeze_axis(f"{name}_y", lower - padding, upper + padding)
+
     def toggle_curve(self, sender, app_data, curve_tag):
         dpg.configure_item(curve_tag, show=app_data)
         self.dirty = True
+        if not app_data:
+            return
+        # A curva marcada mostra o trecho guardado já neste quadro; a janela
+        # fica nos limites atuais para a troca não deslocar o gráfico.
+        self.refresh_curves(False)
+        name = sender.split("_show_", 1)[0] if isinstance(sender, str) else ""
+        if not name:
+            return
+        if dpg.get_value(f"{name}_auto_y"):
+            self.enable_axis_auto_fit(f"{name}_y")
+        else:
+            self.fit_axis_to_curves(name)
 
     def change_window(self):
         dpg.set_value("follow", True)
@@ -2847,33 +2917,7 @@ class BenchWindow:
         self.update_vertical_center(now_s)
         self.presented_state = state
         if self.dirty and not self.paused and now_s - self.last_plot_s >= 1 / 60:
-            following = self.latest is not None and dpg.get_value("follow")
-            if following:
-                end_s = self.latest[0].time_us / 1e6
-                window_s = dpg.get_value("window_s")
-                if not math.isfinite(window_s) or window_s <= 0:
-                    window_s = self.args.window
-                    dpg.set_value("window_s", window_s)
-                start_s, end_s = max(0, end_s - window_s), max(window_s, end_s)
-                for name in ("pendulum", "motor"):
-                    dpg.set_axis_limits(f"{name}_x", start_s, end_s)
-            for name in ("pendulum", "motor"):
-                if not following:
-                    start_s, end_s = dpg.get_axis_limits(f"{name}_x")
-                visible = []
-                for point in reversed(self.history):
-                    if point.time_us / 1e6 < start_s:
-                        break
-                    if point.time_us / 1e6 <= end_s:
-                        visible.append(point)
-                visible.reverse()
-                sources = tuple(source for suffix, source in CURVE_SERIES
-                                if dpg.get_value(f"{name}_show_{suffix}"))
-                data_by_source = curves_data(visible, (name,), sources)
-                for suffix, source in CURVE_SERIES:
-                    if source not in sources:
-                        continue
-                    dpg.set_value(f"{name}_{suffix}", data_by_source[(name, source)])
+            self.refresh_curves(dpg.get_value("follow"))
             self.last_plot_s = now_s
             self.dirty = False
         if dpg.is_item_visible("pendulum_plot"):

@@ -224,6 +224,16 @@ static void acquisition_task(void *)
         motor_encoder.service_config();
         pendulum_encoder.service_config();
 
+        // Abaixo de 2 ms a referência I2C de comparação também sai do passe. A
+        // leitura acontece só quando a folga até o próximo prazo comporta a
+        // transação; a amostra seguinte já leva o resultado em cache.
+        now_us = esp_timer_get_time();
+        const int64_t next_encoder_us =
+          next_motor_us < next_pendulum_us ? next_motor_us : next_pendulum_us;
+        motor_encoder.service_reference(now_us, next_encoder_us);
+        now_us = esp_timer_get_time();
+        pendulum_encoder.service_reference(now_us, next_encoder_us);
+
         if (reply_pending)
             xQueueOverwrite(acquisition_replies, &pending_reply);
 

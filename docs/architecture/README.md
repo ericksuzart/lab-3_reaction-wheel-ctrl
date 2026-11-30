@@ -56,10 +56,14 @@ conferência de CONF roda, as referências dos dois encoders ficam alternadas e 
 conferências usam fases diferentes (motor na grade de 100 ms, haste 50 ms depois).
 Sem essa margem, duas transações de 330–390 us caem no mesmo passe e encostam na
 guarda de 1,5 período do estimador quando a aquisição sobe para 2 ms (500 Hz). Em
-aquisições abaixo de 2 ms a referência de diagnóstico deixa de ser lida e a
-conferência de CONF roda em `service_config()`, depois das duas leituras, para
-não deslocar o timestamp da amostra; o estimador ignora a primeira amostra
-publicada antes de uma troca de ajustes. A configuração de taxas máximas
+aquisições abaixo de 2 ms a referência de comparação e a conferência de CONF saem
+do passe: a conferência roda em `service_config()` e a referência em
+`service_reference()`, ambas depois das duas leituras. `service_reference()` lê
+a referência a 10 Hz, em fases de 25/75 ms da grade de 100 ms, e só quando a
+folga até o próximo prazo comporta a transação; as amostras seguintes repetem o
+resultado em cache, então a curva verde continua disponível em 1 kHz sem
+deslocar o timestamp. O estimador ignora a primeira amostra publicada antes de
+uma troca de ajustes. A configuração de taxas máximas
 validada na bancada é aquisição de 1 ms com oversampling 2, telemetria de 10 ms
 e LQR de 250 us (4 kHz). O conjunto de 5 ms continua sendo o registro da NVS até
 um `SAVE` autorizado.
