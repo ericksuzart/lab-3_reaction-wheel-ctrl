@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import dearpygui.dearpygui as dpg
 
 from pendulum_bench.gui import BenchWindow
+from pendulum_bench.settings import minimum_fir_order
 from pendulum_bench.session import BenchSession
 from pendulum_bench.twin_panel import MODE_LIVE, MODE_REPLAY, MODE_SIMULATION
 from scripts.benchmark_bench_gui import SyntheticBoard
@@ -113,7 +114,7 @@ def run(output_dir):
                 label, tag, (qx, qy, qw, qh))
         return [x, y, w, h]
 
-    FIXED_BOXES = ("twin_status_box", "twin_model_box", "sensor_summary")
+    FIXED_BOXES = ("twin_status_box", "sensor_summary")
 
     def fixed_box_heights():
         heights = {}
@@ -200,12 +201,17 @@ def run(output_dir):
         stop_rect = assert_stop_motor(width, height, f"bancada {width}x{height}")
         assert dpg.get_item_configuration("enable_control")["label"] == "Ativar controle", (
             width, height, dpg.get_item_configuration("enable_control")["label"])
+        assert not dpg.does_item_exist("twin_model_box"), (
+            "o resumo do modelo deve ficar dentro do cabeçalho recolhível")
         data = {"breakpoint": breakpoint,
                 "monitor_main_horizontal": main_horizontal,
                 "monitor_plot_pair_horizontal": pair_horizontal,
                 "scroll_max_x": scroll_max_x, "scroll_max_y": scroll_max_y,
                 "plot_column_scroll_max": list(plot_scroll),
-                "twin_column_scroll_max": list(twin_scroll), "stop_rect": stop_rect}
+                "twin_column_scroll_max": list(twin_scroll), "stop_rect": stop_rect,
+                "plot_heights": [dpg.get_item_rect_size(f"{name}_plot")[1]
+                                 for name in ("pendulum", "motor")],
+                "status_lines": len(panel.view.status_text.splitlines())}
         if breakpoint in ("wide", "medium"):
             # Gêmeo e gráficos preenchem a janela; nada fica abaixo da dobra.
             assert scroll_max_y == 0, f"Bancada rola em {width}x{height}: {scroll_max_y}"
@@ -259,6 +265,44 @@ def run(output_dir):
             draw(6)
             stop_rect = assert_stop_motor(width, height, capture_name)
             capture(f"{capture_name}_{width}x{height}")
+        # Filtros: IIR do 1º ao 3º grau e FIR com a menor ordem que atinge os
+        # cortes, sem número livre.
+        order_config = dpg.get_item_configuration("setting_filter_order")
+        assert order_config["max_value"] == 3 and order_config["enabled"], order_config
+        dpg.set_value("setting_filter_type", "FIR · Hamming")
+        bench.change_filter_type()
+        draw(4)
+        order_config = dpg.get_item_configuration("setting_filter_order")
+        assert not order_config["enabled"], order_config
+        cutoff_hz = dpg.get_value("setting_motor_filter_cutoff_hz")
+        period_us = dpg.get_value("setting_motor_period_us") * 1000
+        assert dpg.get_value("setting_filter_order") >= minimum_fir_order(
+            cutoff_hz * period_us / 1e6), dpg.get_value("setting_filter_order")
+        assert "automático" in dpg.get_value("filter_hint"), dpg.get_value("filter_hint")
+        dpg.set_value("setting_filter_type", "IIR · Butterworth")
+        bench.change_filter_type()
+        draw(4)
+        # Busca de ajustes: abre a seção, destaca e rola até o campo.
+        dpg.set_value("setting_search", "ganho")
+        bench.search_settings()
+        draw(8)
+        assert bench.search_hit == "setting_lqr_angle_gain_micro", bench.search_hit
+        assert dpg.get_value("search_result").startswith("1 de 3"), dpg.get_value("search_result")
+        assert dpg.get_value("lqr_section") is True
+        gain_rect = dpg.get_item_state("setting_lqr_angle_gain_micro")["rect_min"]
+        content_height = dpg.get_item_state("config_content")["rect_size"][1]
+        assert -1 <= gain_rect[1] <= content_height, (gain_rect, content_height)
+        capture(f"busca_{width}x{height}")
+        bench.search_settings()
+        draw(6)
+        assert dpg.get_value("search_result").startswith("2 de 3"), dpg.get_value("search_result")
+        dpg.set_value("setting_search", "")
+        bench.search_settings()
+        draw(3)
+        assert bench.search_hit is None
+        dpg.set_y_scroll("config_content", 0)
+        draw(3)
+        results["checks"].setdefault(f"busca_{width}x{height}", {})["field"] = "setting_lqr_angle_gain_micro"
         labels = {
             "motor_adc_column": dpg.get_item_configuration("motor_adc_column")["label"],
             "pendulum_adc_column": dpg.get_item_configuration("pendulum_adc_column")["label"],
@@ -326,12 +370,15 @@ def run(output_dir):
             "marker_screen_deg": round(math.degrees(view.marker_angle_rad), 3),
             "mirrored": True,
             "rotation_screen_sign": view.rotation_screen_sign,
-            "status_mentions_rotation": "rotação:" in view.status_text,
-            "direction_note": "assumido" in view.status_text,
+            "status_lines": len(view.status_text.splitlines()),
         }
+        # O status tem uma linha por grandeza; sentido, qualidade e referência
+        # ficam no desenho e não voltam como texto.
+        assert data["status_lines"] == 6, (label, view.status_text)
+        for token in ("sentido", "marcador", "qualidade", "rotação"):
+            assert token not in view.status_text, (label, token)
         if expect_rotation:
             assert data["rotation_screen_sign"] in (-1, 1), (label, data)
-            assert data["status_mentions_rotation"], (label, view.status_text)
         results["checks"][label] = data
         return data
 
@@ -475,7 +522,7 @@ def run(output_dir):
         draw(4)
         assert not dpg.get_item_configuration("stop_motor")["enabled"]
         assert panel.live_frame is not None
-        assert "antiga" in panel.view.status_text or "desconexão" in panel.view.status_text
+        assert "encerrada" in dpg.get_value("twin_notice"), dpg.get_value("twin_notice")
         assert dpg.get_item_configuration("toolbar_hint")["show"]
         hint = dpg.get_value("toolbar_hint")
         assert hint, "toolbar_hint vazio na desconexão"

@@ -132,7 +132,8 @@ class TwinPanelTests(unittest.TestCase):
                     mode == MODE_SIMULATION)
                 notice = dpg.get_value("twin_notice")
                 if mode == MODE_LIVE:
-                    self.assertIn("telemetria da placa", notice)
+                    # Ao vivo não há aviso fixo: a linha só aparece com problema.
+                    self.assertEqual(notice.strip(), "")
                 else:
                     self.assertIn("nenhum comando é enviado à placa", notice)
 
@@ -299,7 +300,7 @@ class TwinPanelTests(unittest.TestCase):
         self.assertIsNone(panel.live_received_s)
         self.assertEqual(dpg.get_value(panel.view.status_tag), "")
 
-    def test_live_notice_reports_sample_age_and_quality_agrees(self):
+    def test_live_notice_stays_empty_while_telemetry_is_current(self):
         panel = self.panel
         panel.plant = make_plant()
         panel.reset_live()
@@ -308,11 +309,13 @@ class TwinPanelTests(unittest.TestCase):
                                  sample=telemetry_sample(1000))
         panel.feed(record, 10.0)
         panel.update(10.02, SimpleNamespace(active_settings=None, connected=True))
-        notice = dpg.get_value("twin_notice")
-        self.assertIn("Ao vivo: telemetria recebida", notice)
-        self.assertIn("amostra de 0.001 s", notice)
-        self.assertIn("idade", notice)
-        self.assertIn("qualidade: válida", panel.view.status_text)
+        # Sem problema a relatar, a linha do aviso fica vazia (só o espaço que
+        # reserva a altura) e o status mostra só as grandezas do ensaio.
+        self.assertEqual(dpg.get_value("twin_notice").strip(), "")
+        self.assertIn("θ:", panel.view.status_text)
+        self.assertNotIn("qualidade", panel.view.status_text)
+        panel.update(30.0, SimpleNamespace(active_settings=None, connected=True))
+        self.assertIn("Telemetria antiga", dpg.get_value("twin_notice"))
 
     def test_live_view_draws_wheel_marker_without_model(self):
         panel = self.panel
@@ -330,10 +333,9 @@ class TwinPanelTests(unittest.TestCase):
         self.assertIsNotNone(view.marker_angle_rad)
         self.assertAlmostEqual(view.marker_model_angle_rad, .5)
         self.assertAlmostEqual(view.marker_angle_rad, -.5)
-        self.assertIn("sentido: +1 (assumido)", view.status_text)
-        self.assertIn("marcador: relativo (+1 assumido)", view.status_text)
         self.assertEqual(view.rotation_screen_sign, -1)
-        self.assertIn("rotação: anti-horária", view.status_text)
+        self.assertNotIn("sentido", view.status_text)
+        self.assertNotIn("marcador", view.status_text)
 
     def test_live_status_text_is_throttled_while_drawing_continues(self):
         panel = self.panel

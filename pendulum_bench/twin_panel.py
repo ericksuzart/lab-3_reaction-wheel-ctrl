@@ -77,14 +77,17 @@ class TwinPanel:
         self.settings = None
 
     def build(self):
-        # Desenho e status ocupam a mesma faixa; o texto do modelo fica abaixo,
-        # em largura total, para o desenho não deixar um vazio ao lado.
+        # Modo, desenho e status ocupam a faixa de cima; o resumo do modelo fica
+        # dentro do cabeçalho recolhível para não disputar altura com a vista.
         with dpg.group(tag="twin_panel"):
-            dpg.add_text("Gêmeo digital · medições e modelo", color=(170, 180, 195))
-            dpg.add_radio_button([MODE_LIVE, MODE_REPLAY, MODE_SIMULATION], tag="twin_mode",
-                                 default_value=MODE_LIVE, horizontal=True, callback=self.change_mode)
-            dpg.add_text("Ao vivo: aguardando telemetria. Reprodução e simulação "
-                         "não enviam comandos.", tag="twin_notice", wrap=0)
+            with dpg.group(tag="twin_header", horizontal=True):
+                dpg.add_text("Gêmeo digital", color=(170, 180, 195))
+                dpg.add_radio_button([MODE_LIVE, MODE_REPLAY, MODE_SIMULATION], tag="twin_mode",
+                                     default_value=MODE_LIVE, horizontal=True,
+                                     callback=self.change_mode)
+            # Aviso de estado: a linha é reservada (um espaço) para o texto de
+            # erro e de processamento, e não desloca o desenho quando aparece.
+            dpg.add_text(" ", tag="twin_notice", wrap=0)
             with dpg.group(horizontal=True, tag="twin_content"):
                 with dpg.group(tag="twin_drawing"):
                     self.view = TwinView(parent="twin_drawing", width=280, height=220, tag="twin_draw")
@@ -94,13 +97,9 @@ class TwinPanel:
                     pass
             dpg.move_item(self.view.status_tag, parent="twin_status_box")
             dpg.move_item(self.view.warning_tag, parent="twin_status_box")
-            with dpg.child_window(tag="twin_model_box", border=False, width=-1, height=80,
-                                  no_scrollbar=True, no_scroll_with_mouse=True):
-                dpg.add_text("Sem modelo identificado: ângulo medido; "
-                             "sentido absoluto desconhecido.",
-                             tag="twin_model_status", wrap=0)
             with dpg.collapsing_header(label="Modelo e limites da simulação",
                                        tag="twin_model_section", default_open=False):
+                dpg.add_text("", tag="twin_model_status", wrap=0)
                 dpg.add_input_text(label="Modelo JSON", tag="twin_model_path", width=260,
                                    default_value="docs/measurements/lqr_model_2026-11-03.json")
                 dpg.add_button(label="Carregar modelo", tag="twin_load_model", callback=self.load_model)
@@ -179,18 +178,18 @@ class TwinPanel:
     def resize(self, width, height):
         """Ajusta desenho, status e quebras de texto à coluna disponível."""
         dpg.configure_item("twin_content", horizontal=True)
-        drawing_width = 280 if width >= 640 else 240
-        # Título, modo, aviso, texto do modelo, cabeçalho e espaçamentos ocupam
-        # ~200 px; o resto fica para o desenho e para o status ao lado.
-        drawing_height = max(200, min(380, height - 242))  # 244 de moldura + folga
+        drawing_width = 280 if width >= 560 else 240
+        # Cabeçalho do modo, aviso, cabeçalho do modelo e espaçamentos ocupam
+        # ~90 px; o resto fica para o desenho e para o status ao lado.
+        drawing_height = max(200, min(440, height - 132))
         self.view.width = drawing_width
         self.view.height = drawing_height
         dpg.configure_item(self.view.drawlist, width=drawing_width, height=drawing_height)
-        # O status tem 13 grandezas + o aviso; em janelas baixas a caixa cresce
-        # até caber o texto (14 linhas + folga de espaçamento; a coluna já rola
+        # O status tem 6 grandezas + o aviso; em janelas baixas a caixa cresce
+        # até caber o texto (8 linhas + folga de espaçamento; a coluna já rola
         # na vertical). Antes do primeiro quadro a fonte ainda não tem métrica.
         line_size = dpg.get_text_size("x")
-        status_height = max(drawing_height, 15 * line_size[1] if line_size else 0)
+        status_height = max(drawing_height, 8 * line_size[1] if line_size else 0)
         dpg.configure_item("twin_status_box", height=status_height)
         text_width = max(200, width - drawing_width - 44)
         for tag in (self.view.status_tag, self.view.warning_tag):
@@ -237,8 +236,10 @@ class TwinPanel:
         dpg.configure_item("twin_cancel", show=offline)
         dpg.configure_item("twin_trajectory_section", show=offline)
         self._clear_comparison()
-        dpg.set_value("twin_notice", self.mode + (": telemetria da placa." if self.mode == MODE_LIVE else
-                      ": análise offline; nenhum comando é enviado à placa."))
+        # Ao vivo o aviso fica limpo; só a análise offline precisa declarar que
+        # não envia comandos.
+        dpg.set_value("twin_notice", " " if self.mode == MODE_LIVE else
+                      "Análise offline; nenhum comando é enviado à placa.")
         self.last_draw_s = 0
 
     def _submit(self, job, function, *args):
@@ -455,14 +456,15 @@ class TwinPanel:
             if frame is not None:
                 stale_after_s = self.live.builder.stale_after_us / 1e6
                 age_us = frame.age_us + round(max(0, now_s - self.live_received_s) * 1e6)
-                label = "conexão encerrada" if not state.connected else (
-                    "dados antigos"
-                    if age_us / 1e6 > stale_after_s
-                    else "telemetria recebida")
-                dpg.set_value("twin_notice",
-                              f"Ao vivo: {label} · amostra de "
-                              f"{frame.time_us / 1e6:.3f} s · idade "
-                              f"{age_us / 1e6:.3f} s.")
+                # Aviso só para o que exige ação; a idade normal da amostra já
+                # aparece em Diagnóstico e não precisa ocupar a tela.
+                if not state.connected:
+                    notice = "Conexão encerrada; a vista mostra a última amostra."
+                elif age_us / 1e6 > stale_after_s:
+                    notice = f"Telemetria antiga: última amostra há {age_us / 1e6:.2f} s."
+                else:
+                    notice = " "
+                dpg.set_value("twin_notice", notice)
                 if not state.connected or age_us > self.live.builder.stale_after_us:
                     frame = replace(frame, stale=True, quality=QUALITY_STALE,
                                     note=_join_note(frame.note,

@@ -5,6 +5,7 @@ import math
 import re
 import sys
 import time
+import unicodedata
 from collections import deque
 from dataclasses import fields, is_dataclass, replace
 from pathlib import Path
@@ -19,7 +20,7 @@ from .control import (FAULT_LABELS, STAGE_LABELS, motor_diagnostic_text, motor_d
 from .calibration import EncoderCalibration
 from .lqr import calibrate_stops
 from .diagnostics import diagnostic_summary, diagnostic_text, magnet_warning, system_diagnostic_text
-from .settings import SETTING_LIMITS, BenchSettings, validate_settings
+from .settings import SETTING_LIMITS, BenchSettings, minimum_fir_order, validate_settings
 from .stream import status_text
 from .session import CONNECTION_DISCONNECTED, BenchSession, BenchState
 from .plot_data import curves_data
@@ -31,6 +32,10 @@ from .motion import (MODE_LABELS as MOTOR_MODE_LABELS, MotorCommand, motion_text
                      dial_point, dial_angle, dial_target_position, available_torque_unm, validate_motor_command)
 
 CURVE_LABELS = {"raw_curve": "Antes do filtro", "curve": "Após o filtro", "i2c_curve": "I2C"}
+# Na faixa de exibição o nome fica curto e a cor identifica a série no gráfico.
+CURVE_SHORT_LABELS = {"raw_curve": "Antes", "curve": "Após", "i2c_curve": "I2C"}
+CURVE_COLORS = {"curve": (70, 170, 255, 255), "raw_curve": (255, 170, 70, 180),
+                "i2c_curve": (100, 220, 135, 255)}
 CURVE_SERIES = (("raw_curve", "raw"), ("curve", "filtered"), ("i2c_curve", "i2c"))
 
 # Botões que iniciam rotinas longas e recebem o visual de alternância enquanto rodam.
@@ -42,6 +47,12 @@ ROUTINE_BUTTONS = ("start_lqr_calibration", "start_vertical_center",
                    "measure_kv", "test_drive")
 
 _LINK_ERROR_PREFIX = re.compile(r"^[\w.]+(?:Error|Exception):\s*")
+
+
+def search_key(text):
+    """Minúsculas e sem acento para comparar rótulos de ajuste."""
+    lowered = unicodedata.normalize("NFKD", text.casefold())
+    return "".join(char for char in lowered if not unicodedata.combining(char))
 
 
 def link_error_text(message):
@@ -109,6 +120,11 @@ class BenchWindow:
         self.axes_to_release = {}
         self.last_diagnostic_s = 0.0
         self.diagnostics = {}
+        # Busca de ajustes: termo atual, ocorrência destacada e rolagem pendente.
+        self.search_term = ""
+        self.search_index = 0
+        self.search_hit = None
+        self.search_scroll_frames = 0
         self.layout_size = (0, 0)
         self.header_wraps = None
         self.calibration = None
@@ -151,6 +167,13 @@ class BenchWindow:
                     dpg.add_theme_color(dpg.mvThemeCol_Button, (196, 112, 26))
                     dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered, (224, 132, 40))
                     dpg.add_theme_color(dpg.mvThemeCol_ButtonActive, (164, 90, 18))
+        # A cor de cada série vale para o seletor de curvas e para a linha.
+        for suffix, color in CURVE_COLORS.items():
+            if dpg.does_alias_exist(f"{suffix}_label_theme"):
+                continue
+            with dpg.theme(tag=f"{suffix}_label_theme"):
+                with dpg.theme_component(dpg.mvCheckbox):
+                    dpg.add_theme_color(dpg.mvThemeCol_Text, color)
         # A fonte inclui acentos e símbolos usados nos rótulos em português.
         font_path = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
         if font_path.exists():
@@ -211,7 +234,15 @@ class BenchWindow:
                         self.build_config_tab()
                     with dpg.tab(label="3. Diagnóstico", tag="diagnostics_tab"):
                         self.build_diagnostics_tab()
+        if not dpg.does_alias_exist("search_hit_theme"):
+            with dpg.theme(tag="search_hit_theme"):
+                for kind in (dpg.mvInputInt, dpg.mvInputFloat, dpg.mvCombo):
+                    with dpg.theme_component(kind):
+                        dpg.add_theme_color(dpg.mvThemeCol_FrameBg, (70, 95, 45))
+                with dpg.theme_component(dpg.mvCheckbox):
+                    dpg.add_theme_color(dpg.mvThemeCol_Text, (245, 220, 120))
         with dpg.handler_registry(tag="bench_handlers"):
+            dpg.add_key_press_handler(key=dpg.mvKey_F, callback=self.focus_settings_search)
             dpg.add_mouse_wheel_handler(callback=self.manual_view)
             dpg.add_mouse_down_handler(callback=self.manual_view)
             dpg.add_mouse_click_handler(button=dpg.mvMouseButton_Left, callback=self.begin_motor_dial_drag)
@@ -224,11 +255,7 @@ class BenchWindow:
                 dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered, (185, 55, 55))
                 dpg.add_theme_color(dpg.mvThemeCol_ButtonActive, (120, 35, 35))
         dpg.bind_item_theme("stop_motor", stop_theme)
-        for suffix, color in (
-            ("curve", (70, 170, 255, 255)),
-            ("raw_curve", (255, 170, 70, 180)),
-            ("i2c_curve", (100, 220, 135, 255)),
-        ):
+        for suffix, color in CURVE_COLORS.items():
             with dpg.theme() as theme:
                 with dpg.theme_component(dpg.mvLineSeries):
                     dpg.add_theme_color(dpg.mvPlotCol_Line, color, category=dpg.mvThemeCat_Plots)
@@ -247,46 +274,11 @@ class BenchWindow:
                     self.twin_panel.build()
                 with dpg.child_window(tag="monitor_plot_column", border=False, width=-1,
                                       height=520):
-                    with dpg.group(tag="monitor_plot_controls"):
-                        with dpg.group(horizontal=True):
-                            dpg.add_button(label="Pausar gráfico", tag="pause",
-                                           callback=self.toggle_pause)
-                            dpg.add_checkbox(label="Seguir tempo", tag="follow", default_value=True,
-                                             callback=self.change_follow)
-                        with dpg.group(horizontal=True):
-                            dpg.add_input_float(
-                                label="Janela (s)",
-                                tag="window_s",
-                                default_value=self.args.window,
-                                min_value=0.1,
-                                max_value=300,
-                                min_clamped=True,
-                                max_clamped=True,
-                                width=105,
-                                callback=self.change_window,
-                            )
-                            dpg.add_button(label="Restaurar", callback=self.reset_view)
-                            dpg.add_button(label="Limpar", callback=self.clear_history)
-                    with dpg.group(tag="monitor_curve_toggles"):
-                        for name, label in (("pendulum", "Haste"), ("motor", "Motor")):
-                            with dpg.group(horizontal=True):
-                                dpg.add_text(f"{label} · exibir:")
-                                for suffix, curve_label in CURVE_LABELS.items():
-                                    dpg.add_checkbox(
-                                        label=curve_label,
-                                        tag=f"{name}_show_{suffix}",
-                                        default_value=True,
-                                        callback=self.toggle_curve,
-                                        user_data=f"{name}_{suffix}",
-                                    )
+                    self.build_plot_controls()
+                    self.build_curve_toggles()
                     with dpg.group(horizontal=True, tag="monitor_plot_pair"):
                         for name, label in (("pendulum", "Haste"), ("motor", "Motor")):
                             with dpg.plot(label=label, tag=f"{name}_plot", height=200, width=-1):
-                                # Fora da área do gráfico, acima dela: não cobre as curvas.
-                                dpg.add_plot_legend(no_buttons=True, outside=True,
-                                                    horizontal=True,
-                                                    location=dpg.mvPlot_Location_North,
-                                                    tag=f"{name}_legend")
                                 dpg.add_plot_axis(dpg.mvXAxis, label="Tempo (s)",
                                                   tag=f"{name}_x", no_initial_fit=True)
                                 dpg.add_plot_axis(
@@ -302,30 +294,78 @@ class BenchWindow:
                                 for suffix, curve_label in CURVE_LABELS.items():
                                     dpg.add_line_series([], [], label=curve_label,
                                                         tag=f"{name}_{suffix}", parent=f"{name}_y")
-                    with dpg.collapsing_header(label="Escala e zoom", tag="plot_options"):
-                        dpg.add_text(
-                            "Use a roda do mouse para zoom e arraste para deslocar.",
-                            tag="plot_options_hint", color=(170, 180, 195), wrap=0,
-                        )
-                        with dpg.group(horizontal=True):
-                            dpg.add_checkbox(label="Y automático: haste", tag="pendulum_auto_y",
-                                             default_value=True, callback=self.change_y_scale)
-                            dpg.add_checkbox(label="Y automático: motor", tag="motor_auto_y",
-                                             default_value=True, callback=self.change_y_scale)
-                        with dpg.group(horizontal=True):
-                            dpg.add_input_float(label="Mín.", tag="y_min",
-                                                default_value=-math.pi, width=110)
-                            dpg.add_input_float(label="Máx.", tag="y_max",
-                                                default_value=math.pi, width=110)
-                        with dpg.group(horizontal=True):
-                            dpg.add_button(label="Aplicar aos dois", callback=self.apply_y_range)
-                            dpg.add_button(label="Zoom +", callback=self.zoom, user_data=0.5)
-                            dpg.add_button(label="Zoom -", callback=self.zoom, user_data=2.0)
-                        self.indent_header_content("plot_options")
+                    self.build_plot_options()
             dpg.add_text("", tag="monitor_notice", color=(170, 180, 195), wrap=0)
 
+    def build_plot_controls(self):
+        """Pausa, janela e limite do histórico em uma única faixa."""
+        # Em coluna estreita o grupo vira duas linhas em resize_layout.
+        with dpg.group(tag="monitor_plot_controls", horizontal=True):
+            dpg.add_button(label="Pausar gráfico", tag="pause", callback=self.toggle_pause)
+            dpg.add_checkbox(label="Seguir tempo", tag="follow", default_value=True,
+                             callback=self.change_follow)
+            dpg.add_input_float(
+                label="Janela (s)",
+                tag="window_s",
+                default_value=self.args.window,
+                min_value=0.1,
+                max_value=300,
+                min_clamped=True,
+                max_clamped=True,
+                width=105,
+                callback=self.change_window,
+            )
+            dpg.add_button(label="Limpar", tag="clear_history", callback=self.clear_history)
+
+    def build_curve_toggles(self):
+        """Quais curvas aparecem, com a cor de cada série.
+
+        A cor substitui a legenda dentro do gráfico: a faixa ocupa uma linha e o
+        gráfico ganha a altura que a legenda consumia.
+        """
+        with dpg.group(tag="monitor_curve_toggles", horizontal=True):
+            for name, label in (("pendulum", "Haste"), ("motor", "Motor")):
+                with dpg.group(tag=f"{name}_curves", horizontal=True):
+                    dpg.add_text(label, color=(170, 180, 195))
+                    for suffix, short_label in CURVE_SHORT_LABELS.items():
+                        dpg.add_checkbox(
+                            label=short_label,
+                            tag=f"{name}_show_{suffix}",
+                            default_value=True,
+                            callback=self.toggle_curve,
+                            user_data=f"{name}_{suffix}",
+                        )
+                        dpg.bind_item_theme(f"{name}_show_{suffix}", f"{suffix}_label_theme")
+
+    def build_plot_options(self):
+        with dpg.collapsing_header(label="Escala e zoom", tag="plot_options"):
+            dpg.add_text(
+                "Use a roda do mouse para zoom e arraste para deslocar.",
+                tag="plot_options_hint", color=(170, 180, 195), wrap=0,
+            )
+            with dpg.group(horizontal=True):
+                dpg.add_checkbox(label="Y automático: haste", tag="pendulum_auto_y",
+                                 default_value=True, callback=self.change_y_scale)
+                dpg.add_checkbox(label="Y automático: motor", tag="motor_auto_y",
+                                 default_value=True, callback=self.change_y_scale)
+            with dpg.group(horizontal=True):
+                dpg.add_input_float(label="Mín.", tag="y_min",
+                                    default_value=-math.pi, width=110)
+                dpg.add_input_float(label="Máx.", tag="y_max",
+                                    default_value=math.pi, width=110)
+            with dpg.group(horizontal=True):
+                dpg.add_button(label="Aplicar aos dois", callback=self.apply_y_range)
+                dpg.add_button(label="Restaurar", tag="restore_view", callback=self.reset_view)
+                dpg.add_button(label="Zoom +", callback=self.zoom, user_data=0.5)
+                dpg.add_button(label="Zoom -", callback=self.zoom, user_data=2.0)
+            self.indent_header_content("plot_options")
+
     def build_sensor_summary(self):
-        """Uma linha por encoder: leitura, estado, idade e referência I2C."""
+        """Uma linha por encoder: leitura e estado.
+
+        A idade da amostra só aparece quando passa do limite, e a leitura I2C só
+        quando difere do caminho em uso. Valores estáveis ficam em Diagnóstico.
+        """
         with dpg.group(tag="sensor_summary"):
             for name, label in (("pendulum", "Haste"), ("motor", "Motor")):
                 with dpg.group(horizontal=True):
@@ -333,10 +373,10 @@ class BenchWindow:
                     dpg.add_text("— rad", tag=f"{name}_reading")
                     dpg.add_text("Aguardando leitura", tag=f"{name}_state",
                                  color=(170, 180, 195))
-                    dpg.add_text("Idade da amostra: —", tag=f"{name}_age",
-                                 color=(170, 180, 195))
-                    dpg.add_text("I2C: aguardando", tag=f"{name}_i2c_state",
-                                 color=(170, 180, 195))
+                    dpg.add_text("", tag=f"{name}_age", color=(245, 180, 105),
+                                 show=False)
+                    dpg.add_text("", tag=f"{name}_i2c_state", color=(170, 180, 195),
+                                 show=False)
 
     def build_setting(self, name):
         default = getattr(BenchSettings(), name)
@@ -357,7 +397,9 @@ class BenchWindow:
             return
         lower, upper = SETTING_LIMITS[name]
         if name == "filter_order":
-            upper = 10
+            # O FIR não tem ordem livre: configure_filter_fields fixa o valor e
+            # desabilita o campo quando o tipo confirmado é FIR ou sem filtro.
+            upper = 3
         scale = SETTING_SCALES.get(name, 1)
         step = SETTING_STEPS[name]
         if scale != 1:
@@ -373,7 +415,7 @@ class BenchWindow:
                 step_fast=step * 10,
                 min_clamped=True,
                 max_clamped=True,
-                callback=self.update_filter_hint if name.endswith("_period_us") else None,
+                callback=self.update_filter_fields if name.endswith("_period_us") else None,
             )
         else:
             dpg.add_input_int(
@@ -387,8 +429,114 @@ class BenchWindow:
                 max_clamped=True,
                 step=step,
                 step_fast=step * 10,
-                callback=self.update_filter_hint if "filter_" in name else None,
+                callback=self.update_filter_fields if "filter_" in name else None,
             )
+
+    def setting_tags(self):
+        """Ajustes editáveis da aba, na ordem em que aparecem no formulário."""
+        return ("mode",) + tuple(f"setting_{name}" for name in self.setting_fields())
+
+    @staticmethod
+    def setting_label(tag):
+        return "Leitura do ângulo" if tag == "mode" else SETTING_LABELS[tag[len("setting_"):]]
+
+    @staticmethod
+    def parent_headers(tag):
+        """Cabeçalhos recolhíveis que precisam estar abertos para ver o ajuste."""
+        headers = []
+        parent = dpg.get_item_parent(tag)
+        while parent and parent != "config_content":
+            if dpg.get_item_type(parent) == "mvAppItemType::mvCollapsingHeader":
+                headers.append(parent)
+            parent = dpg.get_item_parent(parent)
+        return tuple(reversed(headers))
+
+    def search_matches(self, term):
+        """Ajustes cujo rótulo ou nome casa com o termo digitado."""
+        key = search_key(term)
+        matches = []
+        for tag in self.setting_tags():
+            if not dpg.does_item_exist(tag):
+                continue
+            name = "read_mode" if tag == "mode" else tag[len("setting_"):]
+            label = self.setting_label(tag)
+            options = ()
+            if dpg.get_item_type(tag) == "mvAppItemType::mvCombo":
+                options = dpg.get_item_configuration(tag).get("items") or ()
+            candidates = [search_key(label), search_key(name)]
+            candidates.extend(search_key(option) for option in options)
+            if any(key in candidate for candidate in candidates):
+                matches.append((label, tag, self.parent_headers(tag)))
+        return matches
+
+    def focus_settings_search(self, sender=None, app_data=None):
+        """Ctrl+F abre a busca de ajustes de qualquer aba."""
+        if not dpg.is_key_down(dpg.mvKey_ModCtrl):
+            return
+        dpg.set_value("bench_tabs", "config_tab")
+        dpg.focus_item("setting_search")
+
+    def search_settings(self, sender=None, app_data=None):
+        """Abre a seção, destaca e rola até o ajuste encontrado."""
+        term = dpg.get_value("setting_search").strip()
+        matches = self.search_matches(term) if term else []
+        self.clear_search_highlight()
+        if not term:
+            dpg.set_value("search_result", "")
+            self.search_term, self.search_index = "", 0
+            return
+        if not matches:
+            dpg.set_value("search_result", "Nenhum ajuste encontrado.")
+            self.search_term, self.search_index = term, 0
+            return
+        # O mesmo termo avança para a próxima ocorrência; um termo novo começa
+        # pela primeira.
+        if term == self.search_term:
+            self.search_index = (self.search_index + 1) % len(matches)
+        else:
+            self.search_term, self.search_index = term, 0
+        label, tag, headers = matches[self.search_index]
+        for header in headers:
+            dpg.set_value(header, True)
+        dpg.bind_item_theme(tag, "search_hit_theme")
+        self.search_hit = tag
+        # A rolagem depende da geometria do próximo quadro, depois de abrir a
+        # seção; repete até o layout assentar.
+        self.search_scroll_frames = 8
+        dpg.set_value("search_result", f"{self.search_index + 1} de {len(matches)} · {label}")
+
+    def clear_search_highlight(self):
+        if self.search_hit is not None and dpg.does_item_exist(self.search_hit):
+            dpg.bind_item_theme(self.search_hit, 0)
+        self.search_hit = None
+        self.search_scroll_frames = 0
+
+    def scroll_to_search_hit(self):
+        """Rola a aba até o ajuste destacado enquanto o layout assenta.
+
+        A geometria só existe depois de a aba ser desenhada; enquanto o item
+        não tem posição, a rolagem continua pendente.
+        """
+        if not self.search_scroll_frames:
+            return
+        if self.search_hit is None or not dpg.does_item_exist(self.search_hit):
+            self.search_scroll_frames = 0
+            return
+        if not dpg.get_item_state("config_content").get("ok"):
+            return
+        hit = dpg.get_item_state(self.search_hit).get("rect_min")
+        if hit is None:
+            return
+        self.search_scroll_frames -= 1
+        if abs(hit[1] - 8) <= 2:
+            self.search_scroll_frames = 0
+            return
+        limit = dpg.get_y_scroll_max("config_content")
+        # rect_min já vem descontada a rolagem; a diferença até o topo da área
+        # visível é o quanto falta rolar.
+        dpg.set_y_scroll("config_content",
+                         max(0.0, min(limit,
+                                      dpg.get_y_scroll("config_content") + hit[1] - 8)))
 
     def indent_header_content(self, header_tag, indent=18):
         """Recua o conteúdo de um cabeçalho recolhível e dos cabeçalhos aninhados.
@@ -415,8 +563,16 @@ class BenchWindow:
                 self._indent_nested_headers(child, indent)
 
     def build_config_tab(self):
+        # A busca fica fixa; só o formulário rola, então o campo continua
+        # visível depois de saltar para uma seção. Cada busca abre a seção do
+        # ajuste e destaca o campo; o mesmo termo avança para a próxima.
+        with dpg.group(tag="config_search", horizontal=True):
+            dpg.add_input_text(tag="setting_search", hint="Buscar ajuste",
+                               width=240, on_enter=True, callback=self.search_settings)
+            dpg.add_button(label="Buscar", tag="search_settings_button",
+                           callback=self.search_settings)
+            dpg.add_text("", tag="search_result", color=(170, 180, 195), wrap=0)
         with dpg.child_window(tag="config_content", border=False, width=-1, height=-1):
-            dpg.add_text("Ajustes ativos ainda não recebidos.", tag="settings_status", wrap=0)
             with dpg.collapsing_header(label="Sensores e calibração", tag="config_sensors_section",
                                        default_open=True):
                 self.build_acquisition_section()
@@ -429,6 +585,9 @@ class BenchWindow:
             with dpg.collapsing_header(label="Equilíbrio LQR", tag="lqr_section"):
                 self.build_lqr_section()
                 self.indent_header_content("lqr_section")
+            # Margem no fim: o último ajuste também precisa poder subir até o
+            # topo da área visível quando a busca o encontra.
+            dpg.add_spacer(height=24)
 
     def build_acquisition_section(self):
         self.build_setting("motor_supply_mv")
@@ -446,7 +605,7 @@ class BenchWindow:
             tag="mode",
             label="Leitura do ângulo",
             width=150,
-            callback=self.update_filter_hint,
+            callback=self.update_filter_fields,
         )
         self.build_setting("motor_period_us")
         self.build_setting("pendulum_period_us")
@@ -531,12 +690,7 @@ class BenchWindow:
         with dpg.group(horizontal=True):
             self.build_motor_parameters()
             with dpg.child_window(tag="motor_dial_panel", width=332, height=560, border=True):
-                dpg.add_text("Motor em tempo real", color=(170, 200, 235))
                 self.build_motor_dial()
-                with dpg.group(horizontal=True):
-                    dpg.add_text("Azul · medido", color=(70, 170, 255))
-                    dpg.add_text("Laranja · alvo", tag="motor_dial_target_legend",
-                                 color=(255, 180, 70))
                 dpg.add_button(label="Aplicar comando", tag="motion_start", width=200,
                                enabled=False, callback=self.send_motion)
                 dpg.add_text("Arraste o marcador para escolher a posição.\n"
@@ -544,7 +698,8 @@ class BenchWindow:
                 dpg.add_text("Aguardando leitura.", tag="motor_dial_summary", wrap=0)
         with dpg.tooltip("motor_dial_panel"):
             dpg.add_text("Arraste o marcador para escolher a posição. "
-                         "Confirme no botão Aplicar comando, abaixo do dial.", wrap=300)
+                         "Confirme no botão Aplicar comando, abaixo do dial. "
+                         "Azul: medido. Laranja: alvo.", wrap=300)
 
     def build_motor_parameters(self):
         with dpg.child_window(tag="motor_parameters_panel", border=False, width=-344, height=560):
@@ -1229,32 +1384,35 @@ class BenchWindow:
         dpg.configure_item("monitor_plot_pair", horizontal=mode == "wide")
         # Sobra para as colunas: a área da aba menos o aviso do rodapé e margens.
         main_height = max(320, content_height - notice_height - 12)
-        # Controles, toggles e "Escala e zoom" não são gráficos. Com a seção
-        # aberta (dica e três linhas extras), os gráficos encolhem para as
-        # opções caberem sem rolagem.
-        plot_fixed = 164 + (74 if dpg.get_value("plot_options") else 0)
         if mode == "wide":
             twin_width = max(720, int(viewport_width * 0.36))
             plot_column_width = viewport_width - twin_width - 80
             plot_width = max(300, (plot_column_width - 40) // 2)
-            plot_height = max(160, min(620, main_height - plot_fixed))
-            twin_height = main_height
-            plot_column_height = main_height
         elif mode == "medium":
-            # Gêmeo à esquerda com legenda ao lado e gráficos empilhados à direita.
-            twin_width = min(720, max(520, viewport_width - 520))
+            # Gêmeo à esquerda e gráficos empilhados à direita; a coluna dos
+            # gráficos fica com pelo menos 560 px para os controles caberem.
+            twin_width = min(660, max(460, viewport_width - 660))
             plot_column_width = viewport_width - twin_width - 80
             plot_width = max(280, plot_column_width - 30)
-            plot_height = max(118, (main_height - plot_fixed) // 2)
-            twin_height = main_height
-            plot_column_height = main_height
         else:
             twin_width = -1
+            plot_column_width = viewport_width - 70
             plot_width = max(280, viewport_width - 110)
+        # Controles, seleção de curvas e "Escala e zoom" compõem a moldura fixa;
+        # o resto da coluna fica para os gráficos. Sem legenda dentro de cada
+        # gráfico, a moldura cabe em três faixas.
+        plot_fixed = 92 + (100 if dpg.get_value("plot_options") else 0)
+        if mode == "wide":
+            plot_height = max(160, min(620, main_height - plot_fixed))
+            twin_height = plot_column_height = main_height
+        elif mode == "medium":
+            plot_height = max(118, (main_height - plot_fixed) // 2)
+            twin_height = plot_column_height = main_height
+        else:
             plot_height = max(130, (main_height - 260) // 3)
             plot_column_height = plot_fixed + 2 * plot_height + 12
             # Em 900x650 a coluna do gêmeo rola na vertical (documentado): o
-            # conteúdo (desenho, 13 linhas de status e modelo) não cabe inteiro.
+            # conteúdo (desenho, status e modelo) não cabe inteiro.
             twin_height = max(300, main_height - plot_column_height - 8)
         dpg.configure_item("monitor_twin_column", width=twin_width, height=twin_height)
         dpg.configure_item("monitor_plot_column",
@@ -1266,7 +1424,7 @@ class BenchWindow:
         self.twin_panel.resize(panel_width, twin_height)
         # Avisos de sensor (ímã, erro I2C) são longos: quebram dentro da coluna
         # em vez de esticar a linha do resumo.
-        sensor_wrap = max(110, (panel_width - 425) // 2)
+        sensor_wrap = max(160, panel_width - 330)
         for name in ("pendulum", "motor"):
             dpg.configure_item(f"{name}_state", wrap=sensor_wrap)
             dpg.configure_item(f"{name}_i2c_state", wrap=sensor_wrap)
@@ -1277,22 +1435,53 @@ class BenchWindow:
         # Em janelas baixas o painel cresce para caber o dial e o botão; a aba
         # passa a rolar em vez de esconder o botão.
         motor_min_height = 450 if mode == "narrow" else 380
-        motor_height = max(motor_min_height, config_height - 108) if config_height > 0 else 480
+        motor_height = max(motor_min_height, config_height - 110) if config_height > 0 else 480
         for tag in ("motor_parameters_panel", "motor_dial_panel"):
             dpg.configure_item(tag, height=motor_height)
         # Com pouco espaço, a instrução do dial fica no tooltip.
         dpg.configure_item("motor_dial_hint", show=motor_height >= 470)
 
     def change_filter_type(self):
+        self.configure_filter_fields()
+
+    def update_filter_fields(self, sender=None, app_data=None):
+        """Recalcula a ordem automática do FIR e os avisos após uma edição."""
+        self.configure_filter_fields()
+
+    def auto_fir_order(self):
+        """Menor ordem FIR que atinge os dois cortes do formulário."""
+        orders = []
+        for name in ("motor", "pendulum"):
+            cutoff_hz = dpg.get_value(f"setting_{name}_filter_cutoff_hz")
+            period_us = dpg.get_value(f"setting_{name}_period_us") * 1000
+            normalized = cutoff_hz * period_us / 1e6
+            orders.append(minimum_fir_order(normalized) if 0 < normalized < .5 else 64)
+        return max(orders)
+
+    def configure_filter_fields(self, order=None):
+        """Faixa e estado da ordem conforme o tipo de filtro.
+
+        O FIR não tem ordem livre: o formulário usa a menor que atinge os dois
+        cortes e o campo fica só de leitura. Quando a placa informa uma ordem
+        confirmada, ela é mantida para o formulário não mentir.
+        """
         filter_type = FILTER_TYPE_LABELS[dpg.get_value("setting_filter_type")]
-        if filter_type == 2:
-            dpg.configure_item("setting_filter_order", min_value=1, max_value=64)
-            dpg.set_value("setting_filter_order", 1)
+        if filter_type == 1:
+            dpg.configure_item("setting_filter_order", min_value=2, max_value=64,
+                               enabled=False)
+            dpg.set_value("setting_filter_order",
+                          self.auto_fir_order() if order is None else order)
+        elif filter_type == 2:
+            dpg.configure_item("setting_filter_order", min_value=1, max_value=64,
+                               enabled=False)
+            dpg.set_value("setting_filter_order", 1 if order is None else order)
         else:
-            fir = filter_type == 1
-            dpg.configure_item("setting_filter_order", min_value=2 if fir else 1,
-                               max_value=64 if fir else 10)
-            dpg.set_value("setting_filter_order", 16 if fir else 1)
+            dpg.configure_item("setting_filter_order", min_value=1, max_value=3,
+                               enabled=True)
+            if order is not None:
+                dpg.set_value("setting_filter_order", order)
+            elif dpg.get_value("setting_filter_order") > 3:
+                dpg.set_value("setting_filter_order", 1)
         self.update_filter_hint()
 
     def update_filter_hint(self):
@@ -1304,9 +1493,11 @@ class BenchWindow:
         elif filter_type == 1:
             motor_ms = dpg.get_value("setting_motor_period_us") * order / 2
             pendulum_ms = dpg.get_value("setting_pendulum_period_us") * order / 2
-            hint = f"FIR: {order + 1} coeficientes. Atraso nominal: motor {motor_ms:g} ms · haste {pendulum_ms:g} ms."
+            hint = (f"FIR automático: ordem {order} ({order + 1} coeficientes), a menor "
+                    f"que atinge os cortes. Atraso nominal: motor {motor_ms:g} ms · "
+                    f"haste {pendulum_ms:g} ms.")
         else:
-            hint = "Tipo e ordem valem para ambos. IIR: ordens 1 a 10; cada corte corresponde a −3 dB."
+            hint = "IIR Butterworth de 1ª a 3ª ordem; cada corte corresponde a −3 dB."
         dpg.set_value("filter_hint", hint)
         try:
             self.read_settings_form()
@@ -1359,17 +1550,21 @@ class BenchWindow:
             dpg.set_value(f"{name}_i2c_state", i2c_state)
             i2c_color = (245, 180, 105) if warning and i2c_valid else (100, 220, 135) if i2c_valid else (170, 180, 195)
             dpg.configure_item(f"{name}_i2c_state", color=i2c_color)
+            # No modo analógico, a leitura I2C só interessa quando destoa: sem
+            # aviso e com valor válido ela repete a mesma informação do estado.
+            show_i2c = (sample is not None and (sample.read_mode == "I2C"
+                                                or not i2c_valid or bool(warning)))
+            dpg.configure_item(f"{name}_i2c_state", show=show_i2c)
             if sample is None:
-                age_text, age_color = "Idade da amostra: —", (170, 180, 195)
+                age_text, stale = "", False
             else:
                 age_ms = getattr(sample, f"{name}_age_ms")
                 limit_ms = (self.active_settings.sample_timeout_us / 1000
                             if self.active_settings is not None else 30)
                 stale = age_ms > limit_ms
-                age_text = f"Idade da amostra: {age_ms:.1f} ms" + (" · antiga" if stale else "")
-                age_color = (245, 180, 105) if stale else (170, 180, 195)
+                age_text = f"idade {age_ms:.1f} ms" if stale else ""
             dpg.set_value(f"{name}_age", age_text)
-            dpg.configure_item(f"{name}_age", color=age_color)
+            dpg.configure_item(f"{name}_age", show=stale)
 
     def change_follow(self, sender=None, app_data=None):
         if not dpg.get_value("follow"):
@@ -1642,13 +1837,7 @@ class BenchWindow:
             nonlinear = any(getattr(settings, f"{name}_adc_correction_mv"))
             dpg.set_value(f"{name}_adc_correction_status",
                           "ADC: correção por 32 faixas." if nonlinear else "ADC: conversão linear.")
-        if settings.filter_type == 2:
-            dpg.configure_item("setting_filter_order", min_value=1, max_value=64)
-        else:
-            fir = settings.filter_type == 1
-            dpg.configure_item("setting_filter_order", min_value=2 if fir else 1,
-                               max_value=64 if fir else 10)
-        self.update_filter_hint()
+        self.configure_filter_fields(order=form["filter_order"])
 
     def read_settings_form(self):
         form = {name: dpg.get_value(f"setting_{name}") for name in self.setting_fields()}
@@ -1973,7 +2162,6 @@ class BenchWindow:
         for index, tag in enumerate(("motion_torque", "motion_speed", "motion_position"), 1):
             dpg.configure_item(tag, show=index == mode)
         dpg.configure_item("motion_direction", show=mode == 2)
-        dpg.configure_item("motor_dial_target_legend", show=mode == 3)
         self.update_motor_dial()
         self.configure_settings_buttons()
 
@@ -2380,7 +2568,6 @@ class BenchWindow:
             self.write_settings_form(settings)
         self.update_motor_parameters_hint()
         mode = "analógica" if settings.read_mode == "ANALOG" else "I2C"
-        enabled = "ativa" if settings.telemetry_enabled else "desativada"
         filter_label = {0: "IIR", 1: "FIR", 2: "sem filtro"}.get(settings.filter_type, "?")
         active_filter = (
             ("sem filtro analógico (bypass)" if settings.filter_type == 2 else
@@ -2389,13 +2576,11 @@ class BenchWindow:
             if settings.read_mode == "ANALOG"
             else "sem filtro"
         )
-        dpg.set_value("active_mode", f"Leitura: {mode} · {active_filter}")
+        # Uma linha só com o que a placa executa: modo, filtro, fonte e períodos.
         dpg.set_value(
-            "settings_status",
-            f"Na placa: fonte {settings.motor_supply_mv / 1000:g} V · "
-            f"motor {settings.motor_period_us / 1000:g} ms · "
-            f"haste {settings.pendulum_period_us / 1000:g} ms · "
-            f"transmissão {enabled}, {settings.telemetry_period_ms} ms",
+            "active_mode",
+            f"Leitura: {mode} · {active_filter} · {settings.motor_supply_mv / 1000:g} V · "
+            f"{settings.motor_period_us / 1000:g}/{settings.pendulum_period_us / 1000:g} ms",
         )
         if not settings.telemetry_enabled:
             dpg.set_value(
@@ -2558,6 +2743,7 @@ class BenchWindow:
 
     def update(self):
         self.resize_layout()
+        self.scroll_to_search_hit()
         self.drain_agent_requests()
         now_s = time.monotonic()
         previous = self.presented_state

@@ -21,6 +21,7 @@ from pendulum_bench.settings import (
     BenchSettings,
     SETTING_LIMITS,
     SettingsReply,
+    minimum_fir_order,
     settings_command,
     settings_from_values,
     validate_settings,
@@ -218,7 +219,7 @@ class GuiTests(unittest.TestCase):
                     "setting_current_kp_milli", "setting_torque_constant_unm_a",
                     "enable_control", "control_status", "setting_lqr_angle_gain_micro",
                     "setting_command_timeout_ms", "mode", "setting_motor_period_us",
-                    "pendulum_calibrate", "motion_start", "settings_status"):
+                    "pendulum_calibrate", "motion_start", "setting_search"):
             self.assertEqual(owning_tab(tag), "config_tab", tag)
         fields = DRIVER_SETTINGS + LQR_SETTINGS
         self.assertEqual(len(fields), len(set(fields)))
@@ -245,13 +246,15 @@ class GuiTests(unittest.TestCase):
         self.assertTrue(dpg.is_item_visible("board_toolbar"))
         self.assertFalse(dpg.get_item_configuration("reconnect")["enabled"])
 
-    def test_plot_legends_axes_and_nested_headers_are_configured(self):
+    def test_plot_axes_curve_toggles_and_nested_headers_are_configured(self):
         for name, label in (("pendulum", "Ângulo (rad)"), ("motor", "Velocidade (rad/s)")):
             self.assertEqual(dpg.get_item_configuration(f"{name}_y")["label"], label)
-            legend = dpg.get_item_configuration(f"{name}_legend")
-            self.assertTrue(legend["outside"], name)
-            self.assertEqual(legend["location"], dpg.mvPlot_Location_North, name)
-            self.assertTrue(legend["horizontal"], name)
+            # A legenda dentro do gráfico foi substituída pela faixa de curvas:
+            # a série colorida do seletor é a única indicação de cor.
+            self.assertFalse(dpg.does_item_exist(f"{name}_legend"), name)
+            for suffix in ("raw_curve", "curve", "i2c_curve"):
+                self.assertEqual(dpg.get_item_parent(f"{name}_show_{suffix}"), f"{name}_curves")
+            self.assertTrue(dpg.get_value(f"{name}_show_curve"))
         self.assertFalse(dpg.does_item_exist("help_button"))
         nested = ("filter_panel", "rate_filter_panel", "settings_panel",
                   "manual_gains_panel", "motor_diagnostics_panel",
@@ -1434,7 +1437,9 @@ class GuiTests(unittest.TestCase):
         self.receive(replace(self.first, sequence=2, time_us=30000, pendulum_time_us=29000, pendulum_angle_rad=1.5))
         self.assertEqual(len(self.bench.history), 2)
         self.assertEqual(dpg.get_value("pendulum_reading"), "1.500 rad")
-        self.assertEqual(dpg.get_value("active_mode"), "Leitura: analógica · IIR ordem 1 · motor 20 Hz · haste 10 Hz")
+        self.assertEqual(dpg.get_value("active_mode"),
+                         "Leitura: analógica · IIR ordem 1 · motor 20 Hz · haste 10 Hz "
+                         "· 12 V · 5/10 ms")
         self.assertAlmostEqual(dpg.get_value("setting_motor_period_us"), 7.5)
         self.bench.apply_settings()
         wanted = replace(BenchSettings(), read_mode="I2C", motor_period_us=7500)
@@ -1451,33 +1456,41 @@ class GuiTests(unittest.TestCase):
         dpg.set_value("bench_tabs", dpg.get_alias_id("monitor_tab"))
         self.draw()
         self.assertEqual(dpg.get_value("pendulum_curve")[1], [2.5])
-        self.assertEqual(dpg.get_value("active_mode"), "Leitura: I2C · sem filtro")
+        self.assertIn("Leitura: I2C · sem filtro", dpg.get_value("active_mode"))
 
-    def test_filter_selection_is_confirmed_saved_and_reports_fir_delay(self):
+    def test_filter_selection_confirms_automatic_fir_order_and_delay(self):
         dpg.set_value("setting_filter_type", "FIR · Hamming")
         self.bench.change_filter_type()
-        self.assertEqual(dpg.get_value("setting_filter_order"), 16)
-        self.assertIn("motor 40 ms", dpg.get_value("filter_hint"))
-        self.assertIn("haste 80 ms", dpg.get_value("filter_hint"))
+        # Com FIR a ordem é derivada dos cortes e dos intervalos; o campo fica
+        # só de leitura e a dica informa coeficientes e atraso.
+        order = dpg.get_value("setting_filter_order")
+        self.assertFalse(dpg.get_item_configuration("setting_filter_order")["enabled"])
+        self.assertEqual(order, max(minimum_fir_order(20 * 5000 / 1e6),
+                                    minimum_fir_order(10 * 10000 / 1e6)))
+        self.assertIn(f"ordem {order} ({order + 1} coeficientes)",
+                      dpg.get_value("filter_hint"))
+        self.assertIn(f"motor {order * 5 / 2:g} ms", dpg.get_value("filter_hint"))
+        self.assertIn(f"haste {order * 10 / 2:g} ms", dpg.get_value("filter_hint"))
+        # Uma ordem menor que a mínima é recusada pela validação do firmware.
         dpg.set_value("setting_filter_order", 4)
         self.bench.update_filter_hint()
         self.assertIn("não atinge", dpg.get_value("filter_validation"))
         self.bench.apply_settings()
         self.assertTrue(self.commands_empty())
-        dpg.set_value("setting_filter_order", 16)
+        dpg.set_value("setting_filter_order", order)
         self.bench.apply_settings()
-        wanted = replace(BenchSettings(), filter_type=1, filter_order=16)
+        wanted = replace(BenchSettings(), filter_type=1, filter_order=order)
         self.assertEqual(self.next_command(), settings_command(2, "SET", wanted))
         self.assertIn("IIR ordem 1", dpg.get_value("active_mode"))
         self.inject(("reply", SettingsReply("SET", 2, "OK", wanted)))
         self.draw()
-        self.assertIn("FIR ordem 16", dpg.get_value("active_mode"))
-        self.assertEqual(dpg.get_value("setting_filter_order"), 16)
+        self.assertIn(f"FIR ordem {order}", dpg.get_value("active_mode"))
+        self.assertEqual(dpg.get_value("setting_filter_order"), order)
         self.bench.save_settings()
         self.assertEqual(self.next_command(), settings_command(3, "SAVE"))
         self.inject(("reply", SettingsReply("SAVE", 3, "OK", wanted)))
         self.draw()
-        self.assertEqual(self.bench.active_settings.filter_order, 16)
+        self.assertEqual(self.bench.active_settings.filter_order, order)
 
     def test_no_filter_option_is_accepted_and_reported(self):
         dpg.set_value("setting_filter_type", "Sem filtro")
@@ -1496,28 +1509,33 @@ class GuiTests(unittest.TestCase):
             validate_settings(replace(BenchSettings(), filter_type=3))
 
     def test_filter_order_widget_limits_follow_filter_type(self):
-        # IIR até a 10ª ordem; FIR continua de 2 a 64.
+        # IIR do 1º ao 3º grau; FIR sem ordem livre, com o mínimo que atinge os
+        # cortes.
         config = dpg.get_item_configuration("setting_filter_order")
-        self.assertEqual((config["min_value"], config["max_value"]), (1, 10))
-        self.assertIn("IIR: ordens 1 a 10", dpg.get_value("filter_hint"))
+        self.assertEqual((config["min_value"], config["max_value"]), (1, 3))
+        self.assertTrue(config["enabled"])
+        self.assertIn("1ª a 3ª ordem", dpg.get_value("filter_hint"))
         dpg.set_value("setting_filter_type", "FIR · Hamming")
         self.bench.change_filter_type()
         config = dpg.get_item_configuration("setting_filter_order")
         self.assertEqual((config["min_value"], config["max_value"]), (2, 64))
+        self.assertFalse(config["enabled"])
+        self.assertGreaterEqual(dpg.get_value("setting_filter_order"), 2)
         dpg.set_value("setting_filter_type", "IIR · Butterworth")
         self.bench.change_filter_type()
         config = dpg.get_item_configuration("setting_filter_order")
-        self.assertEqual((config["min_value"], config["max_value"]), (1, 10))
+        self.assertEqual((config["min_value"], config["max_value"]), (1, 3))
         self.assertEqual(dpg.get_value("setting_filter_order"), 1)
 
-    def test_iir_order_ten_is_confirmed_and_reported_in_active_mode(self):
-        dpg.set_value("setting_filter_order", 10)
-        self.bench.update_filter_hint()
-        self.assertIn("válido", dpg.get_value("filter_validation"))
-        wanted = replace(BenchSettings(), filter_order=10)
+    def test_legacy_iir_order_from_the_board_is_shown_without_clamping(self):
+        # Uma placa com ordem antiga (acima de 3) continua sendo mostrada como
+        # está: o formulário não pode mentir sobre o que a placa executa.
+        legacy = replace(BenchSettings(), filter_order=10)
+        self.bench.write_settings_form(legacy)
+        self.assertEqual(dpg.get_value("setting_filter_order"), 10)
         self.bench.apply_settings()
+        wanted = replace(BenchSettings(), filter_order=10)
         self.assertEqual(self.next_command(), settings_command(2, "SET", wanted))
-        self.assertIn("IIR ordem 1", dpg.get_value("active_mode"))
         self.inject(("reply", SettingsReply("SET", 2, "OK", wanted)))
         self.draw()
         self.assertIn("IIR ordem 10", dpg.get_value("active_mode"))
@@ -1583,12 +1601,12 @@ class GuiTests(unittest.TestCase):
         wanted = replace(BenchSettings(), motor_supply_mv=24000)
         self.assertEqual(self.next_command(), settings_command(2, "SET", wanted))
         self.assertEqual(self.bench.active_settings.motor_supply_mv, 12000)
-        self.assertIn("fonte 12 V", dpg.get_value("settings_status"))
+        self.assertIn("12 V", dpg.get_value("active_mode"))
         reply = parse_settings_reply(f"A,6,SET,2,OK,{settings_values(wanted)}")
         self.inject(("reply", reply))
         self.draw()
         self.assertEqual(self.bench.active_settings.motor_supply_mv, 24000)
-        self.assertIn("fonte 24 V", dpg.get_value("settings_status"))
+        self.assertIn("24 V", dpg.get_value("active_mode"))
         self.bench.save_settings()
         self.assertEqual(self.next_command(), settings_command(3, "SAVE"))
         self.inject(("reply", SettingsReply("SAVE", 3, "OK", wanted)))
@@ -1852,8 +1870,8 @@ class GuiTests(unittest.TestCase):
     def test_twin_status_text_does_not_shift_layout(self):
         dpg.set_value("bench_tabs", "monitor_tab")
         self.draw()
-        boxes = ("twin_status_box", "twin_model_box", "sensor_summary")
-        watched = ("twin_model_status", "pause", "pendulum_plot", "monitor_notice")
+        boxes = ("twin_status_box", "sensor_summary")
+        watched = ("twin_notice", "pause", "pendulum_plot", "monitor_notice")
         heights = {tag: dpg.get_item_rect_size(tag)[1] for tag in boxes}
         positions = {tag: dpg.get_item_rect_min(tag)[1] for tag in watched}
         self.assertTrue(all(height > 0 for height in heights.values()), heights)
@@ -1955,7 +1973,7 @@ class GuiTests(unittest.TestCase):
                           "Leitura com aviso · campo magnético fora da faixa")
             dpg.set_value(f"{name}_i2c_state",
                           "I2C: 1.234 rad · aviso: campo magnético fora da faixa")
-            dpg.set_value(f"{name}_age", "Idade da amostra: 1234.5 ms · antiga")
+            dpg.set_value(f"{name}_age", "idade 1234.5 ms")
         self.draw()
         self.assertEqual(dpg.get_x_scroll_max("monitor_twin_column"), 0)
         self.assertEqual(dpg.get_x_scroll_max("monitor_content"), 0)
@@ -2164,12 +2182,14 @@ class GuiTests(unittest.TestCase):
             self.assertEqual(dpg.get_value(tag), [[], []], tag)
         self.bench.toggle_pause()
 
-    def test_sample_age_is_visible_and_marks_stale_reading(self):
-        self.assertIn("Idade da amostra", dpg.get_value("pendulum_age"))
+    def test_sample_age_appears_only_when_the_reading_is_stale(self):
+        # Com a amostra atual, a idade não ocupa a tela; ela aparece com o atraso.
+        self.assertEqual(dpg.get_value("pendulum_age"), "")
+        self.assertFalse(dpg.get_item_configuration("pendulum_age")["show"])
         self.receive(replace(self.first, sequence=2, time_us=100000,
                              pendulum_time_us=60000, motor_time_us=61000))
         self.assertIn("40.0 ms", dpg.get_value("pendulum_age"))
-        self.assertIn("antiga", dpg.get_value("pendulum_age"))
+        self.assertTrue(dpg.get_item_configuration("pendulum_age")["show"])
 
     def test_reconnect_after_link_error_restarts_the_session(self):
         loop = serial.serial_for_url("loop://", timeout=0.02)
