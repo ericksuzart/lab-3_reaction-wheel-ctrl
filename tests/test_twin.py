@@ -656,9 +656,7 @@ class TwinViewTests(unittest.TestCase):
         self.assertIn("não identificados", view.stops_text)
         lines = [line.rstrip() for line in view.status_text.splitlines()]
         self.assertEqual([line.split(":")[0] for line in lines], [
-            "θ", "ω_h", "ω_roda rel", "ω_roda abs", "τ_cmd", "τ_i", "Iq",
-            "sentido", "qualidade", "τ_entregue", "rotação", "referência",
-            "marcador",
+            "θ", "ω_h", "ω_roda rel", "ω_roda abs", "τ_cmd", "Iq",
         ])
         values = {label: value.strip() for label, value in
                   (line.split(": ", 1) for line in lines)}
@@ -667,16 +665,10 @@ class TwinViewTests(unittest.TestCase):
         self.assertEqual(values["ω_roda rel"], "-0002.000 rad/s")
         self.assertEqual(values["ω_roda abs"], "-0001.700 rad/s")
         self.assertEqual(values["τ_cmd"], "+0010.000 mN·m")
-        self.assertEqual(values["τ_i"], "+0012.000 mN·m")
         self.assertEqual(values["Iq"], "+0000.100 A")
-        self.assertEqual(values["sentido"], "+1")
-        self.assertEqual(values["qualidade"], "válida")
-        self.assertEqual(values["τ_entregue"], "— mN·m")
-        self.assertEqual(values["rotação"], "horária")
-        self.assertEqual(values["referência"], "—")
-        self.assertEqual(values["marcador"], "relativo + haste")
         # Origem, prosa e nota não entram no bloco de status.
-        for token in ("fonte", "Nota:", "desconhecido", "vista espelhada"):
+        for token in ("fonte", "Nota:", "desconhecido", "vista espelhada", "sentido",
+                      "marcador", "qualidade"):
             with self.subTest(token=token):
                 self.assertNotIn(token, view.status_text)
         dpg.delete_item(parent)
@@ -694,7 +686,6 @@ class TwinViewTests(unittest.TestCase):
         self.assertIn("2.86", view.reference_text)
         self.assertIsNotNone(view.reference_endpoint)
         self.assertNotAlmostEqual(view.reference_endpoint[0], view.width / 2)
-        self.assertIn("referência: +0002.86°", view.status_text)
         self.assertEqual(view.note_text, "referência adaptativa de teste")
         self.assertNotIn("Nota:", view.status_text)
         self.assertIn("Batentes", view.stops_text)
@@ -724,12 +715,13 @@ class TwinViewTests(unittest.TestCase):
         view.update(moved, direction=1)
         self.assertAlmostEqual(view.marker_model_angle_rad, .7)
         self.assertAlmostEqual(view.marker_angle_rad, -.7)
-        # Sem modelo, usa direction=+1 só para desenhar a posição relativa.
+        # Sem modelo, usa direction=+1 só para desenhar a posição relativa; o
+        # sentido não é afirmado em texto.
         view.update(frame, direction=None)
         self.assertAlmostEqual(view.marker_model_angle_rad, .5)
         self.assertAlmostEqual(view.marker_angle_rad, -.5)
-        self.assertIn("sentido: +1 (assumido)", view.status_text)
-        self.assertIn("marcador: relativo (+1 assumido)", view.status_text)
+        self.assertNotIn("sentido", view.status_text)
+        self.assertNotIn("marcador", view.status_text)
         dpg.delete_item(parent)
 
 
@@ -772,15 +764,14 @@ class TwinViewTests(unittest.TestCase):
             wheel_speed_relative_rad_s=2)
         negative = replace(positive, wheel_speed_relative_rad_s=-2)
         still = replace(positive, wheel_speed_relative_rad_s=0)
+        # O sentido aparece só na seta do desenho, não em texto.
         view.update(positive, direction=1)
         self.assertEqual(view.rotation_screen_sign, -1)
-        self.assertIn("anti-horária", view.status_text)
         view.update(negative, direction=1)
         self.assertEqual(view.rotation_screen_sign, 1)
-        self.assertIn("horária", view.status_text)
         view.update(still, direction=1)
         self.assertIsNone(view.rotation_screen_sign)
-        self.assertIn("rotação: —", view.status_text)
+        self.assertNotIn("rotação", view.status_text)
         view.update(positive, direction=-1)
         self.assertEqual(view.rotation_screen_sign, 1)
         view.update(positive, direction=None)
@@ -805,7 +796,7 @@ class TwinViewTests(unittest.TestCase):
         first = view.status_text.splitlines()
         view.update(negative, now_s=2.0)
         second = view.status_text.splitlines()
-        self.assertEqual(len(first), 13)
+        self.assertEqual(len(first), 6)
         self.assertEqual(len(first), len(second))
         for before, after in zip(first, second):
             self.assertEqual(len(before), len(after), (before, after))
@@ -853,22 +844,8 @@ class TwinViewTests(unittest.TestCase):
         for line in view.status_text.splitlines():
             with self.subTest(line=line):
                 self.assertLessEqual(sizes[line][0], available, line)
-        # 13 grandezas: uma linha por parâmetro no bloco de status.
-        self.assertLessEqual(len(view.status_text.splitlines()), 13)
-        dpg.delete_item(parent)
-
-    def test_view_shows_delivered_torque_when_simulated(self):
-        dpg = self.dpg
-        parent = dpg.add_window(label="twin-delivered")
-        view = TwinView(parent=parent, width=360, height=300)
-        view.build()
-        frame = FrameBuilder(make_plant()).build(
-            time_us=1000, pendulum_angle_rad=.1,
-            torque_command_nm=.02, torque_delivered_nm=.01,
-            sources=FrameSources(torque_command=SOURCE_SIMULATED,
-                                 torque_delivered=SOURCE_SIMULATED))
-        view.update(frame)
-        self.assertIn("τ_entregue: +0010.000 mN·m", view.status_text)
+        # Uma linha por parâmetro no bloco de status.
+        self.assertLessEqual(len(view.status_text.splitlines()), 6)
         dpg.delete_item(parent)
 
     def test_layout_keeps_drawing_inside_small_and_large_areas(self):

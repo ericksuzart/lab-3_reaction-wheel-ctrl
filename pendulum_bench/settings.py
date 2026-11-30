@@ -137,6 +137,19 @@ def fir_cutoff_is_reachable(order, normalized_cutoff):
     return gains[0] <= target + 1e-10 and gains[1] >= target - 1e-10
 
 
+def minimum_fir_order(normalized_cutoff):
+    """Menor ordem FIR Hamming que atinge a meia potência no corte pedido.
+
+    A mesma ordem vale para os dois encoders, então o chamador usa o maior dos
+    dois mínimos. Devolve 64 quando nem a ordem máxima alcança o corte; a
+    validação recusa a configuração e explica o motivo.
+    """
+    for order in range(2, 65):
+        if fir_cutoff_is_reachable(order, normalized_cutoff):
+            return order
+    return 64
+
+
 def validate_settings(settings):
     if settings.read_mode not in ("ANALOG", "I2C"):
         raise ValueError("Modo de leitura inválido")

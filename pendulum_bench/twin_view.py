@@ -13,7 +13,8 @@ para coincidir com a montagem física da bancada — θ positivo desenha a haste
 para a esquerda. Os valores exibidos continuam na convenção do firmware. A roda
 mostra um ponteiro relativo e uma seta de rotação derivada de ω_roda relativa;
 sem modelo identificado usa-se direction = +1 apenas para desenhar a posição
-relativa, com o sentido absoluto declarado desconhecido.
+relativa. O sentido absoluto não é afirmado em texto: o ponteiro e a seta
+mostram só a posição relativa e o sinal de ω_roda relativa.
 
 A geometria não assume que a haste fica no curso de ±90° dos batentes: o
 drawlist é dimensionado para qualquer ângulo medido, de modo que a roda e as
@@ -23,20 +24,17 @@ zero da haste; o desenho continua fiel ao ângulo medido.
 
 O texto de status usa uma linha fixa por grandeza no formato
 "PARÂMETRO: VALOR", sem notas de origem nem prosa; valor ausente aparece como
-"—". Os números mantêm largura e precisão fixas, o texto é reescrito no máximo
-a cada status_interval_s (4 Hz) e o desenho continua a cada chamada (~30 Hz).
-Linhas curtas evitam reflow no wrap.
+"—". Só as grandezas do ensaio entram no bloco: ângulo, velocidade da haste,
+velocidade relativa e absoluta da roda, torque comandado e Iq. Os números
+mantêm largura e precisão fixas, o texto é reescrito no máximo a cada
+status_interval_s (4 Hz) e o desenho continua a cada chamada (~30 Hz).
 """
 
 import math
 
 import dearpygui.dearpygui as dpg
 
-from .twin import QUALITY_LABELS, TwinFrame
-
-
-def _quality_label(quality):
-    return QUALITY_LABELS.get(quality, quality)
+from .twin import TwinFrame
 
 
 def _fixed(value, width=9, places=3, scale=1.0):
@@ -296,42 +294,18 @@ class TwinView:
         dpg.draw_text((8, self.height - 18), self.limit_text,
                       color=limit_color, size=12, parent=self.drawlist)
 
-        if direction is None:
-            sense_text = ("+1 (assumido)"
-                          if self.marker_endpoint is not None else "—")
-        else:
-            sense_text = f"{direction:+d}"
-        if self.marker_endpoint is None:
-            marker_text = "—"
-        elif direction is None:
-            marker_text = "relativo (+1 assumido)"
-        else:
-            marker_text = "relativo + haste"
-        if self.rotation_screen_sign is None:
-            rotation_sense = "—"
-        elif self.rotation_screen_sign > 0:
-            rotation_sense = "horária"
-        else:
-            rotation_sense = "anti-horária"
-        reference_value = ("—" if reference is None else
-                           f"{_fixed(math.degrees(reference), 8, 2)}°")
-        # Uma linha fixa por grandeza no formato "PARÂMETRO: VALOR", sem notas de
-        # origem nem prosa. Números e rótulos de estado têm largura fixa: o
-        # comprimento das linhas não muda de uma amostra para outra.
+        # Uma linha fixa por grandeza no formato "PARÂMETRO: VALOR". Ficam só as
+        # grandezas do ensaio; sentido, qualidade, referência e procedência do
+        # marcador aparecem no próprio desenho, sem repetir texto no painel.
+        # Números têm largura fixa: o comprimento das linhas não muda de uma
+        # amostra para outra.
         lines = [
             f"θ: {_fixed(math.degrees(angle), 8, 2)}°",
             f"ω_h: {_fixed(frame.pendulum_speed_rad_s)} rad/s",
             f"ω_roda rel: {_fixed(frame.wheel_speed_relative_rad_s)} rad/s",
             f"ω_roda abs: {_fixed(frame.wheel_speed_absolute_rad_s)} rad/s",
             f"τ_cmd: {_fixed(frame.torque_command_nm, scale=1000)} mN·m",
-            f"τ_i: {_fixed(frame.torque_current_nm, scale=1000)} mN·m",
             f"Iq: {_fixed(frame.current_q_a)} A",
-            f"sentido: {sense_text:<13}",
-            f"qualidade: {_quality_label(frame.quality):<9}",
-            f"τ_entregue: {_fixed(frame.torque_delivered_nm, scale=1000)} mN·m",
-            f"rotação: {rotation_sense:<12}",
-            f"referência: {reference_value}",
-            f"marcador: {marker_text}",
         ]
         self.note_text = frame.note
         status_text = "\n".join(lines)
