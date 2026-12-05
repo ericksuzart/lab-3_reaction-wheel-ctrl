@@ -1,207 +1,113 @@
 @startuml
-title Arquitetura de software do pêndulo
-top to bottom direction
+title Pêndulo por volante de inércia\nArquitetura do sistema
 allowmixing
-skinparam backgroundColor white
+hide circle
 skinparam defaultFontName DejaVu Sans
-skinparam defaultFontSize 14
+skinparam defaultFontSize 16
+skinparam defaultFontColor #183244
+skinparam titleFontSize 24
 skinparam shadowing false
-skinparam ArrowColor #334155
+skinparam backgroundColor white
+skinparam packageStyle frame
+skinparam packageFontSize 20
+skinparam packageBorderColor #718898
 skinparam classAttributeIconSize 0
-skinparam classBackgroundColor #DCFCE7
-skinparam classBorderColor #2563EB
-skinparam rectangleBackgroundColor #DCFCE7
+skinparam classFontStyle bold
+skinparam classBackgroundColor white
+skinparam classBorderColor #647F90
+skinparam rectangleBorderColor #647F90
+skinparam arrowColor #375366
+skinparam arrowFontSize 15
+skinparam nodesep 20
+skinparam ranksep 26
 
-class AS5600_driver {
-  - filter: LowPassFilter
-  - ensure_configuration(sample): esp_err_t
-  + init(config, adc_handle, settings, is_motor): esp_err_t
-  + prepare_settings(settings): esp_err_t
-  + commit_settings(settings)
-  + cancel_settings()
-  + read_angle(): AngleSample
-}
-class LowPassFilter {
-  + configure(type, order, cutoff_hz, period_us): bool
-  + reset()
-  + process(value): double
-}
-class Controller {
-  - settings: BenchSettings
-  - state: ControlState
-  + apply_settings(settings)
-  + update(samples, now_us)
-  + enable(): bool
-  + disable()
-  + trip(fault)
-  - estimate_speed(sample, previous, ready, speed, period, cutoff): bool
-  - update_balance(now_us, requested_nm, limit_nm)
-  + restore_balance(calibration): bool
-  + get_balance_calibration(): BalanceCalibration
-  ' Corte de velocidade independente do filtro angular.
-}
-class MotorDriver {
-  - identification: MotorIdentification
-  - alignment: MotorAlignment
-  + init(settings): esp_err_t
-  + apply_settings(settings)
-  + restore_alignment(stored): bool
-  + get_alignment(): MotorAlignment
-  + calibrate(sample, now_us): bool
-  + measure_rl(sample, now_us): bool
-  + measure_kv(sample, now_us): bool
-  + test_drive(sample, now_us): bool
-  + spin(sample, now_us): bool
-  + arm(): bool
-  + enable(): bool
-  + disable()
-  + set_torque(torque_nm)
-  + command_motion(command, sample, now_us): bool
-  - update_motion(sample)
-  + update(sample, now_us): esp_err_t
-  + get_diagnostic(): MotorDiagnostic
-  + get_drive_diagnostic(): MotorDriveDiagnostic
-  - read_currents(phase_a, phase_b, offsets_only, sample_times_us): esp_err_t
-  - update_inductance(voltage, electrical, now_us): esp_err_t
-  - set_voltage(voltage_d, voltage_q, angle): esp_err_t
-  - enable_bridge(): esp_err_t
-}
-class SerialCommandParser {
-  + feed(byte, command): bool
-}
-class NVSManager {
-  + init(): esp_err_t
-  + load_blob(key, data, length): esp_err_t
-  + save_blob(key, data, length): esp_err_t
-}
-rectangle "acquisition_task\nCPU0 | prioridade 10\nTimer no próximo prazo; grade por encoder.\nADC2/I2C, filtros e ajustes." as acquisition
-rectangle "control_task\nCPU1 | prioridade 10\nFOC a cada 500 us; LQR configurável.\nTorque/velocidade/posição com novas amostras.\nIdentificação, limites e parada." as control
-rectangle "bench_link_task\nCPU0 | prioridade 2\nUART, comandos, heartbeat,\ntelemetria, ADC/offsets, pulsos R/L, reset/memória\ne SAVE desarmado." as link
-AS5600_driver *-- LowPassFilter
-acquisition ..> AS5600_driver : duas instâncias
-acquisition --> control : latest_samples\napós cada encoder, sem espera
-control ..> Controller : estima estado e torque
-control ..> MotorDriver : comuta e mede corrente
-control --> acquisition : settings_commands
-acquisition --> control : acquisition_replies\napós novas amostras
-link --> control : control_commands\ne pedido de parada
-control --> link : settings_replies\ne control_frames
-acquisition --> link : telemetry_frames
-link ..> SerialCommandParser
-link --> NVSManager : SAVE após parada
-
-package "pendulum_bench (PC)" {
-  class BenchWindow {
-    + build()
-    + update()
-    + send_request(action, settings, motor)
-    + apply_settings()
-    + save_settings()
+package "ESP32 - Aquisição e controle" as firmware #F0F6FA {
+  rectangle "acquisition_task\nCPU 0 - prioridade 10\nUm timestamp por encoder" as acq #D6E9F5
+  rectangle "control_task\nCPU 1 - prioridade 10\nFOC a 100 ou 500 µs\nLQR configurável" as ctrl #D6E9F5
+  class AS5600_driver {
+    Motor e haste - ADC2 e I2C
   }
-  class BenchSession {
-    + start()
-    + close()
-    + poll(): BenchState
-    + choose_port(device)
-    + send_request(action, settings, motor)
-    + start_lqr_calibration()
-    + cancel_lqr_calibration()
-  }
-  class BenchState <<dataclass imutável>> {
-    + active_settings
-    + saved_settings
-    + pending_request
-    + request_outcome
-    + samples: tuple[SampleRecord]
-  }
-  class SampleRecord <<dataclass imutável>> {
-    + sample: TelemetrySample
-    + settings_generation
-    + active_settings
-    + control_status
-    + balance_status
+  class LowPassFilter {
+    Filtragem angular
   }
   class EncoderCalibration {
-    + add(sample)
-    + calculate()
+    Coleta e aplica a calibração
   }
-  class LqrCalibration {
-    + update(event, now_s)
-    + cancel(reason, now_s, requested)
+  class LqrController {
+    Estima o estado e calcula torque
   }
-  class TwinPanel {
-    + build()
-    + feed(record, now_s)
-    + update(now_s, state)
+  class MotorController {
+    FOC, modos e proteções
   }
-  class TwinLive {
-    + feed(event): TwinFrame
+  class MotorCalibration {
+    Alinhamento e identificação
   }
-  class TwinReplay {
-    + play()
-    + pause()
-    + step(): TwinFrame
-    + advance(elapsed_s): TwinFrame
-    + seek_elapsed(elapsed_us): TwinFrame
+  class MotorDriver {
+    PWM, correntes e ponte
   }
-  class TwinView {
-    + build()
-    + update(frame)
-  }
-  class FrameSources <<dataclass imutável>> {
-    + angle
-    + speed
-    + torque_command
-    + torque_current
-    + torque_delivered
-    + current
-  }
-  class Recording <<dataclass imutável>> {
-    + events: tuple[RecordingEvent]
-    + telemetry
-    + controls
-    + balances
-    + settings
-  }
-  class PlantModel {
-    + from_mapping(mapping): PlantModel
-    + accelerations(angle_rad, rate_rad_s, wheel_speed_rad_s, torque_nm)
-    + matrix_a
-    + matrix_b
-  }
-  class ActuatorModel {
-    + from_settings(settings): ActuatorModel
-    + torque_from_current(current_a)
-    + limit_torque(torque_nm, wheel_speed_relative_rad_s)
-  }
-  rectangle "Thread de BenchSession\nBusca compartilhada (discovery.py), serial,\nCSV, comandos e heartbeat.\nCalibração e parada independem do desenho." as serial_worker
-  rectangle "Worker do gêmeo\nLeitura de registros e simulação.\nSem acesso à serial." as twin_worker
-  BenchWindow *-- BenchSession
-  BenchWindow *-- EncoderCalibration
-  BenchWindow *-- TwinPanel
-  BenchSession --> BenchState : poll()
-  BenchState *-- SampleRecord
-  BenchSession ..> serial_worker : _run()
-  serial_worker ..> LqrCalibration
-  TwinPanel --> SampleRecord : contexto causal por amostra
-  TwinPanel *-- TwinLive
-  TwinPanel *-- TwinReplay
-  TwinPanel *-- TwinView
-  TwinPanel ..> Recording : load_recording()
-  TwinReplay --> Recording : eventos por time_us
-  TwinLive ..> FrameSources
-  TwinReplay ..> FrameSources
-  TwinPanel ..> twin_worker
-  TwinLive --> PlantModel
-  TwinReplay --> PlantModel
-  twin_worker ..> PlantModel
-  twin_worker ..> ActuatorModel
-  note bottom of PlantModel
-    model.py é compartilhado pelo LQR e pelo gêmeo.
-    twin.py contém simulate() e compare_trajectories().
-    recording.py lê registros (CSV/JSON/JSON.GZ) por time_us;\nnão envia comandos.
-  end note
+  acq -right-> ctrl : últimas amostras
+  acq ..> AS5600_driver
+  acq ..> EncoderCalibration
+  AS5600_driver *-- LowPassFilter
+  ctrl ..> LqrController
+  ctrl ..> MotorController
+  MotorController *-- MotorCalibration
+  MotorController *-- MotorDriver
+  MotorCalibration .right.> MotorDriver
+  rectangle "BURST - 2 kHz por 2 s\nPrazo absoluto de 500 µs\nSequência e timestamp\nFila para bench_link_task, sem espera" as burst #D6E9F5
+  LqrController -[hidden]down-> burst
+  ctrl --> burst
 }
-serial_worker <--> link : comandos, confirmações,\nângulos, estado, identificação\ne causa da falha
 
+package "ESP32 - Enlace serial" as enlace #F0F6FA {
+  rectangle "bench_link_task\nCPU 0 - prioridade 2\nUART e watchdog" as link #D6E9F5
+  class BenchLink {
+    UART, comandos, telemetria e NVS
+  }
+  class BenchLinkStore {
+    Gravação temporária
+  }
+  class SerialCommandParser {
+    Valida e monta comandos
+  }
+  class NVSManager {
+    Gravação persistente
+  }
+  link --> BenchLink : executa
+  BenchLink ..> SerialCommandParser
+  BenchLink ..> BenchLinkStore
+  BenchLinkStore ..> NVSManager
+}
+
+package "UART - 921600 baud - COBS + CRC16" as contrato #FFF7E8 {
+  rectangle "telemetry.bitproto\ngenerate_protocol.py no build\nBurstTelemetry e EncoderTelemetry" as schema #F9E6BC
+  rectangle "Codec C\nFirmware" as ccodec #FFFFFF
+  rectangle "Codec Python\nPacote da bancada" as pycodec #FFFFFF
+  ccodec <--right--> schema
+  schema <--right--> pycodec
+}
+
+package "PC - Operação" as bancada #EFF7F1 {
+  rectangle "BenchWindow\nControles e estado" as gui #D9EDDF
+  class BenchSession {
+    Decide pelo estado confirmado da placa
+    ARM arma o motor - ENABLE ativa o LQR
+    DISABLE tem prioridade
+    Pedido identificado ou motivo de recusa
+  }
+  rectangle "Thread serial da sessão\nPedidos, ACK, heartbeat e LqrCalibration" as worker #D9EDDF
+  rectangle "Estado da bancada\nBenchState e SampleRecord\nAjustes e estado por amostra" as state #FFFFFF
+  rectangle "Gêmeo digital\nTwinPanel - TwinLive - TwinReplay\nVisualização e reprodução de registros" as twin #FFFFFF
+  rectangle "Análise dos dados\nDetecta lacunas pela sequência e pelo tempo\nCalcula a FFT de um trecho contínuo" as fft #FFFFFF
+
+  gui --> BenchSession
+  BenchSession --> state
+  BenchSession --> worker
+  state --> twin
+  worker --> fft : captura BURST
+}
+
+firmware <--> enlace
+enlace <--> contrato
+contrato <--> bancada
 @enduml
