@@ -1,7 +1,6 @@
 {
     "C_Cpp.intelliSenseEngine": "disabled",
     "clangd.arguments": [
-        "--compile-commands-dir=${workspaceFolder}",
         "--clang-tidy",
         "--completion-style=detailed",
         "--header-insertion=never",

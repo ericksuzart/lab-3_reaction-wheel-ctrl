@@ -1,63 +1,54 @@
-# .clangd configuration for ESP-IDF project
+# Configuração do clangd para o firmware ESP-IDF (ESP32 / Xtensa) e testes nativos.
+
+# Firmware: a toolchain Xtensa fornece os headers do ESP-IDF/newlib/libstdc++,
+# enquanto o clangd 14 do container ignora o target "xtensa-esp-elf" e mantém o
+# target do host; definir __XTENSA__/__xtensa__/__XTENSA_EL__ seleciona o ramo
+# Xtensa nos headers do ESP-IDF.
+If:
+  PathExclude:
+    - tests/.*
 
 CompileFlags:
   Add:
     - "-DESP_PLATFORM"
     - "-DHAVE_CONFIG_H"
     - "-D_GNU_SOURCE"
-    - "-std=gnu++17"
+    - "-D__XTENSA__"
+    - "-D__xtensa__"
+    - "-D__XTENSA_EL__"
   Remove:
-    # All -Werror* patterns
+    # Flags de erro/aviso que não devem interromper a análise interativa
     - "-Werror*"
     - "-Wno-error*"
-    # All warning flags
-    - "-Wall"
-    - "-Wextra"
     - "-Wno-enum-conversion"
     - "-Wno-frame-address"
-    - "-Wno-sign-compare"
-    - "-Wno-unused-parameter"
     - "-Wno-old-style-declaration"
-    # ESP-IDF GCC-specific
+    # Flags específicas do GCC/Xtensa não suportadas pelo Clang
     - "-fno-jump-tables"
     - "-fno-shrink-wrap"
     - "-fno-tree-switch-conversion"
     - "-fstrict-volatile-bitfields"
     - "-mlongcalls"
-    # All macro-prefix-map patterns  
+    - "-mno-serialize*"
     - "-fmacro-prefix-map*"
-    # All data/function sections
+    - "-fno-builtin*"
+    - "-fuse-cxa-atexit"
+    # Geração de código / depuração / otimização irrelevantes para análise
     - "-fdata-sections"
     - "-ffunction-sections"
-    # Debug info
     - "-gdwarf*"
     - "-ggdb"
-    # Optimization  
     - "-O*"
-    # Color
     - "-fdiagnostics-color*"
-    # Builtin
-    - "-fno-builtin*"
-    # C++ specific
-    - "-fuse-cxa-atexit"
     - "-fno-exceptions"
     - "-fno-rtti"
-    # Misc
     - "-fsyntax-only"
-    - "-mno-serialize*"
-    - "-fno-builtin-bzero"
-    - "-fno-builtin-memcpy"
-    - "-fno-builtin-memset"
-    - "-fno-builtin-stpcpy"
-    - "-fno-builtin-strncpy"
-    # Standard
-    - "-std=gnu++2b"
+    # O clangd 14 analisa a libstdc++ 14.2 em C++17 (gnu++2b do GCC 14 usa
+    # builtins indisponíveis no Clang 14).
+    - "-std=gnu++2*"
 
 Diagnostics:
   UnusedIncludes: Strict
-  Suppress:
-    - pp_file_not_found
-    - bad_member_call
 
 InlayHints:
   Enabled: Yes
@@ -66,3 +57,62 @@ InlayHints:
 
 Hover:
   ShowAKA: Yes
+
+# Unidades C++ do firmware recebem -std=gnu++17 sem conflitar com arquivos .c
+# nem com o cabeçalho C gerado do protocolo.
+---
+If:
+  PathExclude:
+    - tests/.*
+    - .*\.c$
+    - src/telemetry/generated/.*
+CompileFlags:
+  Add:
+    - "-std=gnu++17"
+
+# Headers sem .cpp irmão em include/ não têm entrada própria no CDB; sem isto o
+# clangd herda um comando C (-x c-header -std=gnu17) e acusa std:: indefinido.
+---
+If:
+  PathMatch: include/.*
+CompileFlags:
+  Add:
+    - "-x"
+    - "c++-header"
+    - "-std=gnu++17"
+  Remove:
+    - "-x"
+    - "c-header"
+    - "-std=gnu17"
+
+# Testes nativos C++ compilam com g++ do host e fakes locais, sem ESP-IDF.
+# Com CompilationDatabase: None, caminhos relativos são resolvidos a partir do
+# diretório do arquivo aberto (tests/ ou tests/fakes/).
+---
+If:
+  PathMatch: tests/[^/]+\.cpp$
+CompileFlags:
+  CompilationDatabase: None
+  Add:
+    - "-std=c++17"
+    - "-Wall"
+    - "-Wextra"
+    - "-Ifakes"
+    - "-I../include"
+    - "-I../src"
+    - "-I.."
+---
+If:
+  PathMatch: tests/fakes/.*\.h$
+CompileFlags:
+  CompilationDatabase: None
+  Add:
+    - "-x"
+    - "c++-header"
+    - "-std=c++17"
+    - "-Wall"
+    - "-Wextra"
+    - "-I."
+    - "-I../../include"
+    - "-I../../src"
+    - "-I../.."

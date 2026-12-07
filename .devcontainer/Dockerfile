@@ -105,7 +105,7 @@ ENV DEVCONTAINER=true
 ENV SHELL=/bin/zsh
 ENV EDITOR=nano
 ENV VISUAL=nano
-ENV PATH=/home/${USERNAME}/.platformio/penv/bin:$PATH
+ENV PATH=/home/${USERNAME}/.platformio/penv/bin:/home/${USERNAME}/.platformio/packages/toolchain-xtensa-esp-elf/bin:$PATH
 
 WORKDIR ${WORKSPACE_FOLDER}
 

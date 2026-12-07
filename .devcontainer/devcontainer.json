@@ -3,7 +3,7 @@
   "remoteUser": "${localEnv:USER}",
   "updateRemoteUserUID": true,
   "remoteEnv": {
-    "PATH": "/home/${localEnv:USER}/.platformio/penv/bin:${containerEnv:PATH}"
+    "PATH": "/home/${localEnv:USER}/.platformio/penv/bin:/home/${localEnv:USER}/.platformio/packages/toolchain-xtensa-esp-elf/bin:${containerEnv:PATH}"
   },
   "build": {
     "dockerfile": "Dockerfile",
