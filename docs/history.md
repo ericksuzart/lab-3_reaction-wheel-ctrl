@@ -21,7 +21,7 @@ Datas sem ano estão no formato dd/mm/aaaa. Horas citadas são locais
 (UTC−3). Hashes de commit, valores medidos e links têm a fonte indicada no
 próprio texto; estimativas e hipóteses estão marcadas como tal.
 
-## 1. Estado atual (06/12/2026)
+## 1. Estado atual (07/12/2026)
 
 ### 1.1 Firmware
 
@@ -475,16 +475,8 @@ devolveu 357000 mdeg depois de uma reenergização.
    sintéticos); conferir a firmeza e a posição dos batentes, porque o curso medido
    caiu de 177,888° em 03/11 para 170,33° em 14/11. Medir o equilíbrio pela
    vertical (2.8) antes de atribuir o desvio ao zero.
-4. **Alterações não commitadas:** `AGENTS.md`, `README.md`,
-   `docs/history.md` (novo), `docs/architecture/README.md`, diagramas/SVGs,
-   os manuais antigos (removidos), `src/encoders/AS5600_driver.{h,cpp}`,
-   `src/main.cpp`, `src/encoders/acquisition_schedule.h` (novo),
-   `pendulum_bench/lqr_calibration.py`, `pendulum_bench/gui.py`,
-   `pendulum_bench/agent_bridge.py`, `pendulum_bench/agent.py`,
-   `pendulum_bench/lqr.py`, `pendulum_bench/twin_view.py`,
-   `pendulum_bench/__main__.py`, `scripts/benchmark_control.py`,
-   `scripts/bench_control_session.py` e os testes correspondentes em `tests/`.
-   Nada foi commitado; HEAD é `e78f8c9`.
+4. **Alterações pendentes:** nenhuma. O firmware, a bancada, a documentação e
+   a configuração do ambiente foram commitados em 07/12/2026 (ver §2.82).
 5. A calibração automática do LQR ainda exige dois posicionamentos manuais: a
    partida automática a partir do batente não está implementada (limite físico
    de torque, ver [Problemas](#3-problemas-enfrentados-e-soluções)).
@@ -5181,9 +5173,31 @@ antes da correção (§3.57).
 **Evidências.** O teste de controle com PWM, ADC e encoders simulados verifica
 captura com heartbeat recente, torque e ponte ativos depois do timeout,
 desarme por limite angular e timeout do `ENABLE` serial. O teste da bancada
-verifica o fechamento após `GET` sem enviar `DISABLE`. Build aprovado no
-Devcontainer. Gravação e teste físico de retirada do USB com alimentação
+verifica o fechamento após `GET` sem enviar `DISABLE`. `pio run -e esp32dev`
+aprovado no Devcontainer e `pio check` sem defeitos. O build sinalizou a
+divergência já registrada entre a flash da definição da placa (4 MB) e a do
+`sdkconfig` (2 MB). Gravação e teste físico de retirada do USB com alimentação
 externa contínua estão pendentes.
+
+### 2.82 07/12/2026 — commits do trabalho pendente
+
+**Motivação.** O firmware, a bancada, a documentação e a configuração do
+ambiente permaneciam na árvore de trabalho sem commit. Separar as frentes
+deixa o histórico legível e permite revisar ou reverter cada assunto sem
+misturar documentação e código.
+
+**O que mudou.** As alterações pendentes foram commitadas em seis frentes:
+`c6ea3c5` reestrutura o firmware e o protocolo da bancada; `871a42f` adiciona
+o tema e o ícone; `b41d091` refatora a bancada e o gêmeo digital; `2dd5588`
+atualiza o histórico e os diagramas; `433f33c` atualiza as instruções e o
+README; e `466ec55` atualiza o ambiente e as ferramentas. As imagens do modelo
+3D já estavam em `faca062`.
+
+**Evidências.** `git status --porcelain` ficou vazio depois do último commit.
+O código e os testes são os mesmos validados nas seções 2.78 a 2.81. No
+Devcontainer passaram `pio run -e esp32dev`, `pio check -e esp32dev`, Ruff,
+`validate_kconfig.py`, `pin_conflict_scan.py`,
+`render_architecture.py --check` e os 554 testes sob Xvfb.
 
 ## 3. Problemas enfrentados e soluções
 
