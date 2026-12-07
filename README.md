@@ -31,16 +31,16 @@ build da imagem pelo Dockerfile. Mudanças nas dependências, no Dockerfile ou n
 
 `pendulum_bench` detecta a placa pela serial e organiza a operação em três abas:
 
-- **1. Bancada:** condições atuais, gêmeo digital, controles e gráficos dos encoders. O gráfico da haste mostra o ângulo
-  centrado em zero; o do motor, a velocidade da roda. 
-- **2. Configuração e calibração:** seções de sensores e calibração (aquisição, filtros, encoders e calibração), motor e
-  operação, e equilíbrio LQR.
-- **3. Diagnóstico:** etapas de leitura, registradores, erros dos sensores, idade das amostras e descartes da
-  apresentação.
+- **Bancada** reúne o estado dos encoders, o gêmeo digital, o ângulo da haste
+  centrado em zero e a velocidade do motor.
+- **Configuração e calibração** reúne sensores, filtros, motor e equilíbrio LQR.
+- **Diagnóstico** mostra etapas de leitura, registradores, erros, idade das
+  amostras e descartes da apresentação.
 
 ## Arquitetura
 
-A [documentação](docs/architecture/README.md) descreve classes, tasks e filas.
+A seção [Firmware, tasks, filas e aquisição](docs/history.md#firmware-tasks-filas-e-aquisição)
+e o diagrama [firmware.svg](docs/architecture/rendered/firmware.svg) descrevem classes, tasks e filas.
 Edite [firmware.puml](docs/architecture/diagrams/firmware.puml) e, no Devcontainer:
 
 ```sh
