@@ -5217,6 +5217,23 @@ Devcontainer passaram `pio run -e esp32dev`, `pio check -e esp32dev`, Ruff,
 `validate_kconfig.py`, `pin_conflict_scan.py`,
 `render_architecture.py --check` e os 554 testes sob Xvfb.
 
+### 2.83 07/12/2026 — exceção para `3d/modelo_3D.mitcad` no `.gitignore`
+
+**Motivação.** Permitir versionar `3d/modelo_3D.mitcad` mantendo ignorados os
+demais arquivos e subdiretórios não rastreados em `3d/`.
+
+**O que mudou.** Em `.gitignore`, a regra `3d/` foi substituída por `3d/*`
+seguida da negação `!3d/modelo_3D.mitcad`, necessária para que o Git percorra
+o diretório `3d/` e aplique a exceção.
+
+**Problemas encontrados.** Nenhum.
+
+**Evidências.** `git check-ignore 3d/modelo_3D.mitcad` retornou código 1 (não
+ignorado), `git check-ignore -v 3d/modelo_3D.mitcad` apontou a regra de negação
+`.gitignore:27:!3d/modelo_3D.mitcad`, `git status -s` passou a listar
+`?? 3d/modelo_3D.mitcad` e os demais itens não rastreados em `3d/` permaneceram
+ignorados em `git status -s --ignored 3d/`. Nenhum código ou teste foi alterado.
+
 ## 3. Problemas enfrentados e soluções
 
 Cada problema traz sintoma, causa, correção, como evitar regressão e a

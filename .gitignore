@@ -23,6 +23,7 @@ compile_commands.json
 MKS-DUALFOC/
 src/telemetry/generated/
 out/
-3d/
+3d/*
+!3d/modelo_3D.mitcad
 
 measurements/
