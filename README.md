@@ -50,8 +50,14 @@ python3 scripts/render_architecture.py --format svg
 
 ## Modelos 3D
 
-O modelo original está em `3d/modelo_3D.FCStd`; a referência de impressão atual
-está em `3d/imprimir/peças.3mf`.
+O modelo original está em `3d`; a referência de impressão está em
+`3d/imprimir/peças.3mf`. As imagens abaixo mostram a montagem completa e a
+vista explodida, que separa a base, a coluna, o motor e o volante para
+conferir a ordem de montagem.
+
+![Modelo 3D montado](docs/modelo_3D.png)
+
+![Modelo 3D explodido](docs/modelo_3D_explodido.png)
 
 ## Licença
 
