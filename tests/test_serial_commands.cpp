@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -5,6 +6,7 @@
 #include <iterator>
 #include <vector>
 
+#include "telemetry/serial_commands.h"
 #include "telemetry/serial_protocol.h"
 
 static SerialPacket command_packet(uint8_t action, uint32_t request, const BenchSettings & settings)
@@ -17,8 +19,22 @@ static SerialPacket command_packet(uint8_t action, uint32_t request, const Bench
     std::copy(values.begin(), values.end(), message.settings.values);
     uint8_t bytes[BYTES_LENGTH_BENCH_SETTINGS_COMMAND]{};
     EncodeBenchSettingsCommand(&message, bytes);
-    return frame_message(MSG_COMMAND, bytes,
-                         action == 1 ? sizeof(bytes) : BYTES_LENGTH_BENCH_COMMAND);
+    return frame_message(
+      MSG_COMMAND, bytes, action == 1 ? sizeof(bytes) : BYTES_LENGTH_BENCH_COMMAND);
+}
+
+static SerialPacket calibration_packet(
+  uint8_t action, uint32_t request, uint8_t encoder, uint8_t mode, uint8_t calibration_action)
+{
+    EncoderCalibrationCommand message{};
+    message.command.action = action;
+    message.command.request_id = request;
+    message.encoder = encoder;
+    message.mode = mode;
+    message.action = calibration_action;
+    uint8_t bytes[BYTES_LENGTH_ENCODER_CALIBRATION_COMMAND]{};
+    EncodeEncoderCalibrationCommand(&message, bytes);
+    return frame_message(MSG_COMMAND, bytes, sizeof(bytes));
 }
 
 static bool feed_packet(SerialCommandParser & parser,
@@ -41,6 +57,34 @@ static void write_packet(const SerialPacket & packet)
 
 int main(int argc, char ** argv)
 {
+    if (argc == 2 && std::strcmp(argv[1], "emit-stages") == 0)
+    {
+        // Uma amostra por nome de etapa, mais um nome fora da tabela (código 0).
+        static const char * const stages[] = {"INIT",
+                                              "OK",
+                                              "CONFIG_READ",
+                                              "CONFIG_WRITE",
+                                              "CONFIG_VERIFY",
+                                              "SETTLING",
+                                              "ADC",
+                                              "STATUS_READ",
+                                              "MAGNET",
+                                              "ANGLE_READ",
+                                              "ADC_RANGE",
+                                              "ADC_SATURATED",
+                                              "UNKNOWN"};
+        for (const char * stage : stages)
+        {
+            AngleSample sample;
+            sample.time_us = 1000;
+            sample.valid = true;
+            // A bancada só aceita OK com erro zero; as demais etapas exigem erro.
+            sample.error = std::strcmp(stage, "OK") == 0 ? ESP_OK : ESP_ERR_INVALID_STATE;
+            sample.stage = stage;
+            write_packet(encode_diagnostic(sample, ReadMode::ANALOG, false));
+        }
+        return 0;
+    }
     if (argc == 2 && std::strcmp(argv[1], "echo-motion") == 0)
     {
         const std::vector<uint8_t> input{std::istreambuf_iterator<char>(std::cin), {}};
@@ -78,7 +122,7 @@ int main(int argc, char ** argv)
         assert(unframe_message(input.data() + 1, input.size() - 2, payload) ==
                BYTES_LENGTH_ENCODER_TELEMETRY);
         EncoderTelemetry message{};
-        DecodeEncoderTelemetry(&message, payload + 4);
+        DecodeEncoderTelemetry(&message, payload + 3);
         uint8_t bytes[BYTES_LENGTH_ENCODER_TELEMETRY]{};
         EncodeEncoderTelemetry(&message, bytes);
         write_packet(frame_message(MSG_TELEMETRY, bytes, sizeof(bytes)));
@@ -152,8 +196,8 @@ int main(int argc, char ** argv)
         drive.speed_rad_s = -20;
         drive.sample_valid = true;
         write_packet(encode_motor_drive(drive));
-        const WireSystemDiagnostic system{10000000123, 5, 7, 7, 200000, 180000, 3072, 1500, 1024,
-                                          42, 88, 17, 25};
+        const WireSystemDiagnostic system{
+          10000000123, 5, 7, 7, 200000, 180000, 3072, 1500, 1024, 42, 88, 17, 25};
         write_packet(encode_system_diagnostic(system));
         diagnostic.adc_voltage_a_mv = 1785;
         diagnostic.adc_voltage_b_mv = 1730;
@@ -173,6 +217,14 @@ int main(int argc, char ** argv)
         // Velocidade e torque acima do limite de 16 bits provam os campos de 32.
         const BurstTelemetry burst{7, 123456, 250, 50000, 75000};
         write_packet(encode_burst(burst));
+        const EncoderCalibrationStatus status{CalibrationEncoder::PENDULUM,
+                                              CalibrationMode::CENTER,
+                                              CalibrationState::COLLECTING,
+                                              42,
+                                              31,
+                                              883,
+                                              ESP_OK};
+        write_packet(encode_calibration(status, 10000000200LL));
         return 0;
     }
     if (argc == 2 && std::strcmp(argv[1], "echo") == 0)
@@ -184,9 +236,13 @@ int main(int argc, char ** argv)
         {
             if (parser.feed(byte, command))
             {
+                const uint8_t status =
+                  command.action == SettingsAction::CALIBRATION || valid_settings(command.settings)
+                    ? 0
+                    : 2;
                 write_packet(encode_settings(static_cast<uint8_t>(command.action),
                                              command.request_id,
-                                             valid_settings(command.settings) ? 0 : 2,
+                                             status,
                                              command.settings));
             }
         }
@@ -195,6 +251,10 @@ int main(int argc, char ** argv)
     SerialCommandParser parser;
     SettingsCommand command;
     BenchSettings settings;
+    assert(is_wire_action(SettingsAction::GET));
+    assert(is_wire_action(SettingsAction::BURST));
+    assert(!is_wire_action(SettingsAction::STATUS));
+    assert(!is_wire_action(SettingsAction::SAVE_BALANCE));
     for (uint8_t action = 0; action <= 2; ++action)
     {
         const auto packet = command_packet(action, UINT32_MAX, settings);
@@ -208,11 +268,28 @@ int main(int argc, char ** argv)
         assert(static_cast<uint8_t>(command.action) == action);
     }
     // BURST não exige payload; SAVE_BALANCE é interno e não entra pela serial.
-    assert(feed_packet(parser, command_packet(14, 124, settings), command));
+    assert(feed_packet(parser, command_packet(15, 124, settings), command));
     assert(static_cast<uint8_t>(command.action) == static_cast<uint8_t>(SettingsAction::BURST));
+    assert(feed_packet(parser, calibration_packet(14, 125, 1, 1, 1), command));
+    assert(command.calibration.encoder == CalibrationEncoder::PENDULUM);
+    assert(command.calibration.mode == CalibrationMode::CENTER);
+    assert(command.calibration.action == CalibrationAction::START);
+    assert(feed_packet(parser, calibration_packet(14, 129, 0, 0, 0), command));
+    assert(command.calibration.encoder == CalibrationEncoder::MOTOR);
+    assert(command.calibration.mode == CalibrationMode::CURVE);
+    assert(command.calibration.action == CalibrationAction::CANCEL);
+    assert(feed_packet(parser, calibration_packet(14, 131, 1, 0, 2), command));
+    assert(command.calibration.action == CalibrationAction::FINISH);
     assert(!feed_packet(parser, command_packet(3, 1, settings), command));
     assert(!feed_packet(parser, command_packet(13, 1, settings), command));
-    assert(!feed_packet(parser, command_packet(15, 1, settings), command));
+    assert(!feed_packet(parser, command_packet(16, 1, settings), command));
+    assert(!feed_packet(parser, command_packet(17, 1, settings), command));
+    assert(!feed_packet(parser, command_packet(255, 1, settings), command));
+    assert(!feed_packet(parser, calibration_packet(14, 126, 2, 0, 1), command));
+    assert(!feed_packet(parser, calibration_packet(14, 127, 1, 2, 1), command));
+    assert(!feed_packet(parser, calibration_packet(14, 130, 1, 3, 1), command));
+    assert(!feed_packet(parser, calibration_packet(14, 132, 1, 0, 3), command));
+    assert(!feed_packet(parser, command_packet(14, 128, settings), command));
     auto packet = command_packet(1, 42, settings);
     packet.data[12] ^= 1;
     assert(!feed_packet(parser, packet, command));

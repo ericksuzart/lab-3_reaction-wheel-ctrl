@@ -1,8 +1,8 @@
-// Modelo de bancada aproximado; verifica o Controller real, não o hardware.
+// Modelo de bancada aproximado; verifica o LqrController real, não o hardware.
 #include <cassert>
 #include <cmath>
 
-#include "control/Controller.h"
+#include "control/LqrController.h"
 #include "encoders/angle_math.h"
 #include "filters/low_pass_filter.h"
 
@@ -40,7 +40,7 @@ static void recover(double initial_deg, ReadMode read_mode, bool tuned = false)
         settings.lqr_pendulum_rate_gain_micro = -113227;
         settings.lqr_wheel_rate_gain_micro = -1292;
     }
-    Controller controller;
+    LqrController controller;
     controller.apply_settings(settings);
     EncoderSamples samples;
     samples.read_mode = settings.read_mode;
@@ -121,7 +121,7 @@ int main()
     BenchSettings settings;
     settings.torque_constant_unm_a = 125737;
     settings.lqr_angle_gain_micro = -1315209;
-    Controller controller;
+    LqrController controller;
     controller.apply_settings(settings);
     EncoderSamples samples;
     samples.pendulum = {quantized_angle(0.4), quantized_angle(0.4), 1000000, true};

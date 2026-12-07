@@ -19,7 +19,8 @@ int main()
         encoder_device.config = 0xe3;  // PWM, LPM3 e bits não controlados.
         encoder_config_high = 0x3f;   // Watchdog ligado, SF/FTH não triviais.
         encoder_adc_failed = false;
-        assert(encoder.init({13, 0, 23, 5}, &rotor_angle, settings, true) == ESP_OK);
+        assert(encoder.init({13, 0, 23, 5}, &rotor_angle, motor_encoder_settings(settings)) ==
+               ESP_OK);
         assert(encoder.read_angle().error == ESP_ERR_NOT_FINISHED);
         assert((encoder_device.config & 3) == 0);
         assert(encoder_config_high == 0x1f);  // Só WD foi removido.

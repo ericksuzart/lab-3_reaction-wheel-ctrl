@@ -1,4 +1,4 @@
-# Somente ligações físicas. Ajustes de software entram pelo pendulum_bench.
+# Ligações físicas e parâmetros fixos de compilação (não alteráveis pelo bench).
 # O restante do pinout vive em components/mks_dual_foc_v32.
 
 menu "Hardware do pêndulo com volante de inércia"
@@ -26,5 +26,13 @@ menu "Hardware do pêndulo com volante de inércia"
         help
             Net I_0 (ADC2_CH3), pino 11 do header H1.
             GPIO15 é strapping (MTDO); a placa tem pull-up de 4,7 kOhm.
+
+    config CONTROL_TICK_US
+        int "Período do tick do FOC e do laço de controle (us)"
+        range 50 2000
+        default 100
+        help
+            Período fixo de compilação do timer periódico da task de controle/FOC
+            em microssegundos (100 us = 10 kHz). Não é alterado em runtime pela bancada.
 
 endmenu

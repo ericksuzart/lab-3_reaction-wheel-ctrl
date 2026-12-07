@@ -10,11 +10,16 @@ CONFIG_ENCODER2_ADC_GPIO=15
 CONFIG_M0_OUT1_CS_GPIO=39
 CONFIG_M0_OUT2_CS_GPIO=36
 
-# Build de bancada: otimização -O2 e CPU a 240 MHz (P6). O sdkconfig gerado
-# precisa ser apagado para os defaults valerem (sdkconfig* é ignorado pelo git).
+# Build de bancada: otimização -O2, CPU a 240 MHz e tick do FOC a 10 kHz. O
+# sdkconfig gerado precisa ser apagado para os defaults valerem (sdkconfig* é
+# ignorado pelo git).
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_CONTROL_TICK_US=100
 
-# API do LEDC em IRAM: o caminho quente do FOC chama ledc_set_duty/update_duty a
-# cada tick; com os dois em IRAM o tick não depende do cache de instrução.
+# APIs de periféricos em IRAM para manter o caminho crítico do FOC e da
+# aquisição livre de stalls no cache de instrução da flash.
 CONFIG_LEDC_CTRL_FUNC_IN_IRAM=y
+CONFIG_GPIO_CTRL_FUNC_IN_IRAM=y
+CONFIG_ADC_ONESHOT_CTRL_FUNC_IN_IRAM=y
+CONFIG_ADC_CONTINUOUS_ISR_IRAM_SAFE=y

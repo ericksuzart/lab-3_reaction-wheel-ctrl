@@ -59,8 +59,8 @@ inline float angle_difference(float angle_rad, float previous_angle_rad)
     return difference;
 }
 
-// Chamadas com tipos mistos (por exemplo float com double) continuam na versão
-// double, preservando as contas existentes fora do caminho de aquisição.
+// Chamadas com tipos mistos (por exemplo float com double) usam a
+// implementação double, fora do caminho de aquisição.
 template <typename T>
 inline float wrap_angle(T angle_rad)
 {

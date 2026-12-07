@@ -26,9 +26,18 @@ if(NOT CMAKE_SCRIPT_MODE_FILE)
 endif()
 
 idf_component_register(
-    SRCS "main.cpp" "encoders/AS5600_driver.cpp" "filters/low_pass_filter.cpp" "storage/NVSManager.cpp"
-         "control/Controller.cpp" "motor/MotorDriver.cpp"
-         "telemetry/serial_protocol.cpp" "telemetry/generated/telemetry_bp.c"
-    INCLUDE_DIRS "."
+    SRCS "main.cpp" "firmware/firmware_boot.cpp"
+         "encoders/AS5600_driver.cpp" "encoders/encoder_acquisition.cpp"
+         "encoders/encoder_calibration.cpp"
+         "config/bench_settings.cpp" "config/encoder_settings.cpp" "filters/low_pass_filter.cpp"
+         "storage/NVSManager.cpp" "storage/firmware_storage.cpp"
+         "control/control_loop.cpp" "control/LqrController.cpp" "control/MotorController.cpp"
+         "motor/MotorDriver.cpp"
+         "motor/MotorCalibration.cpp"
+         "telemetry/bench_link.cpp" "telemetry/burst_capture.cpp" "telemetry/serial_commands.cpp"
+         "telemetry/serial_protocol.cpp"
+         "telemetry/generated/telemetry_bp.c"
+    INCLUDE_DIRS "." "${CMAKE_CURRENT_SOURCE_DIR}/../include"
+    LDFRAGMENTS "linker.lf"
     PRIV_REQUIRES mks_dual_foc_v32 esp_adc esp_driver_i2c esp_driver_gpio esp_driver_uart esp_driver_ledc esp_timer nvs_flash
 )

@@ -1,8 +1,6 @@
 // Ângulos em microrradianos: resolução de 1e-6 rad, abaixo da resolução do AS5600.
-// Transporte: 0x00 | COBS("PB", versão, tipo, mensagem, CRC16-CCITT) | 0x00.
+// Transporte: 0x00 | COBS("PB", tipo, mensagem, CRC16-CCITT) | 0x00.
 proto telemetry;
-
-const PROTOCOL_VERSION = 10;
 const MSG_TELEMETRY = 1;
 const MSG_DIAGNOSTIC = 2;
 const MSG_SETTINGS = 3;
@@ -17,6 +15,7 @@ const MSG_INDUCTANCE = 11; // Contexto do último pulso e motivo da rejeição.
 const MSG_MOTION = 12; // Modo manual, referências e resposta do motor.
 const MSG_BALANCE = 13; // Referência adaptativa, momento e persistência.
 const MSG_BURST = 14; // Rajada de alta taxa (2 kHz) para espectros do motor.
+const MSG_CALIBRATION = 15; // Estado e progresso da calibração dos encoders.
 
 message I2cReading {
     uint64 time_us = 1;
@@ -59,7 +58,7 @@ message EncoderStatus {
 
 message AcquisitionSettings {
     uint8 read_mode = 1;
-    // Ordem de settings_values() em src/config/bench_settings.h (registro settings_v11).
+    // Ordem de settings_values() em src/config/bench_settings.cpp (registro settings).
     // Mínimos efetivos ADC podem ser negativos após a extrapolação.
     int32[48] values = 2;
     int8[31] motor_adc_correction_mv = 3;
@@ -78,7 +77,25 @@ message BenchCommand {
     uint8 action = 2; // SettingsAction em serial_commands.h. SET exige BenchSettingsCommand.
 }
 
-// Tipo 4: 5 bytes para ações simples; 260 para SET; 38 para MOTOR.
+message EncoderCalibrationCommand {
+    BenchCommand command = 1; // action CALIBRATION=14 em SettingsAction.
+    uint8 encoder = 2; // 0: motor; 1: haste.
+    uint8 mode = 3; // 0: volta completa (com alinhamento I2C); 1: refino central.
+    uint8 action = 4; // 0: cancela; 1: inicia; 2: conclui a coleta atual. SAVE grava.
+}
+
+message EncoderCalibrationTelemetry {
+    uint64 time_us = 1;
+    uint8 encoder = 2; // 0: motor; 1: haste.
+    uint8 mode = 3; // 0: volta completa (com alinhamento I2C); 1: refino central.
+    uint8 state = 4; // CalibrationState: 0 IDLE, 1 COLLECTING, 2 READY, 3 APPLIED, 4 ERROR.
+    uint8 progress = 5; // 0..100.
+    uint16 coverage_deg = 6; // Cobertura angular da coleta.
+    uint32 samples = 7; // Amostras aceitas.
+    int32 error = 8; // esp_err_t da falha; 0 quando não há erro.
+}
+
+// Tipo 4: 5 bytes para ações simples; 260 para SET; 38 para MOTOR; 8 para CALIBRATION.
 message BenchSettingsCommand {
     BenchCommand command = 1;
     AcquisitionSettings settings = 2;
@@ -197,7 +214,7 @@ message WireSystemDiagnostic {
     // relatório, para dimensionar a carga do laço sem instrumentação extra.
     uint16 control_work_us = 10;     // Corpo completo da task de controle.
     uint16 control_work_max_us = 11; // Maior desde o relatório anterior.
-    uint16 foc_work_us = 12;         // Só MotorDriver::update (FOC).
+    uint16 foc_work_us = 12;         // Só MotorController::update (FOC).
     uint16 foc_work_max_us = 13;
 }
 
@@ -223,10 +240,9 @@ message WireInductanceDiagnostic {
     int32 ratio_ppm = 10; // R * delta_I / V, em milionésimos.
 }
 
-// Rajada de 2 s enviada por tick do FOC após o comando BURST (18 B).
-// Velocidade e torque em 32 bits porque os tetos da bancada (até 100 rad/s e
-// 75 mN.m) não caberiam em 16 bits; o torque é o alvo comandado, e a corrente
-// de quadratura medida é que mostra a rampa aplicada.
+// Rajada de 2 s enviada a 2 kHz (prazo absoluto de 500 us) após BURST (18 B).
+// Velocidade e torque em 32 bits para cobrir os tetos da bancada; o torque é
+// o alvo comandado e a corrente de quadratura medida mostra a rampa aplicada.
 message BurstTelemetry {
     uint32 sequence = 1;
     uint32 time_us = 2;

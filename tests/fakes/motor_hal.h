@@ -2,7 +2,6 @@
 
 #include "esp_idf.h"
 
-constexpr int ESP_ERR_TIMEOUT = 0x107;
 constexpr int ADC_UNIT_1 = 1;
 constexpr int GPIO_MODE_OUTPUT = 1;
 constexpr int GPIO_MODE_INPUT_OUTPUT = 3;

@@ -52,8 +52,9 @@ int main()
     const float first_float = 0.01F;
     assert(std::abs(angle_difference(first_float, last_float) - 0.02F) < 2e-6);
     assert(std::abs(angle_difference(last_float, first_float) + 0.02F) < 2e-6);
-    const float float_average = wrap_angle(last_float + angle_difference(first_float, last_float) / 2.0F);
+    const float float_average =
+      wrap_angle(last_float + angle_difference(first_float, last_float) / 2.0F);
     assert(std::abs(angle_difference(float_average, 0.0F)) < 1e-6);
-    // Chamadas com tipos mistos continuam na versão double, preservada.
+    // Chamadas com tipos mistos usam a implementação double.
     assert(std::abs(angle_difference(0.01F, full_turn_rad - 0.01) - 0.02) < 1e-9);
 }

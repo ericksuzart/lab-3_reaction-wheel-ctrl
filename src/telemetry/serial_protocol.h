@@ -1,7 +1,9 @@
 #pragma once
 
+#include "config/bench_settings.h"
 #include "control/control_sample.h"
-#include "serial_commands.h"
+#include "encoders/encoder_calibration.h"
+#include "telemetry/serial_framing.h"
 
 SerialPacket encode_telemetry(const TelemetryFrame & frame);
 SerialPacket encode_diagnostic(const AngleSample & sample, ReadMode mode, bool motor);
@@ -21,3 +23,4 @@ SerialPacket encode_system_diagnostic(WireSystemDiagnostic diagnostic);
 SerialPacket encode_current_sense(const MotorDiagnostic & diagnostic);
 SerialPacket encode_inductance(const MotorDiagnostic & diagnostic);
 SerialPacket encode_burst(const BurstTelemetry & burst);
+SerialPacket encode_calibration(const EncoderCalibrationStatus & status, int64_t time_us);

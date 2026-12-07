@@ -2,7 +2,7 @@
 #include <cmath>
 #include <limits>
 
-#include "control/Controller.h"
+#include "control/LqrController.h"
 #include "encoders/angle_math.h"
 
 static EncoderSamples samples_at(int64_t time_us, double pendulum, double motor)
@@ -24,7 +24,7 @@ static BenchSettings configured()
     return settings;
 }
 
-static void warm(Controller & controller, const BenchSettings & settings)
+static void warm(LqrController & controller, const BenchSettings & settings)
 {
     controller.apply_settings(settings);
     controller.update(samples_at(100000, -0.01, 6.27), 100000);
@@ -33,7 +33,7 @@ static void warm(Controller & controller, const BenchSettings & settings)
     assert(controller.get_state().ready);
 }
 
-static void warm_fast(Controller & controller, const BenchSettings & settings)
+static void warm_fast(LqrController & controller, const BenchSettings & settings)
 {
     controller.apply_settings(settings);
     controller.update(samples_at(100000, 0.0, 0.0), 100000);
@@ -51,7 +51,7 @@ static float quantized_angle(double angle_rad)
 int main()
 {
     BenchSettings settings = configured();
-    Controller controller;
+    LqrController controller;
     warm(controller, settings);
     assert(std::abs(controller.get_state().pendulum_speed_rad_s - 2) < 0.001);
     assert(std::abs(controller.get_state().wheel_speed_rad_s -
@@ -81,12 +81,60 @@ int main()
     samples.motor.time_us = 90000;
     controller.update(samples, 110000);
     assert(controller.get_state().fault == ControlFault::SAMPLE_SKEW);
+    // Uma leitura perdida é transitória, como no MotorController: o LQR mantém
+    // o último torque e só encerra na terceira amostra inválida consecutiva.
     warm(controller, settings);
     assert(controller.enable());
     samples = samples_at(110000, 0, 0);
     samples.motor.valid = false;
     controller.update(samples, 110000);
+    assert(controller.get_state().enabled);
+    assert(controller.get_state().fault == ControlFault::NONE);
+    controller.update(samples, 110100);  // Mesmo carimbo não consome a tolerância.
+    controller.update(samples, 110200);
+    assert(controller.get_state().enabled);
+    samples = samples_at(111000, 0, 0);
+    samples.motor.valid = false;
+    controller.update(samples, 111000);
+    assert(controller.get_state().enabled);
+    samples = samples_at(112000, 0, 0);
+    samples.motor.valid = false;
+    controller.update(samples, 112000);
+    assert(!controller.get_state().enabled);
     assert(controller.get_state().fault == ControlFault::INVALID_SAMPLE);
+
+    // Uma leitura perdida isolada não impede a retomada da estimação.
+    warm(controller, settings);
+    assert(controller.enable());
+    samples = samples_at(110000, 0, 0);
+    samples.pendulum.valid = false;
+    controller.update(samples, 110000);
+    assert(controller.get_state().enabled && !controller.get_state().ready);
+    controller.update(samples_at(111000, 0, 0), 111000);
+    assert(controller.get_state().enabled);
+    controller.update(samples_at(112000, 0, 0), 112000);
+    assert(controller.get_state().enabled && controller.get_state().ready);
+    assert(controller.get_state().fault == ControlFault::NONE);
+
+    // Amostra inválida e velha encerra como amostra antiga, sem tolerância.
+    warm(controller, settings);
+    assert(controller.enable());
+    samples = samples_at(110000, 0, 0);
+    samples.motor.valid = false;
+    samples.motor.time_us = 50000;
+    controller.update(samples, 110000);
+    assert(!controller.get_state().enabled);
+    assert(controller.get_state().fault == ControlFault::STALE_SAMPLE);
+
+    // Troca de modo com o controle ligado continua sendo falha imediata.
+    warm(controller, settings);
+    assert(controller.enable());
+    samples = samples_at(110000, 0, 0);
+    samples.read_mode = ReadMode::I2C;
+    controller.update(samples, 110000);
+    assert(!controller.get_state().enabled);
+    assert(controller.get_state().fault == ControlFault::INVALID_SAMPLE);
+
     warm(controller, settings);
     assert(controller.enable());
     samples = samples_at(104999, 0, 0);
@@ -95,12 +143,23 @@ int main()
     warm(controller, settings);
     assert(controller.enable());
     controller.update(samples_at(115000, 0, 0), 115000);
+    assert(controller.get_state().fault == ControlFault::NONE);
+    warm(controller, settings);
+    assert(controller.enable());
+    controller.update(samples_at(115001, 0, 0), 115001);
     assert(controller.get_state().fault == ControlFault::SAMPLE_TIMING);
     warm(controller, settings);
     assert(controller.enable());
     samples = samples_at(110000, 0, 0);
     samples.pendulum.angle_rad = std::numeric_limits<float>::quiet_NaN();
     controller.update(samples, 110000);
+    assert(controller.get_state().enabled);  // Transitória, como uma leitura perdida.
+    samples = samples_at(111000, 0, 0);
+    samples.pendulum.angle_rad = std::numeric_limits<float>::quiet_NaN();
+    controller.update(samples, 111000);
+    samples = samples_at(112000, 0, 0);
+    samples.pendulum.angle_rad = std::numeric_limits<float>::quiet_NaN();
+    controller.update(samples, 112000);
     assert(controller.get_state().fault == ControlFault::INVALID_SAMPLE);
 
     // Lacunas e amostras inválidas com o controle desligado (settle de
@@ -108,7 +167,7 @@ int main()
     // não podem latchear falha nem impedir o próximo ENABLE.
     warm(controller, settings);
     assert(!controller.get_state().enabled);
-    controller.update(samples_at(115000, 0, 0), 115000);  // 10 ms > 1,5 * 5 ms
+    controller.update(samples_at(115001, 0, 0), 115001);  // 10,001 ms > 2 * 5 ms
     assert(controller.get_state().fault == ControlFault::NONE);
     assert(!controller.get_state().ready);
     controller.update(samples_at(120000, 0, 0), 120000);

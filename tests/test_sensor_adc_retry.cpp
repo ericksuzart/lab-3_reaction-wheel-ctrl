@@ -32,7 +32,7 @@ int main()
     encoder_device = {};
     encoder_device.config = 0x10;
     encoder_config_high = 0;
-    assert(encoder.init({13, 0, 23, 5}, &rotor_angle, settings, true) == ESP_OK);
+    assert(encoder.init({13, 0, 23, 5}, &rotor_angle, motor_encoder_settings(settings)) == ESP_OK);
     for (const int transient : {3063, 4095})
     {
         readings = {2989, transient, 2984, 2983, 2982};

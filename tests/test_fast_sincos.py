@@ -17,7 +17,7 @@ class FastSinCosTests(unittest.TestCase):
         cls.executable = Path(cls.directory.name) / "fast_sincos"
         subprocess.run([
             "g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
-            f"-I{PROJECT_ROOT / 'src'}",
+            f"-I{PROJECT_ROOT / 'src'}", f"-I{PROJECT_ROOT / 'include'}",
             str(PROJECT_ROOT / "tests/test_fast_sincos.cpp"),
             "-o", str(cls.executable),
         ], check=True, capture_output=True, text=True)

@@ -4,7 +4,7 @@
 
 #include <cstdint>
 
-#include "config/bench_settings.h"
+#include "config/encoder_settings.h"
 
 struct AngleSample
 {

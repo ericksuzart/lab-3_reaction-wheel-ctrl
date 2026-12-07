@@ -1,5 +1,6 @@
 #include <cassert>
-#include "control/Controller.h"
+
+#include "control/LqrController.h"
 
 int main()
 {
@@ -9,7 +10,7 @@ int main()
     settings.lqr_angle_gain_micro = -960298;
     settings.lqr_pendulum_rate_gain_micro = -113227;
     settings.lqr_wheel_rate_gain_micro = -1292;
-    Controller controller;
+    LqrController controller;
     controller.apply_settings(settings);
     EncoderSamples samples;
     auto update = [&](int64_t time_us) {
@@ -41,6 +42,10 @@ int main()
     assert(controller.get_state().fault == ControlFault::NONE);
     samples.motor.valid = false;
     update(301015000);
+    assert(controller.get_state().enabled);  // Leitura perdida transitória.
+    update(301020000);
+    assert(controller.get_state().enabled);
+    update(301025000);
     assert(!controller.get_state().enabled);
     assert(controller.get_state().fault == ControlFault::INVALID_SAMPLE);
 }

@@ -17,7 +17,7 @@ class AngleMathTests(unittest.TestCase):
             executable = folder / "angle_math"
             subprocess.run([
                 "g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
-                f"-I{folder}", f"-I{ROOT / 'tests/fakes'}", f"-I{ROOT / 'src'}",
+                f"-I{folder}", f"-I{ROOT / 'tests/fakes'}", f"-I{ROOT / 'src'}", f"-I{ROOT / 'include'}",
                 str(ROOT / "tests/test_angle_math.cpp"), "-o", str(executable),
             ], check=True, capture_output=True, text=True)
             result = subprocess.run([str(executable)], capture_output=True, text=True)

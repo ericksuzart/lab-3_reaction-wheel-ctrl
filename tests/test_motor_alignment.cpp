@@ -17,25 +17,25 @@ int main()
     settings.motor_pole_pairs = 7;
     MotorAlignment saved;
     {
-        MotorDriver driver;
-        assert(driver.init(settings) == ESP_OK);
-        offsets(driver);
+        MotorController motor;
+        assert(motor.init(settings) == ESP_OK);
+        offsets(motor);
         tracking = true;
-        assert(driver.calibrate(sample(), clock_us));
-        for (int index = 0; index < 10010 && driver.is_calibrating(); ++index)
+        assert(motor.calibrate(sample(), clock_us));
+        for (int index = 0; index < 10010 && motor.is_calibrating(); ++index)
         {
             clock_us += 500;
-            assert(driver.update(sample(), clock_us) == ESP_OK);
+            assert(motor.update(sample(), clock_us) == ESP_OK);
         }
         tracking = false;
-        assert(driver.is_calibrated() && enable_level == 0);
+        assert(motor.is_calibrated() && enable_level == 0);
         // Representa o blob enviado pelo SAVE e carregado na inicialização.
-        const auto alignment = driver.get_alignment();
+        const auto alignment = motor.get_alignment();
         std::memcpy(&saved, &alignment, sizeof(saved));
-        assert(saved.pole_pairs == 7 && saved.version == 1);
+        assert(saved.pole_pairs == 7 && saved.valid == 1);
     }
     {
-        MotorDriver rebooted;
+        MotorController rebooted;
         assert(rebooted.init(settings) == ESP_OK);
         assert(!rebooted.is_calibrated());
         assert(rebooted.restore_alignment(saved));
@@ -86,30 +86,60 @@ int main()
     }
     for (int defect = 0; defect < 7; ++defect)
     {
-        MotorDriver driver;
-        assert(driver.init(settings) == ESP_OK);
+        MotorController motor;
+        assert(motor.init(settings) == ESP_OK);
         auto invalid = saved;
-        if (defect == 0) invalid.version = 0;
-        if (defect == 1) invalid.pole_pairs = 8;
-        if (defect == 2) invalid.electrical_zero_rad = NAN;
-        if (defect == 3) invalid.sensor_direction = 0;
-        if (defect == 4) invalid.hardware_signature ^= 1;
-        if (defect == 5) invalid.encoder_signature ^= 1;
-        if (defect == 6) invalid.electrical_zero_rad = -1;
-        assert(!driver.restore_alignment(invalid));
-        assert(!driver.is_calibrated() && enable_level == 0);
+        if (defect == 0)
+            invalid.valid = 0;
+        if (defect == 1)
+            invalid.pole_pairs = 8;
+        if (defect == 2)
+            invalid.electrical_zero_rad = NAN;
+        if (defect == 3)
+            invalid.sensor_direction = 0;
+        if (defect == 4)
+            invalid.hardware_signature ^= 1;
+        if (defect == 5)
+            invalid.encoder_signature ^= 1;
+        if (defect == 6)
+            invalid.electrical_zero_rad = -1;
+        assert(!motor.restore_alignment(invalid));
+        assert(!motor.is_calibrated() && enable_level == 0);
     }
     for (int change = 0; change < 5; ++change)
     {
-        MotorDriver driver;
+        MotorController motor;
         auto changed = settings;
-        if (change == 0) changed.read_mode = ReadMode::I2C;
-        if (change == 1) changed.motor_reverse = 1;
-        if (change == 2) changed.motor_min_mv += 1;
-        if (change == 3) changed.adc_vref_mv += 1;
-        if (change == 4) changed.motor_adc_correction_mv[0] += 1;
-        assert(driver.init(changed) == ESP_OK);
-        assert(!driver.restore_alignment(saved));
-        assert(!driver.is_calibrated() && enable_level == 0);
+        if (change == 0)
+            changed.read_mode = ReadMode::I2C;
+        if (change == 1)
+            changed.motor_reverse = 1;
+        if (change == 2)
+            changed.motor_min_mv += 1;
+        if (change == 3)
+            changed.adc_vref_mv += 1;
+        if (change == 4)
+            changed.motor_adc_correction_mv[0] += 1;
+        assert(motor.init(changed) == ESP_OK);
+        if (change == 0)
+        {
+            // Trocar apenas a fonte de aquisição não muda o zero elétrico.
+            assert(motor.restore_alignment(saved));
+            assert(motor.is_calibrated() && enable_level == 0);
+            continue;
+        }
+        assert(!motor.restore_alignment(saved));
+        assert(!motor.is_calibrated() && enable_level == 0);
+    }
+    {
+        // Um registro com a assinatura legada (dependente do modo) é aceito na
+        // restauração e mantém a ponte desligada.
+        MotorController legacy;
+        assert(legacy.init(settings) == ESP_OK);
+        auto old = saved;
+        old.encoder_signature =
+          MotorCalibration::legacy_encoder_signature(settings, ReadMode::ANALOG);
+        assert(legacy.restore_alignment(old));
+        assert(legacy.is_calibrated() && enable_level == 0);
     }
 }

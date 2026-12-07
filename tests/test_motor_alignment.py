@@ -28,10 +28,14 @@ class MotorAlignmentTests(unittest.TestCase):
             executable = folder / "alignment"
             compiled = subprocess.run([
                 "g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
-                f"-I{folder}", f"-I{root / 'tests/fakes'}", f"-I{root / 'src'}",
+                f"-I{folder}", f"-I{root / 'tests/fakes'}", f"-I{root / 'src'}", f"-I{root / 'include'}",
                 str(root / "tests" / source_name),
-                str(root / "src/motor/MotorDriver.cpp"), str(root / "src/encoders/AS5600_driver.cpp"),
-                str(root / "src/filters/low_pass_filter.cpp"), "-o", str(executable),
+                str(root / "src/control/MotorController.cpp"), str(root / "src/motor/MotorDriver.cpp"),
+                str(root / "src/motor/MotorCalibration.cpp"),
+                str(root / "src/encoders/AS5600_driver.cpp"),
+                str(root / "src/filters/low_pass_filter.cpp"),
+                str(root / "src/config/bench_settings.cpp"),
+                str(root / "src/config/encoder_settings.cpp"), "-o", str(executable),
             ], capture_output=True, text=True)
             self.assertEqual(compiled.returncode, 0, compiled.stderr)
             result = subprocess.run([str(executable)], capture_output=True, text=True)

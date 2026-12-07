@@ -1,5 +1,13 @@
 #pragma once
 
+#if defined(ESP_PLATFORM)
+#include <esp_attr.h>
+#else
+#ifndef IRAM_ATTR
+#define IRAM_ATTR
+#endif
+#endif
+
 #include <array>
 #include <cstdint>
 
@@ -10,36 +18,27 @@ enum class FilterType : uint32_t
     NONE
 };
 
-// IIR Butterworth (ordens 1..10) em cascata de seções ou FIR sinc com janela
-// Hamming (ordens 2..64). O corte é o ponto de meia potência (-3,0103 dB), com
-// ganho unitário em DC. Cada chamada representa um período nominal; o chamador
-// faz reset após lacunas.
-// O projeto dos coeficientes (tan, sin e divisões) usa double; o armazenamento
-// e o processamento usam float, porque o ESP32 só tem FPU de precisão simples e
-// o caminho quente passa por cada amostra.
 class LowPassFilter
 {
    public:
+    // Limites de projeto.
     static constexpr uint32_t maximum_fir_order = 64;
-    // Ordem máxima do IIR: 5 seções de 2ª ordem (ou uma de 1ª + quatro de 2ª).
-    static constexpr uint32_t maximum_iir_order = 10;
+    // Ordem máxima do IIR: até 2 seções (uma de 1ª ordem + uma de 2ª ordem).
+    static constexpr uint32_t maximum_iir_order = 3;
 
+    // Consulta e configuração.
     static bool can_configure(FilterType type,
                               uint32_t order,
                               double cutoff_hz,
                               uint32_t sample_period_us);
-
-    // Uma configuração inválida conserva os coeficientes e o estado anteriores.
     bool configure(FilterType type, uint32_t order, double cutoff_hz, uint32_t sample_period_us);
     void reset();
 
-    // O primeiro ponto preenche o histórico, evitando um transiente artificial.
-    // Entradas não finitas são ignoradas e retornam a última saída válida.
-    float process(float value);
+    // Processamento por amostra.
+    IRAM_ATTR float process(float value);
 
    private:
-    // Forma direta II transposta, conforme o algoritmo da seção de 2ª ordem do
-    // livro (Cap. 13 §13.4.1); a primeira ordem usa só b0, b1 e a1.
+    // Seção em forma direta II transposta.
     struct Section
     {
         float b0 = 0.0F;
@@ -51,24 +50,26 @@ class LowPassFilter
         float state_2 = 0.0F;
     };
 
-    // Projeto do IIR por transformação bilinear com prewarping (k=tan(pi*f_norm))
-    // e cascata de seções: ordem ímpar usa uma seção de 1ª ordem, H(s)=1/(s+1),
-    // seguida de seções de 2ª ordem; ordem par usa só seções de 2ª ordem.
-    // Livro: Ibrahim & Ibrahim, "Practical Audio DSP Projects with the ESP32",
-    // Cap. 11 §11.4.1 (bilinear/prewarping) e §11.8.2 (cascata); Cap. 13 §13.3
-    // (cascata para qualquer ordem) e §13.4.1 (algoritmo da seção).
+    // Projeto dos coeficientes.
     bool design_iir(uint32_t order, double normalized_cutoff);
     bool design_fir(uint32_t order, double normalized_cutoff);
-    void prime(float value);
+    IRAM_ATTR void prime(float value);
 
+    // Configuração ativa.
     FilterType type_ = FilterType::IIR;
-    std::array<Section, maximum_iir_order / 2> sections_{};
-    std::array<float, maximum_fir_order + 1> coefficients_{};
-    std::array<float, maximum_fir_order + 1> history_{};
-    uint32_t section_count_ = 0;
-    uint32_t tap_count_ = 0;
-    uint32_t history_index_ = 0;
-    float last_output_ = 0.0F;
     bool configured_ = false;
     bool initialized_ = false;
+
+    // Coeficientes e estado do IIR em cascata.
+    std::array<Section, (maximum_iir_order + 1) / 2> sections_{};
+    uint32_t section_count_ = 0;
+
+    // Coeficientes e histórico do FIR.
+    std::array<float, maximum_fir_order + 1> coefficients_{};
+    std::array<float, maximum_fir_order + 1> history_{};
+    uint32_t tap_count_ = 0;
+    uint32_t history_index_ = 0;
+
+    // Última saída válida.
+    float last_output_ = 0.0F;
 };

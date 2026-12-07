@@ -1,6 +1,12 @@
 #pragma once
 
-#include "Controller.h"
+#include <esp_err.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+
 #include "config/motor_command.h"
 
 enum class MotorFault : uint8_t
@@ -37,7 +43,15 @@ enum class MotorFault : uint8_t
 
 enum class InductanceStatus : uint8_t
 {
-    NONE, COLLECTING, ACCEPTED, SIGNAL_LOW, SETTLED, TIMING, PWM, INCONSISTENT, RANGE
+    NONE,
+    COLLECTING,
+    ACCEPTED,
+    SIGNAL_LOW,
+    SETTLED,
+    TIMING,
+    PWM,
+    INCONSISTENT,
+    RANGE
 };
 
 struct InductanceDiagnostic
@@ -75,6 +89,21 @@ struct MotorDiagnostic
     InductanceDiagnostic inductance;
 };
 
+// Proteção de corrente sobre o módulo das três fases medidas.
+inline bool currents_within_limit(const MotorDiagnostic & diagnostic)
+{
+    return std::max({std::abs(diagnostic.phase_a_a),
+                     std::abs(diagnostic.phase_b_a),
+                     std::abs(diagnostic.phase_c_a)}) <= diagnostic.current_limit_a;
+}
+
+// Satura uma diferença temporal na largura usada pelos diagnósticos.
+inline int32_t bounded_time_us(int64_t time_us)
+{
+    return static_cast<int32_t>(std::clamp<int64_t>(
+      time_us, std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max()));
+}
+
 struct MotorIdentification
 {
     // 0: offsets; 1: parado; 2–4: polos; 5: pronto; 6–8: R/L; 9: KV;
@@ -105,6 +134,37 @@ struct MotorDriveDiagnostic
     float sample_angle_rad = 0;
     float speed_rad_s = 0;
     bool sample_valid = false;
+};
+
+enum class ControlFault : uint8_t
+{
+    NONE,
+    INVALID_SAMPLE,
+    STALE_SAMPLE,
+    SAMPLE_SKEW,
+    SAMPLE_TIMING,
+    PENDULUM_LIMIT,
+    WHEEL_LIMIT,
+    DRIVER,
+    CONNECTION_TIMEOUT,
+    CONTROL_TIMING
+};
+
+struct ControlState
+{
+    float pendulum_angle_rad = 0.0F;
+    float pendulum_speed_rad_s = 0.0F;
+    float wheel_speed_rad_s = 0.0F;  // Relativa à haste, como medido no encoder do motor.
+    float torque_nm = 0.0F;
+    bool ready = false;
+    bool enabled = false;
+    ControlFault fault = ControlFault::NONE;
+    float balance_reference_rad = 0.0F;
+    float balance_validated_reference_rad = 0.0F;
+    float balance_wheel_mean_rad_s = 0.0F;
+    float balance_wheel_rms_rad_s = 0.0F;
+    // 0: desligado; 1: medindo base; 2: ajustando; 3: validado; 4: limite; 5: pausado.
+    uint8_t balance_phase = 0;
 };
 
 struct ControlFrame

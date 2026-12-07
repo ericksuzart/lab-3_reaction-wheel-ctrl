@@ -2,9 +2,11 @@
 
 from dataclasses import replace
 from io import BytesIO
+import os
 from pathlib import Path
 from struct import error as StructError
 import subprocess
+import sys
 import tempfile
 from queue import Queue
 from threading import Event
@@ -14,25 +16,363 @@ from unittest.mock import patch
 
 from pendulum_bench import parse_telemetry
 from pendulum_bench.control import (
-    parse_burst, parse_control, parse_motor, parse_motor_diagnostic, motor_diagnostic_text,
-    parse_motor_drive, motor_drive_text,
+    calibration_text, parse_burst, parse_calibration, parse_control, parse_motor,
+    parse_motor_diagnostic, motor_diagnostic_text, parse_motor_drive, motor_drive_text,
 )
 from pendulum_bench.control import parse_current_sense, parse_inductance, inductance_text
 from pendulum_bench.diagnostics import parse_encoder_status, parse_system_diagnostic, system_diagnostic_text
 from pendulum_bench.protocol import FrameDecoder, MSG_TELEMETRY, TELEMETRY, MOTOR_DIAGNOSTIC, MOTOR_DRIVE, frame_message
 from pendulum_bench.protocol import CURRENT_SENSE, INDUCTANCE, COMMAND, SET_COMMAND, MSG_COMMAND
-from pendulum_bench.protocol import BURST, MSG_BURST
+from pendulum_bench.protocol import CALIBRATION, CALIBRATION_COMMAND, MSG_BURST, MSG_CALIBRATION
+from pendulum_bench.telemetry_bp import BurstTelemetry, EncoderTelemetry
+from scripts.generate_protocol import prepare_python_codec
 from serial_fixtures import read_serial
 from pendulum_bench.serial_io import read_events
-from pendulum_bench.settings import BenchSettings, parse_snapshot, settings_command
+from pendulum_bench.settings import (
+    BenchSettings, calibration_command, parse_snapshot, settings_command,
+)
 from pendulum_bench.motion import MotorCommand, motor_command, parse_motion, validate_motor_command
 from pendulum_bench.protocol import MOTOR_COMMAND, MOTION, MSG_MOTION
 
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# Vetores fixos de contrato do fio: zeros, extremos, sinais e padrões de
+# 24 bits. Qualquer mudança intencional de layout precisa atualizá-los juntos.
+ENCODER_REFERENCE_BYTES = {
+    "zeros": (
+        "00000000000000000000000000000000"
+        "00000000000000000000000000000000"
+        "00000000000000000000000000000000"
+        "00000000000000000000000000000000"
+        "00000000000000000000000000000000"
+        "00000000000000000000000000000000"
+        "000000"
+    ),
+    "extremos": (
+        "ffffffffffffffffffffffffffffffff"
+        "01ffffffffffffffffffffffffffff00"
+        "0000800080ffffffffffffffffffffff"
+        "000000800080ffffffffffffffffffff"
+        "ffffffff000000800080ffffffffffff"
+        "ffffffffff000000800080ffffffffff"
+        "ffffff"
+    ),
+    "sinais": (
+        "01000000020000007be40b5402000000"
+        "0032e40b540200000040420f900510fd"
+        "feffffffff3ce40b5402000000308c11"
+        "f8feffff330033e40b54020000008084"
+        "1ed0471f0301000001003de40b540200"
+        "000070ce200801000020000700000008"
+        "000000"
+    ),
+    "uint24": (
+        "01000000020000000300000000000000"
+        "000400000000000000010000ff0000ff"
+        "fffffffeff050000000000000000ff00"
+        "06000000fdff07000000000000000000"
+        "ff5634120800000009000a0000000000"
+        "0000efcdabffffff00fcff0b0000000c"
+        "000000"
+    ),
+}
+
+BURST_REFERENCE_BYTES = {
+    "zeros": (
+        "00000000000000000000000000000000"
+        "0000"
+    ),
+    "extremos": (
+        "ffffffffffffffff008000000080ffff"
+        "ff7f"
+    ),
+    "sinais": (
+        "0700000040e20100fa0050c30000f824"
+        "0100"
+    ),
+    "sinais_negativos": (
+        "fffffffffeffffffffffb03cffff08db"
+        "feff"
+    ),
+}
+
+ENCODER_VECTORS = {
+    "zeros": (0,) * 24,
+    "extremos": (
+        0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 1,
+        0xFFFFFFFFFFFFFFFF, 0xFFFFFF, 0xFFFFFF, -2147483648, -32768,
+        0xFFFFFFFFFFFFFFFF, 0xFFFFFF, -2147483648, -32768,
+        0xFFFFFFFFFFFFFFFF, 0xFFFFFF, 0xFFFFFF, -2147483648, -32768,
+        0xFFFFFFFFFFFFFFFF, 0xFFFFFF, -2147483648, -32768,
+        0xFFFFFFFF, 0xFFFFFFFF,
+    ),
+    "sinais": (
+        1, 2, 10000000123, 0,
+        10000000050, 1000000, 1050000, -259, -1,
+        10000000060, 1150000, -264, 0x33,
+        10000000051, 2000000, 2050000, 259, 1,
+        10000000061, 2150000, 264, 0x20,
+        7, 8,
+    ),
+    "uint24": (
+        1, 2, 3, 0,
+        4, 0x000001, 0x0000FF, -1, -2,
+        5, 0x00FF00, 6, -3,
+        7, 0xFF0000, 0x123456, 8, 9,
+        10, 0xABCDEF, 0xFFFFFF, -4,
+        11, 12,
+    ),
+}
+
+BURST_VECTORS = {
+    "zeros": (0, 0, 0, 0, 0),
+    "extremos": (0xFFFFFFFF, 0xFFFFFFFF, -32768, -2147483648, 2147483647),
+    "sinais": (7, 123456, 250, 50000, 75000),
+    "sinais_negativos": (0xFFFFFFFF, 0xFFFFFFFE, -1, -50000, -75000),
+}
+
+
+def encoder_message(values):
+    """Monta EncoderTelemetry a partir da tupla plana do protocolo."""
+    message = EncoderTelemetry()
+    message.sequence, message.sample_sequence, message.time_us, message.read_mode = values[:4]
+    for name, chunk in (("pendulum", values[4:13]), ("motor", values[13:22])):
+        reading = getattr(message, name)
+        (reading.time_us, reading.angle_urad, reading.raw_angle_urad, reading.error,
+         reading.voltage_mv) = chunk[:5]
+        reference = reading.reference
+        (reference.time_us, reference.angle_urad, reference.error,
+         reference.magnet_status) = chunk[5:]
+    message.pendulum_missed_periods, message.motor_missed_periods = values[22:]
+    return message
+
+
+def encoder_values(message):
+    """Devolve a tupla plana do protocolo a partir de EncoderTelemetry."""
+    values = [message.sequence, message.sample_sequence, message.time_us, message.read_mode]
+    for name in ("pendulum", "motor"):
+        reading = getattr(message, name)
+        values.extend((reading.time_us, reading.angle_urad, reading.raw_angle_urad,
+                       reading.error, reading.voltage_mv))
+        reference = reading.reference
+        values.extend((reference.time_us, reference.angle_urad, reference.error,
+                       reference.magnet_status))
+    values.extend((message.pendulum_missed_periods, message.motor_missed_periods))
+    return tuple(values)
+
+
+def burst_message(values):
+    """Monta BurstTelemetry a partir da tupla plana do protocolo."""
+    message = BurstTelemetry()
+    (message.sequence, message.time_us, message.current_q_ma,
+     message.speed_mrad_s, message.torque_unm) = values
+    return message
+
+
+def burst_values(message):
+    """Devolve a tupla plana do protocolo a partir de BurstTelemetry."""
+    return (message.sequence, message.time_us, message.current_q_ma,
+            message.speed_mrad_s, message.torque_unm)
+
+
+# Sonda compilada com o C gerado: codifica a partir dos mesmos valores e
+# decodifica e recodifica o payload, para cruzar as duas direções com o Python.
+CODEC_PROBE_SOURCE = r"""// Sonda de contrato: codifica e decodifica as mensagens geradas em C pelo
+// bitproto, a partir dos mesmos valores usados no codec Python.
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "telemetry_bp.h"
+
+namespace
+{
+
+long long signed_value(const char *text)
+{
+    return strtoll(text, nullptr, 10);
+}
+
+unsigned long long unsigned_value(const char *text)
+{
+    return strtoull(text, nullptr, 10);
+}
+
+void print_hex(const unsigned char *buffer, int size)
+{
+    for (int index = 0; index < size; index++)
+    {
+        printf("%02x", buffer[index]);
+    }
+    printf("\n");
+}
+
+int parse_hex(const char *text, unsigned char *buffer, int capacity)
+{
+    int size = 0;
+    while (text[0] != '\0' && text[1] != '\0')
+    {
+        if (size == capacity)
+        {
+            return -1;
+        }
+        unsigned int byte = 0;
+        if (sscanf(text, "%2x", &byte) != 1)
+        {
+            return -1;
+        }
+        buffer[size++] = static_cast<unsigned char>(byte);
+        text += 2;
+    }
+    return size;
+}
+
+void fill_reading(struct EncoderReading *reading, char **argv, int *index)
+{
+    reading->time_us = static_cast<uint64_t>(unsigned_value(argv[(*index)++]));
+    reading->angle_urad = static_cast<uint32_t>(unsigned_value(argv[(*index)++]));
+    reading->raw_angle_urad = static_cast<uint32_t>(unsigned_value(argv[(*index)++]));
+    reading->error = static_cast<int32_t>(signed_value(argv[(*index)++]));
+    reading->voltage_mv = static_cast<int16_t>(signed_value(argv[(*index)++]));
+    reading->reference.time_us = static_cast<uint64_t>(unsigned_value(argv[(*index)++]));
+    reading->reference.angle_urad = static_cast<uint32_t>(unsigned_value(argv[(*index)++]));
+    reading->reference.error = static_cast<int32_t>(signed_value(argv[(*index)++]));
+    reading->reference.magnet_status = static_cast<int16_t>(signed_value(argv[(*index)++]));
+}
+
+int encode_encoder(int argc, char **argv)
+{
+    if (argc != 2 + 24)
+    {
+        fprintf(stderr, "encode-encoder precisa de 24 valores\n");
+        return 2;
+    }
+    struct EncoderTelemetry message;
+    memset(&message, 0, sizeof(message));
+    int index = 2;
+    message.sequence = static_cast<uint32_t>(unsigned_value(argv[index++]));
+    message.sample_sequence = static_cast<uint32_t>(unsigned_value(argv[index++]));
+    message.time_us = static_cast<uint64_t>(unsigned_value(argv[index++]));
+    message.read_mode = static_cast<uint8_t>(unsigned_value(argv[index++]));
+    fill_reading(&message.pendulum, argv, &index);
+    fill_reading(&message.motor, argv, &index);
+    message.pendulum_missed_periods = static_cast<uint32_t>(unsigned_value(argv[index++]));
+    message.motor_missed_periods = static_cast<uint32_t>(unsigned_value(argv[index++]));
+    unsigned char buffer[BYTES_LENGTH_ENCODER_TELEMETRY];
+    EncodeEncoderTelemetry(&message, buffer);
+    print_hex(buffer, BYTES_LENGTH_ENCODER_TELEMETRY);
+    return 0;
+}
+
+int encode_burst(int argc, char **argv)
+{
+    if (argc != 2 + 5)
+    {
+        fprintf(stderr, "encode-burst precisa de 5 valores\n");
+        return 2;
+    }
+    struct BurstTelemetry message;
+    memset(&message, 0, sizeof(message));
+    message.sequence = static_cast<uint32_t>(unsigned_value(argv[2]));
+    message.time_us = static_cast<uint32_t>(unsigned_value(argv[3]));
+    message.current_q_ma = static_cast<int16_t>(signed_value(argv[4]));
+    message.speed_mrad_s = static_cast<int32_t>(signed_value(argv[5]));
+    message.torque_unm = static_cast<int32_t>(signed_value(argv[6]));
+    unsigned char buffer[BYTES_LENGTH_BURST_TELEMETRY];
+    EncodeBurstTelemetry(&message, buffer);
+    print_hex(buffer, BYTES_LENGTH_BURST_TELEMETRY);
+    return 0;
+}
+
+int echo_encoder(const char *text)
+{
+    unsigned char buffer[256];
+    int size = parse_hex(text, buffer, sizeof(buffer));
+    if (size != BYTES_LENGTH_ENCODER_TELEMETRY)
+    {
+        fprintf(stderr, "payload de encoder com %d bytes\n", size);
+        return 2;
+    }
+    struct EncoderTelemetry message;
+    memset(&message, 0, sizeof(message));
+    DecodeEncoderTelemetry(&message, buffer);
+    unsigned char encoded[BYTES_LENGTH_ENCODER_TELEMETRY];
+    EncodeEncoderTelemetry(&message, encoded);
+    print_hex(encoded, BYTES_LENGTH_ENCODER_TELEMETRY);
+    return 0;
+}
+
+int echo_burst(const char *text)
+{
+    unsigned char buffer[256];
+    int size = parse_hex(text, buffer, sizeof(buffer));
+    if (size != BYTES_LENGTH_BURST_TELEMETRY)
+    {
+        fprintf(stderr, "payload de rajada com %d bytes\n", size);
+        return 2;
+    }
+    struct BurstTelemetry message;
+    memset(&message, 0, sizeof(message));
+    DecodeBurstTelemetry(&message, buffer);
+    unsigned char encoded[BYTES_LENGTH_BURST_TELEMETRY];
+    EncodeBurstTelemetry(&message, encoded);
+    print_hex(encoded, BYTES_LENGTH_BURST_TELEMETRY);
+    return 0;
+}
+
+int echo_values(const char *kind, const char *text)
+{
+    if (strcmp(kind, "encoder") == 0)
+    {
+        return echo_encoder(text);
+    }
+    return echo_burst(text);
+}
+
+} // namespace
+
+int main(int argc, char **argv)
+{
+    if (argc < 2)
+    {
+        return 2;
+    }
+    if (strcmp(argv[1], "encode-encoder") == 0)
+    {
+        return encode_encoder(argc, argv);
+    }
+    if (strcmp(argv[1], "encode-burst") == 0)
+    {
+        return encode_burst(argc, argv);
+    }
+    if (strcmp(argv[1], "echo-encoder") == 0 && argc == 3)
+    {
+        return echo_values("encoder", argv[2]);
+    }
+    if (strcmp(argv[1], "echo-burst") == 0 && argc == 3)
+    {
+        return echo_values("burst", argv[2]);
+    }
+    return 2;
+}
+
+"""
+
 
 class BinaryProtocolTests(unittest.TestCase):
+    def test_encoder_stage_codes_follow_the_bitproto_order(self):
+        # A tabela do firmware é explícita; este teste prende nome->código no fio,
+        # incluindo o código 0 para um nome fora da tabela.
+        names = ["INIT", "OK", "CONFIG_READ", "CONFIG_WRITE", "CONFIG_VERIFY", "SETTLING",
+                 "ADC", "STATUS_READ", "MAGNET", "ANGLE_READ", "ADC_RANGE", "ADC_SATURATED"]
+        wire = subprocess.run([str(self.executable), "emit-stages"], check=True,
+                              capture_output=True).stdout
+        stages = [parse_encoder_status(payload).stage
+                  for _, payload in FrameDecoder().feed(wire)]
+        self.assertEqual(stages, names + ["INIT"])
+
     def test_manual_commands_round_trip_through_firmware_with_exact_units(self):
         settings = replace(BenchSettings(), torque_constant_unm_a=100000)
         for mode in (1, 2, 3):
@@ -103,10 +443,13 @@ class BinaryProtocolTests(unittest.TestCase):
                 "-Wextra",
                 "-Werror",
                 f"-I{folder}",
-                f"-I{ROOT / 'src'}",
+                f"-I{ROOT / 'src'}", f"-I{ROOT / 'include'}",
                 f"-I{ROOT / 'tests/fakes'}",
                 str(ROOT / "tests/test_serial_commands.cpp"),
                 str(ROOT / "src/telemetry/serial_protocol.cpp"),
+                str(ROOT / "src/telemetry/serial_commands.cpp"),
+                str(ROOT / "src/config/bench_settings.cpp"),
+                str(ROOT / "src/config/encoder_settings.cpp"),
                 str(ROOT / "src/telemetry/generated/telemetry_bp.c"),
                 str(ROOT / "src/filters/low_pass_filter.cpp"),
                 "-o",
@@ -116,10 +459,36 @@ class BinaryProtocolTests(unittest.TestCase):
             capture_output=True,
             text=True,
         )
+        probe_source = folder / "codec_probe.cpp"
+        probe_source.write_text(CODEC_PROBE_SOURCE)
+        cls.codec_probe_executable = folder / "codec_probe"
+        subprocess.run(
+            [
+                "g++",
+                "-std=c++17",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                f"-I{ROOT / 'src/telemetry/generated'}",
+                str(probe_source),
+                str(ROOT / "src/telemetry/generated/telemetry_bp.c"),
+                "-o",
+                str(cls.codec_probe_executable),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
 
     def emitted_frames(self):
         wire = subprocess.run([str(self.executable), "emit"], check=True, capture_output=True).stdout
         return wire, FrameDecoder().feed(wire)
+
+    def run_codec_probe(self, *arguments):
+        output = subprocess.run([str(self.codec_probe_executable), *arguments],
+                                check=True, capture_output=True, text=True)
+        return bytes.fromhex(output.stdout.strip())
 
     def test_c_encoder_preserves_units_timestamps_raw_angles_and_diagnostics(self):
         _, frames = self.emitted_frames()
@@ -267,15 +636,14 @@ class BinaryProtocolTests(unittest.TestCase):
 
     def test_burst_telemetry_round_trip_and_size_validation(self):
         _, frames = self.emitted_frames()
-        kind, payload = frames[-1]
-        self.assertEqual((kind, len(payload)), (MSG_BURST, BURST.size))
-        self.assertEqual(BURST.size, 18)
+        kind, payload = frames[10]
+        self.assertEqual((kind, len(payload)), (MSG_BURST, BurstTelemetry.BYTES_LENGTH))
+        self.assertEqual(BurstTelemetry.BYTES_LENGTH, 18)
+        self.assertEqual(payload.hex(), BURST_REFERENCE_BYTES["sinais"])
         burst = parse_burst(payload)
         self.assertEqual((burst.sequence, burst.time_us, burst.current_q_ma,
                           burst.speed_mrad_s, burst.torque_unm), (7, 123456, 250, 50000, 75000))
         for malformed in (payload[:-1], payload + b"\x00"):
-            with self.assertRaises(StructError):
-                BURST.unpack(malformed)
             self.assertIsNone(parse_burst(malformed))
 
     def test_raw_capture_preserves_panic_text_and_corrupt_bytes_before_decoding(self):
@@ -290,10 +658,11 @@ class BinaryProtocolTests(unittest.TestCase):
         events = list(read_events(connection, stop, raw_log=raw_log))
         self.assertEqual(raw_log.getvalue(), received)
         frames = FrameDecoder().feed(wire)
-        self.assertEqual(parse_system_diagnostic(frames[7][1]), events[-4])
-        self.assertEqual(parse_current_sense(frames[8][1]), events[-3])
-        self.assertEqual(parse_inductance(frames[9][1]), events[-2])
-        self.assertEqual(parse_burst(frames[10][1]), events[-1])
+        self.assertEqual(parse_system_diagnostic(frames[7][1]), events[-5])
+        self.assertEqual(parse_current_sense(frames[8][1]), events[-4])
+        self.assertEqual(parse_inductance(frames[9][1]), events[-3])
+        self.assertEqual(parse_burst(frames[10][1]), events[-2])
+        self.assertEqual(parse_calibration(frames[11][1]), events[-1])
 
     def test_python_commands_decode_in_c_and_return_matching_snapshot(self):
         wanted = replace(
@@ -329,10 +698,10 @@ class BinaryProtocolTests(unittest.TestCase):
         damaged[12] ^= 1
         for rejected in (bytes(damaged), packet[:20], b"\x55" * 5000, b"\x00\xff\x55\x00"):
             self.assertEqual(FrameDecoder().feed(rejected + packet), [expected[0]])
-        self.assertEqual(len(packet), 108)
+        self.assertEqual(len(packet), 107)
         self.assertEqual(len(expected[0][1]), TELEMETRY.size)
 
-    def test_crc_valid_invalid_samples_and_unknown_versions_are_rejected(self):
+    def test_crc_and_invalid_samples_are_rejected(self):
         _, frames = self.emitted_frames()
         fields = list(TELEMETRY.unpack(frames[0][1]))
         for index, value in (
@@ -344,15 +713,6 @@ class BinaryProtocolTests(unittest.TestCase):
             changed[index] = value
             self.assertIsNone(parse_telemetry(TELEMETRY.pack(*changed)))
 
-    def test_previous_protocol_version_is_rejected(self):
-        _, frames = self.emitted_frames()
-        # Versão antiga, mesmo com CRC válido, deve ser descartada.
-        for version, size in ((1, 71), (2, 105), (3, 109), (4, 109), (5, 109), (6, 109), (7, 99)):
-            with patch("pendulum_bench.protocol.VERSION", version):
-                previous = frame_message(MSG_TELEMETRY, frames[0][1])
-            self.assertEqual(FrameDecoder().feed(previous), [])
-            self.assertIsNone(parse_telemetry(bytes(size)))
-
     def test_c_parser_recovers_without_executing_damaged_commands(self):
         subprocess.run([str(self.executable)], check=True)
 
@@ -361,7 +721,7 @@ class BinaryProtocolTests(unittest.TestCase):
                        "MEASURE_RL", "MEASURE_KV", "TEST_DRIVE", "ARM", "SPIN"):
             wire = settings_command(42, action)
             kind, payload = FrameDecoder().feed(wire)[0]
-            self.assertEqual((kind, len(payload), len(wire)), (MSG_COMMAND, 5, 14))
+            self.assertEqual((kind, len(payload), len(wire)), (MSG_COMMAND, 5, 13))
         set_payload = FrameDecoder().feed(settings_command(42, "SET", BenchSettings()))[0][1]
         self.assertEqual(len(set_payload), SET_COMMAND.size)
         malformed = [COMMAND.pack(1, 1), COMMAND.pack(2, 3), COMMAND.pack(3, 255),
@@ -376,13 +736,6 @@ class BinaryProtocolTests(unittest.TestCase):
             replies = FrameDecoder().feed(output)
             self.assertEqual(len(replies), 1)
             self.assertEqual(parse_snapshot(replies[0][1]).request_id, 123)
-
-        with patch("pendulum_bench.protocol.VERSION", 6):
-            old = settings_command(42, "DISABLE")
-        output = subprocess.run([str(self.executable), "echo"], input=old + valid,
-                                capture_output=True, check=True).stdout
-        self.assertEqual([parse_snapshot(payload).request_id
-                          for _, payload in FrameDecoder().feed(output)], [123])
 
     def test_invalid_firmware_samples_without_error_do_not_become_valid(self):
         output = subprocess.run([str(self.executable), "emit-invalid"],
@@ -421,16 +774,128 @@ class BinaryProtocolTests(unittest.TestCase):
             with self.assertRaises(StructError):
                 TELEMETRY.pack(*values)
 
-    def test_generated_c_matches_the_schema(self):
-        with tempfile.TemporaryDirectory() as folder:
-            subprocess.run(
-                ["bitproto", "-O", "--endian=little", "c", str(ROOT / "proto/telemetry.bitproto"), folder],
-                check=True,
-            )
+
+    def test_calibration_command_and_status_preserve_encoder_mode_progress_and_error(self):
+        wire = calibration_command(77, 1, 1, 1)
+        kind, payload = FrameDecoder().feed(wire)[0]
+        self.assertEqual((kind, len(payload)), (MSG_COMMAND, CALIBRATION_COMMAND.size))
+        output = subprocess.run([str(self.executable), "echo"], input=wire,
+                                check=True, capture_output=True).stdout
+        reply = parse_snapshot(FrameDecoder().feed(output)[0][1])
+        self.assertEqual((reply.action, reply.request_id, reply.status),
+                         ("CALIBRATION", 77, "OK"))
+        # A ação 2 conclui a coleta e é aceita; só 3 ou mais é inválida.
+        finish_wire = calibration_command(82, 1, 0, 2)
+        finish_output = subprocess.run([str(self.executable), "echo"], input=finish_wire,
+                                       check=True, capture_output=True).stdout
+        self.assertEqual(parse_snapshot(FrameDecoder().feed(finish_output)[0][1]).action,
+                         "CALIBRATION")
+        for values in ((78, 14, 2, 0, 1), (79, 14, 1, 2, 1),
+                       (80, 14, 1, 0, 3), (81, 14, 3, 0, 1)):
+            invalid = frame_message(MSG_COMMAND, CALIBRATION_COMMAND.pack(*values))
+            output = subprocess.run([str(self.executable), "echo"], input=invalid,
+                                    check=True, capture_output=True).stdout
+            self.assertEqual(output, b"")
+
+        _, frames = self.emitted_frames()
+        self.assertEqual(frames[11][0], MSG_CALIBRATION)
+        status = parse_calibration(frames[11][1])
+        self.assertEqual((status.encoder, status.mode, status.state), (1, 1, 1))
+        self.assertEqual((status.progress, status.coverage_deg, status.samples), (42, 31, 883))
+        self.assertEqual(status.error, 0)
+        self.assertIn("refino central", calibration_text(status))
+        self.assertIn("883 amostras", calibration_text(status))
+        self.assertIsNone(parse_calibration(bytes(10)))
+        values = list(CALIBRATION.unpack(frames[11][1]))
+        for index, value in ((1, 2), (2, 3), (3, 5), (4, 101), (5, 361)):
+            changed = values.copy()
+            changed[index] = value
+            self.assertIsNone(parse_calibration(CALIBRATION.pack(*changed)))
+    def test_generated_python_codec_matches_the_reference_bytes(self):
+        # Encode, decode e re-encode para levar os vetores pelos dois sentidos.
+        for name, values in ENCODER_VECTORS.items():
+            with self.subTest(message="EncoderTelemetry", vector=name):
+                message = encoder_message(values)
+                payload = bytes(message.encode())
+                self.assertEqual(payload.hex(), ENCODER_REFERENCE_BYTES[name])
+                decoded = EncoderTelemetry()
+                decoded.decode(payload)
+                self.assertEqual(encoder_values(decoded), values)
+                self.assertEqual(bytes(decoded.encode()), payload)
+        for name, values in BURST_VECTORS.items():
+            with self.subTest(message="BurstTelemetry", vector=name):
+                message = burst_message(values)
+                payload = bytes(message.encode())
+                self.assertEqual(payload.hex(), BURST_REFERENCE_BYTES[name])
+                decoded = BurstTelemetry()
+                decoded.decode(payload)
+                self.assertEqual(burst_values(decoded), values)
+                self.assertEqual(bytes(decoded.encode()), payload)
+
+    def test_generated_c_codec_matches_python_in_both_directions(self):
+        for name, values in ENCODER_VECTORS.items():
+            with self.subTest(message="EncoderTelemetry", vector=name):
+                python_payload = bytes(encoder_message(values).encode())
+                native_payload = self.run_codec_probe("encode-encoder", *map(str, values))
+                self.assertEqual(native_payload, python_payload)
+                self.assertEqual(native_payload.hex(), ENCODER_REFERENCE_BYTES[name])
+                # O C decodifica e recodifica o payload do Python sem alterá-lo.
+                self.assertEqual(self.run_codec_probe("echo-encoder", python_payload.hex()),
+                                 python_payload)
+        for name, values in BURST_VECTORS.items():
+            with self.subTest(message="BurstTelemetry", vector=name):
+                python_payload = bytes(burst_message(values).encode())
+                native_payload = self.run_codec_probe("encode-burst", *map(str, values))
+                self.assertEqual(native_payload, python_payload)
+                self.assertEqual(native_payload.hex(), BURST_REFERENCE_BYTES[name])
+                self.assertEqual(self.run_codec_probe("echo-burst", python_payload.hex()),
+                                 python_payload)
+
+    def test_flat_telemetry_codec_uses_the_generated_encoder_telemetry(self):
+        # telemetry.py, serial_fixtures e benchmark_bench usam a tupla plana;
+        # ela precisa codificar exatamente como o codec gerado.
+        self.assertEqual(TELEMETRY.size, EncoderTelemetry.BYTES_LENGTH)
+        for name, values in ENCODER_VECTORS.items():
+            with self.subTest(vector=name):
+                generated = bytes(encoder_message(values).encode())
+                self.assertEqual(TELEMETRY.pack(*values), generated)
+                self.assertEqual(TELEMETRY.unpack(generated), values)
+
+    def test_generated_codecs_match_the_schema_and_reproduce(self):
+        schema = ROOT / "proto/telemetry.bitproto"
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            for folder in (first, second):
+                subprocess.run(["bitproto", "-O", "--endian=little", "c", str(schema), folder],
+                               check=True, capture_output=True)
+                subprocess.run(["bitproto", "py", str(schema), folder],
+                               check=True, capture_output=True)
+            first, second = Path(first), Path(second)
             for name in ("telemetry_bp.h", "telemetry_bp.c"):
-                self.assertEqual(
-                    (Path(folder) / name).read_bytes(), (ROOT / "src/telemetry/generated" / name).read_bytes()
-                )
+                self.assertEqual((first / name).read_bytes(), (second / name).read_bytes())
+                self.assertEqual((first / name).read_bytes(),
+                                 (ROOT / "src/telemetry/generated" / name).read_bytes())
+            first_codec = prepare_python_codec((first / "telemetry_bp.py").read_bytes())
+            self.assertEqual(first_codec,
+                             prepare_python_codec((second / "telemetry_bp.py").read_bytes()))
+            self.assertEqual(first_codec,
+                             (ROOT / "pendulum_bench/telemetry_bp.py").read_bytes())
+
+    def test_installed_package_loads_the_generated_codec_outside_the_repository(self):
+        code = ("import pendulum_bench.telemetry_bp as codec\n"
+                "from pendulum_bench.telemetry_bp import BurstTelemetry, EncoderTelemetry\n"
+                "print(codec.__file__)\n"
+                "print(BurstTelemetry.BYTES_LENGTH, EncoderTelemetry.BYTES_LENGTH)")
+        environment = {name: value for name, value in os.environ.items() if name != "PYTHONPATH"}
+        with tempfile.TemporaryDirectory() as folder:
+            output = subprocess.run([sys.executable, "-c", code], cwd=folder,
+                                    env=environment, capture_output=True, text=True)
+        if output.returncode != 0:
+            self.fail(f"o pacote instalado não importou o codec fora do repositório: "
+                      f"{output.stderr.strip()}")
+        module_path, sizes = output.stdout.splitlines()[:2]
+        self.assertEqual(Path(module_path).name, "telemetry_bp.py")
+        self.assertEqual(Path(module_path).parent.name, "pendulum_bench")
+        self.assertEqual(sizes, "18 99")
 
 
 if __name__ == "__main__":

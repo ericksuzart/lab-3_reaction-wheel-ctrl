@@ -3,12 +3,13 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "generated/telemetry_bp.h"
+#include "telemetry/generated/telemetry_bp.h"
 
 // COBS divide sequências de 254 bytes não nulos em blocos; capacidade limitada.
 static constexpr std::size_t serial_packet_capacity = 384;
 static constexpr std::size_t serial_payload_capacity = BYTES_LENGTH_SETTINGS_SNAPSHOT;
-static_assert(serial_payload_capacity + 6 + (serial_payload_capacity + 6) / 254 + 3 <= serial_packet_capacity &&
+static_assert(serial_payload_capacity + 5 + (serial_payload_capacity + 5) / 254 + 3 <=
+                  serial_packet_capacity &&
                 BYTES_LENGTH_ENCODER_TELEMETRY <= serial_payload_capacity &&
                 BYTES_LENGTH_WIRE_MOTOR_DIAGNOSTIC <= serial_payload_capacity &&
                 BYTES_LENGTH_WIRE_MOTOR_DRIVE_DIAGNOSTIC <= serial_payload_capacity,
@@ -41,19 +42,19 @@ inline SerialPacket frame_message(uint8_t type, const uint8_t * message, std::si
     {
         return packet;
     }
-    uint8_t payload[serial_payload_capacity + 6] = {'P', 'B', PROTOCOL_VERSION, type};
+    uint8_t payload[serial_payload_capacity + 5] = {'P', 'B', type};
     for (std::size_t index = 0; index < length; ++index)
     {
-        payload[4 + index] = message[index];
+        payload[3 + index] = message[index];
     }
-    const uint16_t crc = serial_crc(payload, length + 4);
-    payload[length + 4] = static_cast<uint8_t>(crc);
-    payload[length + 5] = static_cast<uint8_t>(crc >> 8);
+    const uint16_t crc = serial_crc(payload, length + 3);
+    payload[length + 3] = static_cast<uint8_t>(crc);
+    payload[length + 4] = static_cast<uint8_t>(crc >> 8);
     // Zero inicial permite recuperar o primeiro quadro após logs de boot ou ruído.
     std::size_t code_index = 1;
     std::size_t output = 2;
     uint8_t code = 1;
-    for (std::size_t index = 0; index < length + 6; ++index)
+    for (std::size_t index = 0; index < length + 5; ++index)
     {
         if (payload[index] == 0)
         {
@@ -103,10 +104,10 @@ inline std::size_t unframe_message(const uint8_t * encoded, std::size_t length, 
             payload[output++] = 0;
         }
     }
-    if (output < 6 || payload[0] != 'P' || payload[1] != 'B' || payload[2] != PROTOCOL_VERSION)
+    if (output < 5 || payload[0] != 'P' || payload[1] != 'B')
     {
         return 0;
     }
     const uint16_t crc = payload[output - 2] | (static_cast<uint16_t>(payload[output - 1]) << 8);
-    return crc == serial_crc(payload, output - 2) ? output - 6 : 0;
+    return crc == serial_crc(payload, output - 2) ? output - 5 : 0;
 }

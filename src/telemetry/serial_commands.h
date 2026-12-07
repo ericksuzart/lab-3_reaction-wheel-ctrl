@@ -1,11 +1,12 @@
 #pragma once
 
-#include <algorithm>
-#include <array>
+#include <cstddef>
+#include <cstdint>
 
 #include "config/bench_settings.h"
 #include "config/motor_command.h"
-#include "serial_framing.h"
+#include "encoders/encoder_calibration.h"
+#include "telemetry/serial_framing.h"
 
 enum class SettingsAction
 {
@@ -23,9 +24,23 @@ enum class SettingsAction
     ARM,
     SPIN,
     MOTOR,
+    CALIBRATION,  // Encoder, modo, iniciar/cancelar e gravação condicionada.
     BURST,        // Rajada de telemetria de alta taxa por 2 s (sem payload extra).
     SAVE_BALANCE  // Interno: não é aceito pelo parser de comandos da bancada.
 };
+
+// Ações aceitas pela UART da bancada; STATUS e SAVE_BALANCE são internos.
+inline bool is_wire_action(SettingsAction action)
+{
+    return action == SettingsAction::GET || action == SettingsAction::SET ||
+           action == SettingsAction::SAVE || action == SettingsAction::ENABLE ||
+           action == SettingsAction::DISABLE || action == SettingsAction::CALIBRATE ||
+           action == SettingsAction::HEARTBEAT || action == SettingsAction::MEASURE_RL ||
+           action == SettingsAction::MEASURE_KV || action == SettingsAction::TEST_DRIVE ||
+           action == SettingsAction::ARM || action == SettingsAction::SPIN ||
+           action == SettingsAction::MOTOR || action == SettingsAction::CALIBRATION ||
+           action == SettingsAction::BURST;
+}
 
 struct SettingsCommand
 {
@@ -33,81 +48,24 @@ struct SettingsCommand
     uint32_t request_id = 0;
     BenchSettings settings;
     MotorCommand motor{};
+    EncoderCalibrationRequest calibration{};
 };
 
 class SerialCommandParser
 {
    public:
-    bool feed(uint8_t byte, SettingsCommand & command)
-    {
-        if (byte != 0)
-        {
-            if (length == sizeof(buffer))
-            {
-                discarding = true;
-            }
-            if (!discarding)
-            {
-                buffer[length++] = byte;
-            }
-            return false;
-        }
-        uint8_t payload[serial_packet_capacity]{};
-        const std::size_t size = discarding ? 0 : unframe_message(buffer, length, payload);
-        length = 0;
-        discarding = false;
-        if ((size != BYTES_LENGTH_BENCH_COMMAND && size != BYTES_LENGTH_BENCH_SETTINGS_COMMAND &&
-             size != BYTES_LENGTH_BENCH_MOTOR_COMMAND) ||
-            payload[3] != MSG_COMMAND)
-        {
-            return false;
-        }
-        BenchCommand header{};
-        DecodeBenchCommand(&header, payload + 4);
-        const auto action = static_cast<SettingsAction>(header.action);
-        const bool set = action == SettingsAction::SET;
-        const bool motor = action == SettingsAction::MOTOR;
-        // SAVE_BALANCE é interno e fica acima de BURST; STATUS não vem da bancada.
-        if (action > SettingsAction::BURST || action == SettingsAction::STATUS ||
-            size != (set ? BYTES_LENGTH_BENCH_SETTINGS_COMMAND :
-                     motor ? BYTES_LENGTH_BENCH_MOTOR_COMMAND : BYTES_LENGTH_BENCH_COMMAND))
-        {
-            return false;
-        }
-        command = {};
-        command.action = action;
-        command.request_id = header.request_id;
-        if (motor)
-        {
-            BenchMotorCommand message{};
-            DecodeBenchMotorCommand(&message, payload + 4);
-            const auto & value = message.motor;
-            command.motor = {static_cast<MotorMode>(value.mode), value.torque_unm,
-                value.speed_mrad_s, value.position_mrad, value.torque_limit_unm,
-                value.speed_limit_mrad_s, value.velocity_kp_micro, value.velocity_ki_micro,
-                value.position_kp_milli};
-            return true;
-        }
-        if (!set)
-            return true;
-        BenchSettingsCommand message{};
-        DecodeBenchSettingsCommand(&message, payload + 4);
-        std::array<int32_t, 48> values{};
-        std::copy(
-          std::begin(message.settings.values), std::end(message.settings.values), values.begin());
-        command.settings =
-          settings_from_values(static_cast<ReadMode>(message.settings.read_mode), values);
-        std::copy(std::begin(message.settings.motor_adc_correction_mv),
-                  std::end(message.settings.motor_adc_correction_mv),
-                  command.settings.motor_adc_correction_mv.begin());
-        std::copy(std::begin(message.settings.pendulum_adc_correction_mv),
-                  std::end(message.settings.pendulum_adc_correction_mv),
-                  command.settings.pendulum_adc_correction_mv.begin());
-        // SET recebe INVALID na task; GET/SAVE não dependem dos ajustes.
-        return true;
-    }
+    bool feed(uint8_t byte, SettingsCommand & command);
 
    private:
+    static std::size_t expected_command_size(SettingsAction action);
+
+    static void decode_motor_command(uint8_t * payload, SettingsCommand & command);
+
+    static bool decode_calibration_command(uint8_t * payload, SettingsCommand & command);
+
+    static void decode_settings_command(uint8_t * payload, SettingsCommand & command);
+
+    // Montagem do quadro atual; discarding descarta o restante após overflow.
     uint8_t buffer[serial_packet_capacity]{};
     std::size_t length = 0;
     bool discarding = false;

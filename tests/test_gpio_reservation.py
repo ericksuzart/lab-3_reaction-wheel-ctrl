@@ -53,11 +53,18 @@ class GpioReservationTests(unittest.TestCase):
                 self.assertNotEqual(symbol.str_value, "0")
                 symbol.unset_value()
 
-    def test_project_kconfig_contains_only_hardware_assignments(self):
+    def test_project_kconfig_contains_only_hardware_and_compile_time_assignments(self):
         names = {symbol.name for symbol in self.configuration.unique_defined_syms
                  if any(Path(node.filename).resolve() == PROJECT_ROOT / "src/Kconfig.projbuild"
                         for node in symbol.nodes)}
-        self.assertEqual(names, {"BLINK_GPIO", "ENCODER1_ADC_GPIO", "ENCODER2_ADC_GPIO"})
+        self.assertEqual(
+            names, {"BLINK_GPIO", "ENCODER1_ADC_GPIO", "ENCODER2_ADC_GPIO", "CONTROL_TICK_US"}
+        )
+        tick = self.configuration.syms["CONTROL_TICK_US"]
+        self.assertEqual(tick.str_value, "100")
+        tick.set_value("10")
+        self.assertNotEqual(tick.str_value, "10")
+        tick.unset_value()
         board_kconfig = PROJECT_ROOT / "components/mks_dual_foc_v32/Kconfig.projbuild"
         board_names = {symbol.name for symbol in self.configuration.unique_defined_syms
                        if any(Path(node.filename).resolve() == board_kconfig

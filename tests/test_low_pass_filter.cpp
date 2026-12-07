@@ -16,8 +16,8 @@ constexpr uint32_t measurement_block_samples = 20000;
 
 // O filtro armazena e processa em float. As tolerâncias de resposta foram
 // medidas no erro real contra a curva analítica: abaixo de 3,5e-7 nos cortes
-// usuais e até 2,4e-3 em fc/fs=0,001, onde os polos de ordem alta ficam a
-// ~1e-3 do círculo unitário e o ganho DC de cada seção depende de 1+a1+a2.
+// usuais e até 2,4e-3 em fc/fs=0,001, onde os polos de ordem alta ficam
+// próximos do círculo unitário e o ganho DC de cada seção depende de 1+a1+a2.
 std::complex<double> measure_response(LowPassFilter filter,
                                       double normalized_frequency,
                                       double settling_tolerance)
@@ -25,9 +25,8 @@ std::complex<double> measure_response(LowPassFilter filter,
     // Blocos de 20000 amostras dão ciclos inteiros nas frequências usadas
     // abaixo, evitando vazamento espectral. O transiente é descartado por
     // blocos: mede-se até dois blocos consecutivos concordarem. Isso cobre
-    // ordens altas em cortes pequenos, em que o polo mais lento de 10ª ordem
-    // fica a ~1e-3 do círculo unitário e leva dezenas de milhares de amostras
-    // para decair.
+    // ordens altas em cortes pequenos, em que o polo mais lento fica próximo
+    // do círculo unitário e leva dezenas de milhares de amostras para decair.
     constexpr uint32_t maximum_blocks = 8;
     std::complex<double> previous{};
     for (uint32_t block = 0; block < maximum_blocks; ++block)
@@ -142,7 +141,7 @@ void test_fir_cutoff_and_linear_phase()
         assert(std::abs(std::abs(response) - M_SQRT1_2) < 5e-7);
         // Simetria dos coeficientes implica atraso order/2, inclusive meio
         // período para ordens ímpares. Retirar essa fase deixa resposta real;
-        // o resíduo medido em float ficou abaixo de 7e-8.
+        // a tolerância de 2e-7 cobre o erro residual em float.
         const auto delay_correction = std::polar(1.0, M_PI * parameters.cutoff * parameters.order);
         const auto corrected = response * delay_correction;
         assert(std::abs(corrected.imag()) < 2e-7);
@@ -210,7 +209,7 @@ void test_dc_reset_and_invalid_samples()
             assert(filter.configure(type, order, 100.0, 1000));
             assert(filter.process(73.25) == 73.25);
             // Em float o repouso de DC acumula alguns ulps em 73,25 (~9e-6 por
-            // operação); o pior erro medido nas ordens 1..10 foi 3,8e-5.
+            // operação); a tolerância de 5e-4 cobre o acúmulo nas ordens 1..3.
             for (int index = 0; index < 1000; ++index)
                 assert(std::abs(filter.process(73.25) - 73.25) < 5e-4);
             LowPassFilter uninterrupted = filter;
@@ -239,10 +238,10 @@ void test_orders_and_stability()
         }
     }
 
-    // IIR: 1..10 aceitas nos cortes típicos; 0 e 11 rejeitadas. A decisão
+    // IIR: 1..3 aceitas nos cortes típicos; 0, 4 e 11 rejeitadas. A decisão
     // ímpar/par cobre a seção de 1ª ordem das ordens ímpares.
-    assert(LowPassFilter::maximum_iir_order == 10);
-    for (uint32_t order = 1; order <= 10; ++order)
+    assert(LowPassFilter::maximum_iir_order == 3);
+    for (uint32_t order = 1; order <= 3; ++order)
     {
         for (const double cutoff : {1.0, 10.0, 25.0, 100.0, 220.0, 300.0, 490.0})
             assert(LowPassFilter::can_configure(FilterType::IIR, order, cutoff, 1000));
@@ -261,7 +260,14 @@ void test_orders_and_stability()
             assert(std::abs(filter.process(0.0)) < 1e-10);
         }
     }
+    // A 3ª ordem ocupa duas seções (uma de 1ª ordem e uma de 2ª ordem),
+    // exigindo capacidade para duas entradas em sections_.
+    LowPassFilter third_order;
+    assert(third_order.configure(FilterType::IIR, 3, 100.0, 1000));
+    for (uint32_t index = 0; index < 10000; ++index)
+        assert(std::isfinite(third_order.process(index % 2 == 0 ? 1.0 : -1.0)));
     assert(!LowPassFilter::can_configure(FilterType::IIR, 0, 100.0, 1000));
+    assert(!LowPassFilter::can_configure(FilterType::IIR, 4, 100.0, 1000));
     assert(!LowPassFilter::can_configure(FilterType::IIR, 11, 100.0, 1000));
 }
 

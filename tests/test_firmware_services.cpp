@@ -5,17 +5,19 @@
 #include <string>
 #include <vector>
 
+#include "config/bench_settings.h"
 #include "encoders/AS5600_driver.h"
 #include "encoders/acquisition_schedule.h"
 #include "encoders/angle_math.h"
 #include "storage/NVSManager.h"
+#include "storage/firmware_storage.h"
 
 static FakeDevice devices[2];
 static uint8_t config_high[2]{};
 static int measured_mv = 1650;
 static int adc_reads = 0;
 static int configuration_reads = 0;  // Transações de leitura de CONF (0x07).
-static int bus_resets = 0;             // i2c_master_bus_reset após falhas seguidas.
+static int bus_resets = 0;           // i2c_master_bus_reset após falhas seguidas.
 static int64_t clock_us = 0;
 static esp_err_t create_error = ESP_OK;
 static esp_err_t init_error = ESP_OK;
@@ -197,8 +199,6 @@ void nvs_close(nvs_handle_t)
     pending.clear();
 }
 
-#include "settings_loader.h"
-
 static void test_nvs()
 {
     NVSManager manager("pendulum");
@@ -212,17 +212,17 @@ static void test_nvs()
     calibration.motor_supply_mv = 24000;
     calibration.motor_filter_cutoff_hz = 30;
     calibration.pendulum_filter_cutoff_hz = 12;
-    assert(manager.save_blob(settings_key, &calibration, sizeof(calibration)) ==
+    assert(manager.save_blob(firmware_settings_key, &calibration, sizeof(calibration)) ==
            ESP_ERR_INVALID_STATE);
     assert(manager.init() == ESP_OK);
     size_t length = sizeof(calibration);
     BenchSettings loaded;
     assert(manager.load_blob("missing", &loaded, length) == ESP_ERR_NVS_NOT_FOUND);
     assert(closes == 1);
-    assert(manager.save_blob(settings_key, &calibration, sizeof(calibration)) == ESP_OK);
+    assert(manager.save_blob(firmware_settings_key, &calibration, sizeof(calibration)) == ESP_OK);
     NVSManager reboot("pendulum");
     assert(reboot.init() == ESP_OK);
-    assert(reboot.load_blob(settings_key, &loaded, length) == ESP_OK);
+    assert(reboot.load_blob(firmware_settings_key, &loaded, length) == ESP_OK);
     assert(length == sizeof(calibration));
     assert(std::memcmp(&loaded, &calibration, length) == 0);
     assert(loaded.motor_supply_mv == 24000);
@@ -230,26 +230,27 @@ static void test_nvs()
     const auto saved = stored;
     calibration.motor_min_mv = 400;
     commit_error = ESP_FAIL;
-    assert(manager.save_blob(settings_key, &calibration, sizeof(calibration)) == ESP_FAIL);
+    assert(manager.save_blob(firmware_settings_key, &calibration, sizeof(calibration)) == ESP_FAIL);
     assert(stored == saved && pending.empty());
     commit_error = ESP_OK;
     const int committed_before = commits;
     write_error = ESP_FAIL;
-    assert(manager.save_blob(settings_key, &calibration, sizeof(calibration)) == ESP_FAIL);
+    assert(manager.save_blob(firmware_settings_key, &calibration, sizeof(calibration)) == ESP_FAIL);
     assert(commits == committed_before && pending.empty());
     write_error = ESP_OK;
     open_error = ESP_FAIL;
     const int closed_before = closes;
-    assert(manager.load_blob(settings_key, &loaded, length) == ESP_FAIL);
-    assert(manager.save_blob(settings_key, &calibration, sizeof(calibration)) == ESP_FAIL);
+    assert(manager.load_blob(firmware_settings_key, &loaded, length) == ESP_FAIL);
+    assert(manager.save_blob(firmware_settings_key, &calibration, sizeof(calibration)) == ESP_FAIL);
     assert(closes == closed_before);
     open_error = ESP_OK;
-    assert(manager.save_blob(settings_key, nullptr, 2) == ESP_ERR_INVALID_ARG);
+    assert(manager.save_blob(firmware_settings_key, nullptr, 2) == ESP_ERR_INVALID_ARG);
     length = 1;
-    assert(manager.load_blob(settings_key, &loaded, length) == ESP_ERR_NVS_INVALID_LENGTH);
+    assert(manager.load_blob(firmware_settings_key, &loaded, length) == ESP_ERR_NVS_INVALID_LENGTH);
     init_error = ESP_ERR_NVS_NEW_VERSION_FOUND;
     assert(reboot.init() == init_error);
-    assert(reboot.save_blob(settings_key, &calibration, sizeof(calibration)) == init_error);
+    assert(reboot.save_blob(firmware_settings_key, &calibration, sizeof(calibration)) ==
+           init_error);
     assert(stored == saved);  // Falha de inicialização não apaga calibrações.
     init_error = ESP_OK;
     assert(manager.init() == ESP_OK);
@@ -266,7 +267,7 @@ static void assert_default_settings(const BenchSettings & settings)
 
 static void test_settings_loader_and_signed_calibration()
 {
-    assert(std::strcmp(settings_key, "settings_v11") == 0);
+    assert(std::strcmp(firmware_settings_key, "settings") == 0);
     stored.clear();
     pending.clear();
     NVSManager manager("pendulum");
@@ -287,27 +288,38 @@ static void test_settings_loader_and_signed_calibration()
     calibrated.pendulum_rate_cutoff_hz = 9;
 
     // O registro atual conserva a faixa REDUCED e a tabela ADC da haste.
-    assert(manager.save_blob("settings_v11", &calibrated, sizeof(calibrated)) == ESP_OK);
-    const int committed_v11 = commits;
-    auto loaded = load_settings();
+    assert(manager.save_blob("settings", &calibrated, sizeof(calibrated)) == ESP_OK);
+    const BalanceCalibration analog_balance{1, 40, 120};
+    const BalanceCalibration i2c_balance{1, 41, -300};
+    const MotorAlignment alignment{1, 123, 456, 7, 0.25F, 1.0F};
+    assert(manager.save_blob("balance_adc", &analog_balance, sizeof(analog_balance)) == ESP_OK);
+    assert(manager.save_blob("balance_i2c", &i2c_balance, sizeof(i2c_balance)) == ESP_OK);
+    assert(manager.save_blob("motor_align", &alignment, sizeof(alignment)) == ESP_OK);
+    const int committed = commits;
+    FirmwareStorage storage;
+    const auto initial = storage.load();
+    auto loaded = initial.settings;
     assert(std::memcmp(&loaded, &calibrated, sizeof(loaded)) == 0);
-    assert(commits == committed_v11);  // Boot lê; o commit exige SAVE.
+    assert(initial.balance[0].reference_mdeg == analog_balance.reference_mdeg);
+    assert(initial.balance[1].reference_mdeg == i2c_balance.reference_mdeg);
+    assert(std::memcmp(&initial.alignment, &alignment, sizeof(alignment)) == 0);
+    assert(commits == committed);  // Boot lê; o commit exige SAVE.
 
-    // Registros de versões anteriores são ignorados no boot; não há migração.
+    // Chaves de outros formatos são ignoradas no boot; não há migração.
     stored.clear();
     auto older = calibrated;
     assert(manager.save_blob("settings_v10", &older, sizeof(older)) == ESP_OK);
     const int committed_legacy = commits;
-    loaded = load_settings();
+    loaded = storage.load().settings;
     assert_default_settings(loaded);
     assert(commits == committed_legacy);
 
     // Blob truncado sob a chave atual também é rejeitado.
     stored.clear();
-    assert(manager.save_blob(settings_key, &calibrated,
-                             offsetof(BenchSettings, filter_type)) == ESP_OK);
+    assert(manager.save_blob(
+             firmware_settings_key, &calibrated, offsetof(BenchSettings, filter_type)) == ESP_OK);
     const int committed_truncated = commits;
-    loaded = load_settings();
+    loaded = storage.load().settings;
     assert_default_settings(loaded);
     assert(commits == committed_truncated);
 
@@ -316,9 +328,9 @@ static void test_settings_loader_and_signed_calibration()
     auto invalid = calibrated;
     invalid.motor_min_mv = -501;
     assert(!valid_settings(invalid));
-    assert(manager.save_blob(settings_key, &invalid, sizeof(invalid)) == ESP_OK);
+    assert(manager.save_blob(firmware_settings_key, &invalid, sizeof(invalid)) == ESP_OK);
     const int committed_invalid = commits;
-    loaded = load_settings();
+    loaded = storage.load().settings;
     assert_default_settings(loaded);
     assert(commits == committed_invalid);
 
@@ -336,8 +348,9 @@ static void test_encoder_outputs()
     BenchSettings settings;
     devices[0].config = 0xcf;  // FULL, com outros bits configurados.
     devices[1].config = 0xee;  // PWM, com outros bits configurados.
-    assert(motor.init({13, 0, 23, 5}, &measured_mv, settings, true) == ESP_OK);
-    assert(pendulum.init({15, 1, 19, 18}, &measured_mv, settings, false) == ESP_OK);
+    assert(motor.init({13, 0, 23, 5}, &measured_mv, motor_encoder_settings(settings)) == ESP_OK);
+    assert(pendulum.init({15, 1, 19, 18}, &measured_mv, pendulum_encoder_settings(settings)) ==
+           ESP_OK);
     assert(motor.read_angle().error == ESP_ERR_NOT_FINISHED);
     assert(pendulum.read_angle().error == ESP_ERR_NOT_FINISHED);
     // Os dois encoders ficam em OUT REDUCED (10–90% VCC) no modo analógico.
@@ -364,7 +377,7 @@ static void test_encoder_outputs()
     const int reads_before = adc_reads;
     const auto transient = motor.read_angle();
     assert(transient.valid && transient.error == ESP_OK);  // CONF é diagnóstico
-    assert(adc_reads > reads_before);                     // ADC continua sendo lido
+    assert(adc_reads > reads_before);                      // ADC continua sendo lido
     // A referência de comparação é independente do ADC: a falha de CONF não
     // apaga a última leitura I2C válida guardada para a curva verde.
     assert(transient.i2c_valid);
@@ -375,20 +388,20 @@ static void test_encoder_outputs()
     assert(motor.read_angle().valid && devices[0].config == 0xdc);
     settings.motor_min_mv = 400;
     settings.motor_max_mv = 2800;
-    assert(motor.prepare_settings(settings) == ESP_OK);
-    motor.commit_settings(settings);
+    assert(motor.prepare_settings(motor_encoder_settings(settings)) == ESP_OK);
+    motor.commit_settings(motor_encoder_settings(settings));
     measured_mv = 1600;
     assert(std::abs(motor.read_angle().angle_rad - full_turn_rad / 2) < 1e-6);
     auto failing = settings;
     failing.i2c_hz = 100000;
     create_error = ESP_FAIL;
-    assert(motor.prepare_settings(failing) == ESP_FAIL);
+    assert(motor.prepare_settings(motor_encoder_settings(failing)) == ESP_FAIL);
     motor.cancel_settings();
     assert(motor.read_angle().valid);  // Recursos ativos sobreviveram à falha.
     create_error = ESP_OK;
     settings.read_mode = ReadMode::I2C;
-    assert(motor.prepare_settings(settings) == ESP_OK);
-    motor.commit_settings(settings);
+    assert(motor.prepare_settings(motor_encoder_settings(settings)) == ESP_OK);
+    motor.commit_settings(motor_encoder_settings(settings));
     const auto i2c_sample = motor.read_angle();
     assert(i2c_sample.valid && i2c_sample.voltage_mv == -1);
     assert(i2c_sample.raw_angle_rad == i2c_sample.angle_rad);
@@ -401,8 +414,8 @@ static void test_encoder_outputs()
     assert(devices[0].writes == writes_before_i2c);
     devices[0].write_error = ESP_OK;
     settings.read_mode = ReadMode::ANALOG;
-    assert(motor.prepare_settings(settings) == ESP_OK);
-    motor.commit_settings(settings);
+    assert(motor.prepare_settings(motor_encoder_settings(settings)) == ESP_OK);
+    motor.commit_settings(motor_encoder_settings(settings));
 
     // Falhas transitórias de CONF não invalidam a amostra; a checagem reagenda.
     devices[0].read_error = ESP_ERR_INVALID_STATE;
@@ -425,8 +438,8 @@ static void test_encoder_outputs()
     assert(std::strcmp(diagnostic_sample.stage, "SETTLING") == 0);
     assert(diagnostic_sample.config_register == 0xdc);
     settings.read_mode = ReadMode::I2C;
-    assert(motor.prepare_settings(settings) == ESP_OK);
-    motor.commit_settings(settings);
+    assert(motor.prepare_settings(motor_encoder_settings(settings)) == ESP_OK);
+    motor.commit_settings(motor_encoder_settings(settings));
     devices[0].status_error = ESP_ERR_INVALID_STATE;
     diagnostic_sample = motor.read_angle();
     assert(std::strcmp(diagnostic_sample.stage, "STATUS_READ") == 0);
@@ -463,6 +476,47 @@ static void test_encoder_outputs()
     assert(diagnostic_sample.magnet_status == 0x67);
 }
 
+// Confere a projeção por canal em bench_settings (campos e fases de
+// manutenção de motor e haste).
+static void test_encoder_settings_projection()
+{
+    BenchSettings settings;
+    settings.motor_period_us = 1111;
+    settings.pendulum_period_us = 2222;
+    settings.motor_filter_cutoff_hz = 7;
+    settings.pendulum_filter_cutoff_hz = 9;
+    settings.motor_min_mv = 111;
+    settings.motor_max_mv = 2111;
+    settings.pendulum_min_mv = 222;
+    settings.pendulum_max_mv = 2222;
+    settings.motor_zero_mdeg = 11111;
+    settings.pendulum_zero_mdeg = 22222;
+    settings.motor_reverse = 1;
+    settings.pendulum_reverse = 0;
+    settings.motor_adc_correction_mv[3] = 7;
+    settings.pendulum_adc_correction_mv[4] = -9;
+
+    const EncoderSettings motor = motor_encoder_settings(settings);
+    const EncoderSettings pendulum = pendulum_encoder_settings(settings);
+    assert(motor.period_us == settings.motor_period_us);
+    assert(pendulum.period_us == settings.pendulum_period_us);
+    assert(motor.filter_cutoff_hz == settings.motor_filter_cutoff_hz);
+    assert(pendulum.filter_cutoff_hz == settings.pendulum_filter_cutoff_hz);
+    assert(motor.min_mv == settings.motor_min_mv && motor.max_mv == settings.motor_max_mv);
+    assert(pendulum.min_mv == settings.pendulum_min_mv);
+    assert(pendulum.max_mv == settings.pendulum_max_mv);
+    assert(motor.zero_mdeg == settings.motor_zero_mdeg);
+    assert(pendulum.zero_mdeg == settings.pendulum_zero_mdeg);
+    assert(motor.reverse && !pendulum.reverse);
+    assert(motor.adc_correction_mv == settings.motor_adc_correction_mv);
+    assert(pendulum.adc_correction_mv == settings.pendulum_adc_correction_mv);
+    assert(motor.schedule.reference_phase_us == 25000);
+    assert(pendulum.schedule.reference_phase_us == 75000);
+    assert(motor.schedule.config_phase_us == 0);
+    assert(pendulum.schedule.config_phase_us == 50000);
+    assert(!motor.schedule.stagger_reference && pendulum.schedule.stagger_reference);
+}
+
 static void test_encoder_filters()
 {
     AS5600_driver motor;
@@ -471,7 +525,7 @@ static void test_encoder_filters()
     settings.motor_max_mv = 2800;
     settings.oversampling = 1;
     devices[0].config = 0x10;
-    assert(motor.init({13, 0, 23, 5}, &measured_mv, settings, true) == ESP_OK);
+    assert(motor.init({13, 0, 23, 5}, &measured_mv, motor_encoder_settings(settings)) == ESP_OK);
     for (const auto type : {FilterType::IIR, FilterType::FIR})
     {
         for (uint32_t order = 1;
@@ -480,8 +534,8 @@ static void test_encoder_filters()
         {
             settings.filter_type = type;
             settings.filter_order = type == FilterType::IIR ? order : 16;
-            assert(motor.prepare_settings(settings) == ESP_OK);
-            motor.commit_settings(settings);
+            assert(motor.prepare_settings(motor_encoder_settings(settings)) == ESP_OK);
+            motor.commit_settings(motor_encoder_settings(settings));
             measured_mv = 1600;
             assert(std::abs(motor.read_angle().angle_rad - full_turn_rad / 2) < 1e-6);
             measured_mv = 2100;
@@ -503,7 +557,7 @@ static void test_encoder_filters()
             clock_us += 1000000;
             assert(std::abs(motor.read_angle().angle_rad - full_turn_rad / 4) < 1e-6);
             // Filtrar perto de 0/2pi não pode atravessar o meio da volta.
-            motor.commit_settings(settings);
+            motor.commit_settings(motor_encoder_settings(settings));
             measured_mv = 2790;
             assert(motor.read_angle().valid);
             measured_mv = 410;
@@ -512,23 +566,23 @@ static void test_encoder_filters()
         }
     }
     settings.filter_order = 2;
-    assert(motor.prepare_settings(settings) == ESP_ERR_INVALID_ARG);
+    assert(motor.prepare_settings(motor_encoder_settings(settings)) == ESP_ERR_INVALID_ARG);
     assert(motor.read_angle().valid);  // Rejeitar um filtro preserva a aquisição ativa.
     settings.filter_type = FilterType::IIR;
     settings.filter_order = LowPassFilter::maximum_iir_order + 1;
-    assert(motor.prepare_settings(settings) == ESP_ERR_INVALID_ARG);
+    assert(motor.prepare_settings(motor_encoder_settings(settings)) == ESP_ERR_INVALID_ARG);
     assert(motor.read_angle().valid);
     settings.read_mode = ReadMode::I2C;
     settings.filter_type = FilterType::FIR;
     settings.filter_order = 16;
-    assert(motor.prepare_settings(settings) == ESP_OK);
-    motor.commit_settings(settings);
+    assert(motor.prepare_settings(motor_encoder_settings(settings)) == ESP_OK);
+    motor.commit_settings(motor_encoder_settings(settings));
     assert(std::abs(motor.read_angle().angle_rad - full_turn_rad / 2) < 1e-6);
 }
 
 // O acumulador desembrulhado cresce sem limite com a roda girando: 60 s a
-// ~10,5 rad/s acumulam ~628 rad. Em float, a soma dos incrementos acumulava
-// ~4,3e-2 rad de erro; com o acumulador em double fica em ~7,4e-6 rad.
+// ~10,5 rad/s acumulam ~628 rad. O acumulador em double preserva a precisão
+// angular ao longo de muitas voltas (erro residual na casa de microrradianos).
 // O passo de 20 mV (1/120 de volta) mantém a rampa do ADC fake exata.
 static void test_continuous_rotation_precision()
 {
@@ -541,7 +595,7 @@ static void test_continuous_rotation_precision()
     devices[0].config = 0x10;  // REDUCED, sem escrita de CONF.
     devices[0].status = 0x20;
     measured_mv = 1600;
-    assert(motor.init({13, 0, 23, 5}, &measured_mv, settings, true) == ESP_OK);
+    assert(motor.init({13, 0, 23, 5}, &measured_mv, motor_encoder_settings(settings)) == ESP_OK);
 
     constexpr int sample_count = 12000;
     constexpr int reference_index = 1000;  // 5 s: transiente do filtro terminado.
@@ -566,9 +620,9 @@ static void test_continuous_rotation_precision()
                                        voltage_step_mv / range_mv * full_turn_rad;
     const double measured_difference_rad =
       static_cast<double>(angle_difference(final_angle_rad, reference_angle_rad));
-    const double error_rad = std::abs(std::remainder(measured_difference_rad - true_difference_rad,
-                                                     full_turn_rad));
-    // Medido: 4,33e-02 rad com o acumulador em float e 7,39e-06 rad com double.
+    const double error_rad =
+      std::abs(std::remainder(measured_difference_rad - true_difference_rad, full_turn_rad));
+    // O erro residual esperado em double fica bem abaixo de 5e-3 rad (~7,4e-6 rad).
     assert(error_rad < 5e-3);
 }
 
@@ -585,8 +639,9 @@ static void test_independent_encoder_cutoffs()
     devices[1] = {};
     devices[0].config = 0x10;
     devices[1].config = 0x10;
-    assert(motor.init({13, 0, 23, 5}, &measured_mv, settings, true) == ESP_OK);
-    assert(pendulum.init({15, 1, 19, 18}, &measured_mv, settings, false) == ESP_OK);
+    assert(motor.init({13, 0, 23, 5}, &measured_mv, motor_encoder_settings(settings)) == ESP_OK);
+    assert(pendulum.init({15, 1, 19, 18}, &measured_mv, pendulum_encoder_settings(settings)) ==
+           ESP_OK);
     for (const auto type : {FilterType::IIR, FilterType::FIR})
     {
         settings.filter_type = type;
@@ -595,10 +650,10 @@ static void test_independent_encoder_cutoffs()
         {
             settings.motor_filter_cutoff_hz = swapped ? 10 : 20;
             settings.pendulum_filter_cutoff_hz = swapped ? 20 : 10;
-            assert(motor.prepare_settings(settings) == ESP_OK);
-            assert(pendulum.prepare_settings(settings) == ESP_OK);
-            motor.commit_settings(settings);
-            pendulum.commit_settings(settings);
+            assert(motor.prepare_settings(motor_encoder_settings(settings)) == ESP_OK);
+            assert(pendulum.prepare_settings(pendulum_encoder_settings(settings)) == ESP_OK);
+            motor.commit_settings(motor_encoder_settings(settings));
+            pendulum.commit_settings(pendulum_encoder_settings(settings));
             measured_mv = 1600;
             assert(motor.read_angle().valid && pendulum.read_angle().valid);
             measured_mv = 2100;
@@ -617,13 +672,13 @@ static void test_independent_encoder_cutoffs()
     }
 }
 
-// A referência I2C de comparação atualiza a cada quatro amostras no modo
-// analógico: a 1ª, 5ª, 9ª... Após uma amostra com referência, consome as três
-// intermediárias e devolve a próxima, que lê a referência de verdade.
+// No modo analógico com período >= 2 ms, a referência I2C de comparação
+// atualiza no passe a cada quatro amostras (fora da conferência de CONF);
+// abaixo de 2 ms, segue a grade de 100 ms em service_reference(). Este auxiliar
+// consome as três intermediárias e devolve a amostra que lê a referência.
 static AngleSample read_reference_sample(AS5600_driver & driver)
 {
-    for (int index = 0; index < 3; ++index)
-        driver.read_angle();
+    for (int index = 0; index < 3; ++index) driver.read_angle();
     return driver.read_angle();
 }
 
@@ -639,11 +694,11 @@ static void test_i2c_comparison()
     devices[0] = {};
     devices[0].config = 0x10;
     measured_mv = 1600;
-    assert(motor.init({13, 0, 23, 5}, &measured_mv, settings, true) == ESP_OK);
+    assert(motor.init({13, 0, 23, 5}, &measured_mv, motor_encoder_settings(settings)) == ESP_OK);
 
     // A primeira amostra depois de aplicar ajustes confere CONF_H/L e pula a
     // referência I2C de comparação: somar as duas transações (~720 us) no mesmo
-    // passe encostaria na guarda de 1,5 período da aquisição de 2 ms.
+    // passe encostaria na guarda de 1,5 período do filtro angular em 2 ms.
     const int configurations_before = configuration_reads;
     const auto first = motor.read_angle();
     assert(first.valid && first.error == ESP_OK);
@@ -711,10 +766,10 @@ static void test_i2c_comparison()
 
     settings.motor_zero_mdeg = 90000;
     settings.motor_reverse = 1;
-    assert(motor.prepare_settings(settings) == ESP_OK);
+    assert(motor.prepare_settings(motor_encoder_settings(settings)) == ESP_OK);
     measured_mv = 1600;
     clock_us = (clock_us / 100000 + 1) * 100000 + 50000;
-    motor.commit_settings(settings);
+    motor.commit_settings(motor_encoder_settings(settings));
     // Depois de aplicar ajustes a 1ª amostra confere CONF e não lê a
     // referência; o helper devolve a amostra que já traz a referência.
     assert(motor.read_angle().valid);
@@ -724,8 +779,8 @@ static void test_i2c_comparison()
     assert(std::abs(adjusted.raw_angle_rad - adjusted.i2c_angle_rad) < 1e-6);
 
     settings.read_mode = ReadMode::I2C;
-    assert(motor.prepare_settings(settings) == ESP_OK);
-    motor.commit_settings(settings);
+    assert(motor.prepare_settings(motor_encoder_settings(settings)) == ESP_OK);
+    motor.commit_settings(motor_encoder_settings(settings));
     const int reads_before = devices[0].angle_reads;
     const auto digital = motor.read_angle();
     assert(digital.valid && digital.i2c_valid);
@@ -750,12 +805,11 @@ static void test_analog_acquisition_cost()
     devices[0].config = 0x10;  // REDUCED, sem watchdog: a conferência não escreve.
     devices[0].status = 0x20;
     measured_mv = 1600;
-    assert(motor.init({13, 0, 23, 5}, &measured_mv, settings, true) == ESP_OK);
+    assert(motor.init({13, 0, 23, 5}, &measured_mv, motor_encoder_settings(settings)) == ESP_OK);
     const int reads_before = devices[0].angle_reads;
     const int configurations_before = configuration_reads;
 
-    for (int index = 0; index < 8; ++index)
-        assert(motor.read_angle().valid);
+    for (int index = 0; index < 8; ++index) assert(motor.read_angle().valid);
     // A 1ª amostra confere CONF e pula a referência; a referência seguinte cai
     // na 5ª amostra. Uma transação de cada tipo por janela de 8 amostras.
     assert(devices[0].angle_reads == reads_before + 1);
@@ -765,8 +819,7 @@ static void test_analog_acquisition_cost()
     // Vencido o prazo, a conferência volta a acontecer e o ciclo de referência
     // continua a cada quatro amostras.
     clock_us += 100001;
-    for (int index = 0; index < 8; ++index)
-        assert(motor.read_angle().valid);
+    for (int index = 0; index < 8; ++index) assert(motor.read_angle().valid);
     assert(devices[0].angle_reads == reads_before + 2);
     assert(configuration_reads == configurations_before + 2);
     assert(devices[0].writes == 0);
@@ -776,7 +829,7 @@ static void test_config_checks_are_staggered()
 {
     // As conferências de CONF dos dois encoders não podem cair no mesmo passe:
     // em 2 ms, as duas transações (~660 us) somadas a uma referência I2C
-    // encostariam na guarda de 1,5 período do estimador. O motor confere na
+    // encostariam na guarda de 1,5 período do filtro angular. O motor confere na
     // grade de 100 ms; a haste, 50 ms depois.
     AS5600_driver motor, pendulum;
     BenchSettings settings;
@@ -788,8 +841,9 @@ static void test_config_checks_are_staggered()
     devices[0].config = 0x10;
     devices[1].config = 0x10;
     measured_mv = 1600;
-    assert(motor.init({13, 0, 23, 5}, &measured_mv, settings, true) == ESP_OK);
-    assert(pendulum.init({15, 1, 19, 18}, &measured_mv, settings, false) == ESP_OK);
+    assert(motor.init({13, 0, 23, 5}, &measured_mv, motor_encoder_settings(settings)) == ESP_OK);
+    assert(pendulum.init({15, 1, 19, 18}, &measured_mv, pendulum_encoder_settings(settings)) ==
+           ESP_OK);
     // Primeira leitura: os dois conferem CONF (necessário para configurar OUT
     // REDUCED) e nenhum lê a referência I2C.
     const int configurations_before = configuration_reads;
@@ -821,9 +875,9 @@ static void test_fast_acquisition_reads_the_reference_outside_the_pass()
 {
     // Abaixo de 2 ms por encoder (mais de 500 Hz) a referência I2C de
     // comparação sai do passe: a transação de ~390 us encostaria na guarda de
-    // 1,5 período. A task de aquisição a lê em service_reference(), só quando a
-    // folga até o próximo prazo comporta a transação, e as amostras seguintes
-    // levam o resultado em cache. A curva verde continua viva a 10 Hz.
+    // 1,5 período do filtro angular. A task de aquisição a lê em
+    // service_reference(), só quando a folga até o próximo prazo comporta a
+    // transação, e as amostras seguintes levam o resultado em cache (10 Hz).
     AS5600_driver motor;
     BenchSettings settings;
     settings.motor_min_mv = 400;
@@ -835,7 +889,7 @@ static void test_fast_acquisition_reads_the_reference_outside_the_pass()
     devices[0].status = 0x30;
     measured_mv = 1600;
     clock_us = 0;
-    assert(motor.init({13, 0, 23, 5}, &measured_mv, settings, true) == ESP_OK);
+    assert(motor.init({13, 0, 23, 5}, &measured_mv, motor_encoder_settings(settings)) == ESP_OK);
     const int reads_fast = devices[0].angle_reads;
     const int configs_fast = configuration_reads;
     for (int index = 0; index < 8; ++index)
@@ -890,10 +944,19 @@ static void test_fast_acquisition_reads_the_reference_outside_the_pass()
     assert(saturated.i2c_time_us > 0 && saturated.i2c_time_us < reference_us + 10000);
     measured_mv = 1600;
 
+    // Durante a calibração a aquisição força a referência mesmo fora do prazo e
+    // sem folga; sem isso a amostra carrega referência de até 100 ms e a coleta
+    // da curva (limite de 5 ms) rejeita todas as leituras.
+    const int reads_forced = devices[0].angle_reads;
+    now_us = clock_us + 1;
+    assert(motor.service_reference(now_us, now_us, true));
+    assert(devices[0].angle_reads == reads_forced + 1);
+    assert(!motor.service_reference(now_us, now_us));
+
     // No modo I2C o serviço não faz nada: a leitura principal já é a referência.
     settings.read_mode = ReadMode::I2C;
-    assert(motor.prepare_settings(settings) == ESP_OK);
-    motor.commit_settings(settings);
+    assert(motor.prepare_settings(motor_encoder_settings(settings)) == ESP_OK);
+    motor.commit_settings(motor_encoder_settings(settings));
     const int reads_before = devices[0].angle_reads;
     now_us = clock_us;
     assert(!motor.service_reference(now_us, now_us + 100000));
@@ -902,8 +965,8 @@ static void test_fast_acquisition_reads_the_reference_outside_the_pass()
     // De volta a 2 ms (500 Hz), a referência volta ao passe na 5ª amostra.
     settings.read_mode = ReadMode::ANALOG;
     settings.motor_period_us = 2000;
-    assert(motor.prepare_settings(settings) == ESP_OK);
-    motor.commit_settings(settings);
+    assert(motor.prepare_settings(motor_encoder_settings(settings)) == ESP_OK);
+    motor.commit_settings(motor_encoder_settings(settings));
     clock_us = (clock_us / 100000 + 1) * 100000 + 50000;
     assert(motor.read_angle().valid);
     const auto reference = read_reference_sample(motor);
@@ -926,7 +989,7 @@ static void test_fast_acquisition_defers_the_config_check()
     devices[0].config = 0xcf;  // FULL: a conferência precisa escrever.
     measured_mv = 1600;
     clock_us = 0;
-    assert(motor.init({13, 0, 23, 5}, &measured_mv, settings, true) == ESP_OK);
+    assert(motor.init({13, 0, 23, 5}, &measured_mv, motor_encoder_settings(settings)) == ESP_OK);
     const int configs_before = configuration_reads;
     assert(motor.read_angle().valid);  // Leitura sem conferência no passe.
     assert(configuration_reads == configs_before);
@@ -942,8 +1005,8 @@ static void test_fast_acquisition_defers_the_config_check()
     settings.motor_period_us = 2000;
     devices[0] = {};
     devices[0].config = 0x10;
-    assert(motor.prepare_settings(settings) == ESP_OK);
-    motor.commit_settings(settings);
+    assert(motor.prepare_settings(motor_encoder_settings(settings)) == ESP_OK);
+    motor.commit_settings(motor_encoder_settings(settings));
     const int configs_2ms = configuration_reads;
     assert(motor.read_angle().valid);
     assert(configuration_reads == configs_2ms + 1);
@@ -960,14 +1023,14 @@ static void test_adc_curve()
     for (unsigned index = 0; index < 31; ++index)
         settings.motor_adc_correction_mv[index] = 2 * std::min(index + 1, 31 - index);
     assert(valid_settings(settings));
-    assert(motor.init({13, 0, 23, 5}, &measured_mv, settings, true) == ESP_OK);
+    assert(motor.init({13, 0, 23, 5}, &measured_mv, motor_encoder_settings(settings)) == ESP_OK);
     for (unsigned index = 0; index <= 32; ++index)
     {
         measured_mv = 400 + 75 * index + 2 * std::min(index, 32 - index);
         auto reading = motor.read_angle();
         assert(reading.valid);
         assert(std::abs(angle_difference(reading.raw_angle_rad,
-                                        wrap_angle(index * full_turn_rad / 32))) < 1e-6);
+                                         wrap_angle(index * full_turn_rad / 32))) < 1e-6);
     }
     settings.motor_adc_correction_mv[0] = -120;
     assert(!valid_settings(settings));  // Tabela que inverte uma faixa é rejeitada.
@@ -984,27 +1047,28 @@ static void test_reduced_output_range()
     devices[1] = {};
     devices[0].config = 0xcf;  // FULL antes da configuração do driver.
     devices[1].config = 0xee;  // PWM antes da configuração do driver.
-    assert(motor.init({13, 0, 23, 5}, &measured_mv, settings, true) == ESP_OK);
-    assert(pendulum.init({15, 1, 19, 18}, &measured_mv, settings, false) == ESP_OK);
+    assert(motor.init({13, 0, 23, 5}, &measured_mv, motor_encoder_settings(settings)) == ESP_OK);
+    assert(pendulum.init({15, 1, 19, 18}, &measured_mv, pendulum_encoder_settings(settings)) ==
+           ESP_OK);
     assert(settings.pendulum_min_mv == 330 && settings.pendulum_max_mv == 2970);
     assert(motor.read_angle().error == ESP_ERR_NOT_FINISHED);
     assert(pendulum.read_angle().error == ESP_ERR_NOT_FINISHED);
     assert(devices[0].config == 0xdc && devices[1].config == 0xdc);  // REDUCED
 
     settings.oversampling = 1;
-    assert(motor.prepare_settings(settings) == ESP_OK);
-    motor.commit_settings(settings);
+    assert(motor.prepare_settings(motor_encoder_settings(settings)) == ESP_OK);
+    motor.commit_settings(motor_encoder_settings(settings));
     measured_mv = (settings.pendulum_min_mv + settings.pendulum_max_mv) / 2;
     auto sample = motor.read_angle();
     assert(sample.valid);
     assert(std::abs(sample.angle_rad - full_turn_rad / 2) < 1e-6);
 
     // Extremos nominais da faixa: 330 mV = 0° e 2970 mV = 0° (uma volta).
-    motor.commit_settings(settings);
+    motor.commit_settings(motor_encoder_settings(settings));
     measured_mv = settings.pendulum_min_mv;
     sample = motor.read_angle();
     assert(sample.valid && std::abs(angle_difference(sample.raw_angle_rad, 0.0)) < 1e-6);
-    motor.commit_settings(settings);
+    motor.commit_settings(motor_encoder_settings(settings));
     measured_mv = settings.pendulum_max_mv;
     sample = motor.read_angle();
     assert(sample.valid && std::abs(angle_difference(sample.raw_angle_rad, 0.0)) < 1e-6);
@@ -1014,7 +1078,7 @@ static void test_reduced_output_range()
     assert(nominal_raw < 4095);
 
     // Acima da faixa REDUCED a leitura falha por faixa, sem confundir com saturação.
-    motor.commit_settings(settings);
+    motor.commit_settings(motor_encoder_settings(settings));
     measured_mv = 3300;
     sample = motor.read_angle();
     assert(!sample.valid && std::strcmp(sample.stage, "ADC_RANGE") == 0);
@@ -1026,8 +1090,8 @@ static void test_reduced_output_range()
     devices[0].status = 0x20;
     devices[0].config = 0x20;  // FULL montado manualmente.
     settings.read_mode = ReadMode::I2C;
-    assert(motor.prepare_settings(settings) == ESP_OK);
-    motor.commit_settings(settings);
+    assert(motor.prepare_settings(motor_encoder_settings(settings)) == ESP_OK);
+    motor.commit_settings(motor_encoder_settings(settings));
     sample = motor.read_angle();
     assert(sample.valid && devices[0].config == 0x20);
     devices[0].config = 0x10;
@@ -1043,7 +1107,7 @@ static void test_config_i2c_errors_are_recoverable()
     devices[0] = {};
     devices[0].config = 0x10;  // Já em REDUCED, sem escrita de CONF.
     measured_mv = 1600;
-    assert(motor.init({13, 0, 23, 5}, &measured_mv, settings, true) == ESP_OK);
+    assert(motor.init({13, 0, 23, 5}, &measured_mv, motor_encoder_settings(settings)) == ESP_OK);
     assert(motor.read_angle().valid);  // CONF ok e primeira amostra válida
     const int adc_before = adc_reads;
     const int resets_before = bus_resets;
@@ -1071,12 +1135,12 @@ static void test_no_filter_bypass_at_driver()
     devices[0] = {};
     devices[0].config = 0x10;
     settings.oversampling = 1;
-    assert(motor.init({13, 0, 23, 5}, &measured_mv, settings, true) == ESP_OK);
+    assert(motor.init({13, 0, 23, 5}, &measured_mv, motor_encoder_settings(settings)) == ESP_OK);
     settings.filter_type = FilterType::NONE;
     settings.filter_order = 1;
     assert(valid_settings(settings));
-    assert(motor.prepare_settings(settings) == ESP_OK);
-    motor.commit_settings(settings);
+    assert(motor.prepare_settings(motor_encoder_settings(settings)) == ESP_OK);
+    motor.commit_settings(motor_encoder_settings(settings));
     measured_mv = 1600;
     const auto sample = motor.read_angle();
     assert(sample.valid);
@@ -1120,14 +1184,91 @@ static void test_acquisition_deadlines()
     assert(deadline_us == previous_deadline_us + 6000);
 }
 
+static void test_service_config_resets_bus_after_three_i2c_failures()
+{
+    // Caracterização: service_config() também recupera o barramento após três
+    // falhas seguidas de I2C na conferência de CONF.
+    AS5600_driver motor;
+    BenchSettings settings;
+    settings.motor_min_mv = 400;
+    settings.motor_max_mv = 2800;
+    settings.oversampling = 1;
+    settings.motor_period_us = 1000;
+    devices[0] = {};
+    devices[0].config = 0x10;
+    measured_mv = 1600;
+    clock_us = 0;
+    assert(motor.init({13, 0, 23, 5}, &measured_mv, motor_encoder_settings(settings)) == ESP_OK);
+    assert(motor.read_angle().valid);
+    const int resets_before = bus_resets;
+    devices[0].read_error = ESP_ERR_INVALID_STATE;
+    for (int attempt = 0; attempt < 3; ++attempt)
+    {
+        clock_us += 100001;
+        motor.service_config();
+    }
+    assert(bus_resets == resets_before + 1);
+    devices[0].read_error = ESP_OK;
+}
+
+static void test_config_i2c_failure_preserves_analog_filter_state()
+{
+    // Uma falha transitória de I2C na conferência de CONF não pode reiniciar o
+    // filtro IIR analógico e injetar um degrau na posição filtrada.
+    AS5600_driver pendulum;
+    BenchSettings settings;
+    settings.pendulum_min_mv = 400;
+    settings.pendulum_max_mv = 2800;
+    settings.oversampling = 1;
+    settings.pendulum_period_us = 1000;
+    settings.filter_type = FilterType::IIR;
+    settings.filter_order = 3;
+    settings.pendulum_filter_cutoff_hz = 10;
+    devices[0] = {};
+    devices[0].config = 0x10;
+    measured_mv = 1600;
+    clock_us = 0;
+    assert(pendulum.init({15, 0, 19, 18}, &measured_mv, pendulum_encoder_settings(settings)) ==
+           ESP_OK);
+    const auto initial = pendulum.read_angle();
+    assert(initial.valid);
+
+    // Aplica um degrau na leitura bruta e avança alguns ciclos para deixar o
+    // IIR3 bem abaixo do valor bruto (esp_timer_get_time avança +1000 us/chamada).
+    measured_mv = 2000;
+    AngleSample before;
+    for (int step = 0; step < 5; ++step)
+    {
+        clock_us = initial.time_us + (step + 1) * 1000LL - 1500;
+        before = pendulum.read_angle();
+        assert(before.valid);
+    }
+    assert(std::abs(angle_difference(before.raw_angle_rad, before.angle_rad)) > 0.3F);
+
+    // Simula falha transitória de I2C em service_config(): o filtro deve continuar
+    // evoluindo suavemente sem saltar para raw_angle_rad.
+    devices[0].read_error = ESP_ERR_INVALID_STATE;
+    clock_us = 50000;
+    pendulum.service_config();
+    clock_us = before.time_us + 1000 - 1500;
+    const auto after = pendulum.read_angle();
+    assert(after.valid);
+    assert(std::abs(angle_difference(after.angle_rad, before.angle_rad)) < 0.05F);
+    assert(std::abs(angle_difference(after.raw_angle_rad, after.angle_rad)) > 0.25F);
+    devices[0].read_error = ESP_OK;
+}
+
 int main()
 {
     test_acquisition_deadlines();
     test_nvs();
     test_settings_loader_and_signed_calibration();
     test_encoder_outputs();
+    test_encoder_settings_projection();
     test_encoder_filters();
     test_config_i2c_errors_are_recoverable();
+    test_service_config_resets_bus_after_three_i2c_failures();
+    test_config_i2c_failure_preserves_analog_filter_state();
     test_no_filter_bypass_at_driver();
     test_continuous_rotation_precision();
     test_independent_encoder_cutoffs();
