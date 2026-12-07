@@ -55,6 +55,10 @@ conferir a ordem de montagem.
 
 ![Modelo 3D explodido](docs/modelo_3D_explodido.png)
 
+## Vídeo do funcionamento
+
+https://github.com/user-attachments/assets/cf6fc0ed-4b62-4727-b622-7d4fd7249e0f
+
 ## Licença
 
 [LICENSE](LICENSE).
