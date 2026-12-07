@@ -228,9 +228,10 @@ em §2.54 e §3.33–3.38.
 **Captura autônoma do equilíbrio (§2.74 e §2.81).** O firmware captura a haste
 levantada manualmente quando ela permanece na janela de equilíbrio. O boot
 recupera o alinhamento e os ganhos da NVS. O heartbeat é usado para supervisionar
-os acionamentos da bancada. Abrir ou fechar uma sessão de observação e retirar
-o USB não interferem na captura autônoma. **Parar motor** inibe a captura até
-reiniciar a placa.
+os acionamentos da bancada. Uma sessão de observação pode ser aberta ou fechada
+durante a captura. No ensaio de retirada do USB, o ESP32 reiniciou e a haste
+caiu. A captura sem interrupção na montagem depende do diagnóstico em §3.58.
+**Parar motor** inibe a captura até reiniciar a placa.
 
 **Organização das tasks (06/12/2026, §2.75).** `src/main.cpp` contém o boot e
 os três laços FreeRTOS. `EncoderAcquisition`, `ControlLoop` e `BenchLink`
@@ -5174,10 +5175,27 @@ antes da correção (§3.57).
 captura com heartbeat recente, torque e ponte ativos depois do timeout,
 desarme por limite angular e timeout do `ENABLE` serial. O teste da bancada
 verifica o fechamento após `GET` sem enviar `DISABLE`. `pio run -e esp32dev`
-aprovado no Devcontainer e `pio check` sem defeitos. O build sinalizou a
-divergência já registrada entre a flash da definição da placa (4 MB) e a do
-`sdkconfig` (2 MB). Gravação e teste físico de retirada do USB com alimentação
-externa contínua estão pendentes.
+aprovado no Devcontainer, `pio check` sem defeitos e **554/554 testes** sob
+Xvfb. O build sinalizou a divergência já registrada entre a flash da definição
+da placa (4 MB) e a do `sdkconfig` (2 MB).
+
+**Ensaio físico.** O esptool gravou e verificou os hashes do perfil de 100 µs
+(`firmware.bin` com 348.416 B e SHA-256
+`4fc981fff3dc30bf845b55319355139688443d32a2f51da617f65d5bd1da45c0`). Após EN,
+a placa reportou alinhamento válido. O levantamento manual ativou o LQR com o
+monitor enviando heartbeat, sem comando `ENABLE`. Antes da retirada, o último
+quadro mostrava LQR ativo, `EN=1` da ponte, falha zero e haste a 0,24°. A
+serial retornou 11,01 s depois. O timestamp do controle passou de 40,644 s a
+8,882 s, com LQR desligado e reset `ESP_RST_WDT` (`cpu_0_reset_reason=0x10`).
+O usuário observou a queda. Houve ainda um segundo reset (`ESP_RST_SDIO`,
+`cpu_0_reset_reason=0x06`) já com o USB reconectado.
+
+Na repetição com a ponte desarmada, o relógio da placa continuou durante os
+6,01 s de interrupção da serial e o usuário observou que o LED de alimentação
+apagou ou piscou. `DISABLE` teve confirmação `OK` e a ponte terminou em `EN=0`.
+Nenhum `SET` ou `SAVE` foi enviado. Registros locais em
+`.cache/usb-autonomous/board.ndjson` e `.cache/usb-autonomous/disarmed.ndjson`.
+O ensaio de continuidade da estabilização segue reprovado (§3.58).
 
 ### 2.82 07/12/2026 — commits do trabalho pendente
 
@@ -6540,8 +6558,19 @@ evidência. As datas são as do relato ou da medição.
   enviava uma parada explícita mesmo durante uma sessão de observação.
 - **Correção.** A captura local segue as guardas de ângulo, velocidade e
   qualidade das leituras com ou sem serial. Fechar uma sessão de observação
-  encerra o heartbeat sem enviar uma parada. Evidências e pendência do ensaio
-  físico em §2.81.
+  encerra o heartbeat sem enviar uma parada. Evidências em §2.81.
+
+### 3.58 ESP32 reinicia ao retirar o USB com o pêndulo em equilíbrio (07/12/2026)
+
+- **Sintoma.** O LQR capturado localmente estabilizou a haste com o computador
+  conectado. A haste caiu quando o cabo USB saiu, com a fonte externa ligada.
+- **Evidência.** A telemetria mostra LQR ativo e falha zero antes da desconexão.
+  Ao reconectar, o tempo de atividade havia voltado e o primeiro diagnóstico
+  registrou watchdog do RTC (`0x10`). Com a ponte desarmada, a retirada não
+  reiniciou a placa nessa repetição, mas houve oscilação visível no LED.
+- **Pendente.** Medir a linha de 3,3 V e o pino `CHIP_PU/EN` do ESP32 no
+  instante da retirada do USB. Os dados disponíveis confirmam o reinício e
+  ainda não determinam o que o provocou. Ver §2.81.
 
 ## 4. Manual consolidado (referência)
 

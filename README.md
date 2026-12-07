@@ -39,14 +39,10 @@ build da imagem pelo Dockerfile. Mudanças nas dependências, no Dockerfile ou n
 
 ## Arquitetura
 
-A seção [Firmware, tasks, filas e aquisição](docs/history.md#firmware-tasks-filas-e-aquisição)
-e o diagrama [firmware.svg](docs/architecture/rendered/firmware.svg) descrevem classes, tasks e filas.
-Edite [firmware.puml](docs/architecture/diagrams/firmware.puml) e, no Devcontainer:
-
-```sh
-python3 scripts/render_architecture.py --check
-python3 scripts/render_architecture.py --format svg
-```
+O diagrama [firmware.svg](docs/architecture/rendered/firmware.svg) descreve como
+todo o sistema está organizado. Edite
+[firmware.puml](docs/architecture/diagrams/firmware.puml) e, podendo ser
+exportado com `F1` + `PlantUML: Export Current Diagram`. 
 
 ## Modelos 3D
 
