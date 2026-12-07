@@ -16,7 +16,7 @@ from pendulum_bench.settings import BenchSettings, SettingsReply
 from pendulum_bench.session import BenchSession, CONNECTION_CONNECTED
 
 
-class ContinuousControllerTests(unittest.TestCase):
+class ContinuousLqrControllerTests(unittest.TestCase):
     def test_no_duration_limit_and_first_stop_fault_survives_later_sensor_errors(self):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as directory:
@@ -24,9 +24,11 @@ class ContinuousControllerTests(unittest.TestCase):
             (folder / 'esp_err.h').write_text('#include "esp_idf.h"\n')
             program = folder / 'continuous'
             subprocess.run(['g++', '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
-                f'-I{folder}', f'-I{root / "tests/fakes"}', f'-I{root / "src"}',
+                f'-I{folder}', f'-I{root / "tests/fakes"}', f'-I{root / "src"}', f'-I{root / "include"}',
                 str(root / 'tests/test_lqr_continuous.cpp'),
-                str(root / 'src/control/Controller.cpp'), str(root / 'src/filters/low_pass_filter.cpp'),
+                str(root / 'src/control/LqrController.cpp'), str(root / 'src/filters/low_pass_filter.cpp'),
+                str(root / 'src/config/bench_settings.cpp'),
+                str(root / 'src/config/encoder_settings.cpp'),
                 '-o', str(program)], check=True, capture_output=True, text=True)
             result = subprocess.run([str(program)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)

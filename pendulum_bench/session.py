@@ -12,6 +12,7 @@ from collections import deque
 from dataclasses import astuple, dataclass, replace
 from heapq import merge
 from itertools import count
+import math
 from pathlib import Path
 from queue import Empty, Queue
 import threading
@@ -23,6 +24,7 @@ from .telemetry import CSV_COLUMNS, StreamStats, TelemetrySample
 from .control import (
     BalanceStatus,
     BurstSample,
+    CalibrationStatus,
     ControlStatus,
     CurrentSenseDiagnostic,
     InductanceDiagnostic,
@@ -36,7 +38,9 @@ from .lqr_calibration import CANCEL_LQR_CALIBRATION, START_LQR_CALIBRATION, LqrC
 from .motion import MotionStatus, motor_command
 from .protocol import DEFAULT_BAUD
 from .serial_io import open_serial, read_events
-from .settings import ACTIONS, BenchSettings, SettingsReply, settings_command
+from .settings import (
+    ACTIONS, BenchSettings, SettingsReply, calibration_command, settings_command,
+)
 
 
 COMMAND_TIMEOUT_S = 3.0
@@ -53,6 +57,28 @@ REQUEST_OK = "OK"
 REQUEST_TIMEOUT = "timeout"
 REQUEST_CANCELLED = "cancelled"
 REQUEST_ERROR = "error"
+
+# Ações que mudam o acionamento: botão e ponte do agente compartilham a mesma
+# decisão e o mesmo envio. As demais ações seguem o fluxo genérico da GUI.
+CONTROL_ACTIONS = ("ARM", "ENABLE", "DISABLE")
+
+# Rotinas locais da GUI que ainda não publicaram estado pela placa e bloqueiam
+# comandos novos. O DISABLE não é bloqueado: a GUI as cancela antes de parar.
+ROUTINE_LQR_CALIBRATION = "lqr_calibration"
+ROUTINE_ENCODER_CALIBRATION = "encoder_calibration"
+ROUTINE_CENTER_STOPS = "center_stops"
+ROUTINE_VERTICAL_CENTER = "vertical_center"
+
+_LOCAL_ROUTINE_REASONS = {
+    ROUTINE_LQR_CALIBRATION:
+        "Calibração automática do LQR em andamento; use Parar motor para interromper.",
+    ROUTINE_ENCODER_CALIBRATION:
+        "Calibração do encoder em andamento; aguarde o término ou use Parar motor.",
+    ROUTINE_CENTER_STOPS:
+        "Medição dos batentes em andamento; use Parar motor para interromper.",
+    ROUTINE_VERTICAL_CENTER:
+        "Calibração do centro em andamento; use Parar motor para interromper.",
+}
 
 
 @dataclass(frozen=True)
@@ -91,8 +117,126 @@ class RequestOutcome:
 
 
 @dataclass(frozen=True)
+class ControlRequest:
+    """Resultado de ARM/ENABLE/DISABLE: pedido enfileirado ou motivo da recusa.
+
+    O `request_id` correlaciona a resposta que a placa enviar; `reason` é a
+    decisão central devolvida diretamente ao chamador. Botão da GUI e ponte do
+    agente usam este mesmo objeto, sem repetir guards.
+    """
+
+    action: str
+    request_id: int | None = None
+    reason: str | None = None
+
+    @property
+    def sent(self) -> bool:
+        return self.request_id is not None
+
+    def __bool__(self) -> bool:
+        return self.sent
+
+
+# Mapeamento dos dados usados na decisão de cada ação. Nada vem do formulário.
+# - ARM: control_status (alinhamento, ensaio, falha do driver), motor_diagnostic
+#   (falha ativa), motor_drive (ponte energizada) e balance_status (gravação da
+#   referência de equilíbrio).
+# - ENABLE: as mesmas guardas de alinhamento, sem a ponte energizada, mais
+#   active_settings (limite angular) e state_ready/ângulo do control_status.
+# - DISABLE: só a conexão. A GUI cancela antes as rotinas locais de centro e
+#   batentes; a sessão substitui o pedido pendente e cancela a calibração do LQR.
+# `local_routine` é a única entrada fora do BenchState: uma medição local da GUI
+# que ainda não publicou estado pela placa.
+
+
+def alignment_block_reason(control_status, motor_diagnostic=None, balance_status=None,
+                           *, motor_drive=None):
+    """Motivo de recusa por alinhamento, só com o estado confirmado da placa.
+
+    Dados da placa: estado do controle (falha do driver, ensaio, alinhamento),
+    referência de equilíbrio durante a gravação e, quando `motor_drive` é
+    informado, a ponte já energizada. Não usa o formulário nem medições locais
+    da GUI. O ARM passa `motor_drive`; o ENABLE não, porque ativar com a ponte
+    armada é permitido e a decisão de armar é separada.
+    """
+    if balance_status is not None and balance_status.save_state == 3:
+        return "Aguarde a gravação da referência de equilíbrio na NVS."
+    if control_status is None:
+        return "Aguarde a placa informar o estado do alinhamento."
+    if (control_status.driver_error
+            or (motor_diagnostic is not None and motor_diagnostic.fault)):
+        return "Use Parar motor para limpar a falha antes de armar."
+    if motor_drive is not None and motor_drive.enable_requested:
+        return "Motor energizado; use Parar motor antes de armar."
+    if control_status.calibrating:
+        return "Aguarde o ensaio em andamento terminar ou use Parar motor."
+    if not control_status.calibrated:
+        return ("Para armar, clique em 1. Identificar polos e alinhar com a roda livre. "
+                "Sem o zero elétrico a placa não energiza a ponte.")
+    return None
+
+
+def lqr_guard_reason(control_status, active_settings, motor_diagnostic=None,
+                     balance_status=None):
+    """Motivo para recusar o ENABLE (LQR) com o estado confirmado da placa.
+
+    Ativar exige o alinhamento de armar, leituras válidas dos dois encoders e a
+    haste dentro do limite angular dos ajustes aplicados. Armar continua
+    possível com a haste no batente; habilitar o LQR não.
+    """
+    reason = alignment_block_reason(control_status, motor_diagnostic, balance_status)
+    if reason is not None:
+        return reason
+    if active_settings is None or not control_status.state_ready:
+        return "Aguardando leituras válidas dos dois encoders para ativar o controle."
+    limit_deg = active_settings.pendulum_limit_mdeg / 1000
+    angle_deg = math.degrees(control_status.pendulum_angle_urad / 1e6)
+    if abs(angle_deg) > limit_deg:
+        return (f"Leve a haste perto da vertical para ativar o controle. "
+                f"Ângulo atual {angle_deg:.1f}°; limite ±{limit_deg:g}°. "
+                "O motor pode ser armado com a haste no batente.")
+    return None
+
+
+def control_block_reason(state, action, *, local_routine=None):
+    """Decisão operacional de ARM/ENABLE/DISABLE sobre o estado confirmado.
+
+    Entrada: `BenchState` (conexão, controle, diagnóstico do motor, ponte,
+    referência de equilíbrio, ajustes e pedido pendente) e `local_routine`, a
+    medição local da GUI que ainda não virou estado da placa. O formulário não
+    participa: aplicar campos editados continua sendo um passo explícito.
+
+    Devolve o motivo da recusa ou None quando o pedido pode ser enfileirado.
+    O DISABLE nunca é recusado com a conexão ativa: ele substitui o pedido
+    pendente e cancela a calibração do LQR no worker serial.
+    """
+    if action not in CONTROL_ACTIONS:
+        raise ValueError(f"Ação de controle inválida: {action!r}")
+    if state.connection != CONNECTION_CONNECTED:
+        return "Placa desconectada; conecte a placa pela GUI antes de enviar comandos."
+    if action == "DISABLE":
+        return None
+    if local_routine is not None:
+        try:
+            return _LOCAL_ROUTINE_REASONS[local_routine]
+        except KeyError:
+            raise ValueError(f"Rotina local desconhecida: {local_routine!r}") from None
+    if state.lqr_calibration is not None and state.lqr_calibration.active:
+        return _LOCAL_ROUTINE_REASONS[ROUTINE_LQR_CALIBRATION]
+    if state.pending_request is not None:
+        return "Aguarde a confirmação do pedido pendente na placa."
+    if state.active_settings is None:
+        return "Aguarde os ajustes confirmados da placa."
+    if action == "ARM":
+        return alignment_block_reason(state.control_status, state.motor_diagnostic,
+                                      state.balance_status, motor_drive=state.motor_drive)
+    return lqr_guard_reason(state.control_status, state.active_settings,
+                            state.motor_diagnostic, state.balance_status)
+
+
+@dataclass(frozen=True)
 class LqrCalibrationUpdate:
-    """Resultado tipado da calibração; substitui o SettingsReply sintético."""
+    """Resultado tipado da calibração."""
 
     active: bool
     phase: str
@@ -121,6 +265,7 @@ class BenchState:
     motion_status: MotionStatus | None = None
     motor_result: MotorResult | None = None
     balance_status: BalanceStatus | None = None
+    calibration_status: CalibrationStatus | None = None
     motor_diagnostic: MotorDiagnostic | None = None
     motor_drive: MotorDriveDiagnostic | None = None
     current_sense: CurrentSenseDiagnostic | None = None
@@ -168,6 +313,7 @@ def _cleared_runtime(state: BenchState) -> BenchState:
         motion_status=None,
         motor_result=None,
         balance_status=None,
+        calibration_status=None,
         motor_diagnostic=None,
         motor_drive=None,
         current_sense=None,
@@ -250,6 +396,11 @@ class BenchSession:
     def state(self) -> BenchState:
         return self._state
 
+    @property
+    def port(self) -> str | None:
+        """Porta serial efetivamente aberta, inclusive após descoberta automática."""
+        return self._port
+
     def start(self) -> None:
         previous = self._thread
         if previous is not None and previous.is_alive():
@@ -317,7 +468,7 @@ class BenchSession:
         self._port_requests.put(device)
         return True
 
-    def send_request(self, action: str, settings=None, motor=None) -> int:
+    def send_request(self, action: str, settings=None, motor=None, calibration=None) -> int:
         if self._state.connection != CONNECTION_CONNECTED:
             raise RuntimeError("Conexão serial indisponível para enviar pedido")
         if action not in ACTIONS:
@@ -334,10 +485,31 @@ class BenchSession:
         if save_after_set:
             action = "SET"
         state, request_id = self._begin_request(
-            self._state, action, settings, motor, save_after_set=save_after_set
+            self._state, action, settings, motor, calibration, save_after_set=save_after_set
         )
         self._state = state
         return request_id
+
+    def control_block_reason(self, action: str, *, local_routine: str | None = None):
+        """Motivo de recusa de ARM/ENABLE/DISABLE sobre o estado confirmado."""
+        return control_block_reason(self._state, action, local_routine=local_routine)
+
+    def request_control(self, action: str, *, local_routine: str | None = None) -> ControlRequest:
+        """Decide e enfileira ARM/ENABLE/DISABLE; devolve o id ou o motivo.
+
+        Botão da GUI e ponte do agente chamam este mesmo método: a decisão usa
+        `control_block_reason` sobre `BenchState` e o envio usa a fila da
+        thread serial. O DISABLE não espera o pedido anterior; `_send_disable`
+        o substitui e o ACK antigo é descartado por `_apply_reply`.
+        """
+        reason = control_block_reason(self._state, action, local_routine=local_routine)
+        if reason is not None:
+            return ControlRequest(action, reason=reason)
+        try:
+            request_id = self.send_request(action)
+        except (ValueError, RuntimeError) as error:
+            return ControlRequest(action, reason=str(error))
+        return ControlRequest(action, request_id=request_id)
 
     def start_lqr_calibration(self) -> bool:
         if self._state.connection != CONNECTION_CONNECTED:
@@ -429,12 +601,17 @@ class BenchSession:
         )
         return request_id
 
-    def _begin_request(self, state, action, settings, motor, save_after_set=False):
+    def _begin_request(self, state, action, settings, motor, calibration=None,
+                       save_after_set=False):
         request_id = self._allocate_request_id()
         if action == "MOTOR":
             if motor is None or state.active_settings is None:
                 raise ValueError("Comando manual exige ajustes confirmados e um MotorCommand")
             packet = motor_command(request_id, motor, state.active_settings)
+        elif action == "CALIBRATION":
+            if calibration is None:
+                raise ValueError("CALIBRATION exige encoder, modo, início e gravação")
+            packet = calibration_command(request_id, *calibration)
         else:
             if action == "SET" and settings is None:
                 raise ValueError("SET exige os ajustes completos")
@@ -541,8 +718,8 @@ class BenchSession:
             update = value
             state = replace(state, lqr_calibration=update)
             if update.settings is not None:
-                saved = not update.active and update.phase == "complete"
-                state = self._adopt_settings(state, update.settings, saved=saved)
+                # A calibração do LQR aplica na RAM; a NVS é só pelo botão.
+                state = self._adopt_settings(state, update.settings)
             if not update.active:
                 self._save_after_set = False
             return state
@@ -585,6 +762,8 @@ class BenchSession:
             return replace(state, motor_result=value)
         if kind == "balance":
             return replace(state, balance_status=value)
+        if kind == "calibration_status":
+            return replace(state, calibration_status=value)
         if kind == "motor_diagnostic":
             return replace(state, motor_diagnostic=value)
         if kind == "motor_drive":
@@ -619,7 +798,7 @@ class BenchSession:
             if reply.settings is not None:
                 # Só SAVE confirma a NVS; GET e STATUS apenas informam o ativo.
                 state = self._adopt_settings(state, reply.settings, saved=reply.action == "SAVE")
-            if reply.action in ("SET", "CALIBRATE", "TEST_DRIVE"):
+            if reply.action in ("SET", "CALIBRATE", "TEST_DRIVE", "CALIBRATION"):
                 if state.control_status is not None:
                     state = replace(state, control_status=replace(state.control_status, calibrated=0))
                 state = replace(state, motor_result=None)
@@ -674,6 +853,7 @@ class BenchSession:
             port = self._resolve_port()
             if port is None or self._stop.is_set():
                 return
+            self._port = port
             csv_writer = None
             if self._csv_path is not None:
                 csv_file = self._csv_path.open("x", newline="", encoding="utf-8", buffering=1)
@@ -752,21 +932,18 @@ class BenchSession:
                     calibration.update(event, now_s)
                 self._route_event(event, stats, csv_writer, calibration, now_s)
         finally:
-            # O fechamento não depende de uma próxima renderização nem grava
-            # ajustes. Sem ACK, o encerramento não afirma que a ponte desligou.
-            if self._stop.is_set():
-                try:
-                    packet = settings_command(0, "DISABLE")
-                    connection.write(packet)
-                except Exception:  # noqa: BLE001 - a conexão pode já ter caído
-                    pass
-            if calibration is not None and calibration.active:
-                try:
+            try:
+                if calibration is not None and calibration.active:
                     calibration.cancel(
                         "Conexão encerrada durante a calibração.", self._clock(), requested=True
                     )
-                except Exception:  # noqa: BLE001 - a conexão já falhou
-                    pass
+                elif self._stop.is_set():
+                    # Só transmite uma parada explícita que ainda esteja na fila.
+                    command = self._next_command()
+                    if command is not None and command.action == "DISABLE":
+                        connection.write(command.packet)
+            except Exception:  # noqa: BLE001 - a conexão pode já ter caído
+                pass
 
     def _handle_command(self, connection, command: _Command, calibration, now_s):
         if command.action == START_LQR_CALIBRATION:
@@ -824,6 +1001,8 @@ class BenchSession:
             return
         if isinstance(event, BalanceStatus):
             self._publish("balance", event, now_s)
+        elif isinstance(event, CalibrationStatus):
+            self._publish("calibration_status", event, now_s)
         elif isinstance(event, MotionStatus):
             self._publish("motion", event, now_s)
         elif isinstance(event, InductanceDiagnostic):
@@ -871,9 +1050,18 @@ def _freeze_mapping(value):
 __all__ = [
     "BenchSession",
     "BenchState",
+    "CONTROL_ACTIONS",
+    "ControlRequest",
     "LqrCalibrationUpdate",
     "PendingRequest",
     "RequestOutcome",
+    "ROUTINE_CENTER_STOPS",
+    "ROUTINE_ENCODER_CALIBRATION",
+    "ROUTINE_LQR_CALIBRATION",
+    "ROUTINE_VERTICAL_CENTER",
     "SampleRecord",
     "StreamStatsSnapshot",
+    "alignment_block_reason",
+    "control_block_reason",
+    "lqr_guard_reason",
 ]

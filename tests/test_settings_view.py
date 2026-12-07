@@ -196,6 +196,16 @@ class SettingsFormTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(getattr(settings, name), getattr(base, name))
 
+    def test_hidden_balance_max_offset_follows_pendulum_limit_only_when_limit_changes(self):
+        base = replace(BenchSettings(), pendulum_limit_mdeg=15000, balance_max_offset_mdeg=2000)
+        form = settings_to_form(base)
+        form.pop("balance_max_offset_mdeg")
+        self.assertEqual(form_to_settings(form, base), base)
+        form["pendulum_limit_mdeg"] = 30.0
+        updated = form_to_settings(form, base)
+        self.assertEqual(updated.pendulum_limit_mdeg, 30000)
+        self.assertEqual(updated.balance_max_offset_mdeg, 30000)
+
     def test_zero_and_direction_are_displayed_and_restored(self):
         settings = replace(
             BenchSettings(),

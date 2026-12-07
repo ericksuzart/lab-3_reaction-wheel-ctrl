@@ -5,9 +5,10 @@ reconstruídas quando o operador oculta parte delas. O histórico continua sendo
 o mesmo deque da janela; esta rotina apenas o percorre.
 
 A haste é exibida em radianos centrados em zero, sem o degrau de uma volta
-inteira. O gráfico do motor mostra a velocidade angular da roda em rad/s,
-derivada dos ângulos do encoder; o ângulo do motor acumula voltas e não ajuda
-a acompanhar o controle.
+inteira. O motor é exibido em velocidade angular (rad/s): a curva filtrada usa
+a velocidade estimada que o controle publica em ControlStatus quando há quadros
+na janela e deriva do ângulo filtrado quando não há; as curvas bruta e I2C
+derivam a velocidade dos ângulos do encoder.
 """
 
 import math
@@ -124,14 +125,29 @@ def speed_data(history, name, source="filtered"):
     return [times, speeds]
 
 
-def curves_data(history, names=CURVE_NAMES, sources=CURVE_SOURCES):
+def control_speed_data(control_history):
+    """Velocidade filtrada da roda que o controlador usa, publicada a 20 Hz.
+
+    Usa a velocidade estimada e filtrada no cutoff de rate publicada em
+    ControlStatus, exibindo no gráfico o sinal que fecha a malha sem a
+    quantização da derivada da posição.
+    """
+    times = []
+    speeds = []
+    for status in control_history:
+        times.append(status.time_us / 1e6)
+        speeds.append(status.wheel_speed_urad_s / 1e6)
+    return [times, speeds]
+
+
+def curves_data(history, names=CURVE_NAMES, sources=CURVE_SOURCES, control_history=()):
     """Monta somente as séries pedidas.
 
-    A haste usa o ângulo centrado em zero; o motor usa a velocidade da roda em
-    rad/s. O retorno usa a chave (encoder, fonte). A janela passa apenas as
-    fontes visíveis; esconder uma curva evita percorrer o histórico por ela.
-    Medições mostraram que reutilizar a passada simples é mais rápido que
-    manter seis estados em paralelo no laço interno.
+    A haste usa o ângulo centrado em zero; a velocidade filtrada do motor usa
+    o ControlStatus quando há quadros disponíveis e, na ausência deles, deriva
+    do ângulo filtrado (como as demais fontes derivam de seus ângulos). O
+    retorno usa a chave (encoder, fonte). A janela passa apenas as fontes
+    visíveis; esconder uma curva evita percorrer o histórico por ela.
     """
     curves = {}
     for name in names:
@@ -142,6 +158,9 @@ def curves_data(history, names=CURVE_NAMES, sources=CURVE_SOURCES):
         else:
             raise ValueError("Nome de curva desconhecido: " + name)
         for source in sources:
+            if name == "motor" and source == "filtered" and control_history:
+                curves[(name, source)] = control_speed_data(control_history)
+                continue
             # A extração valida a fonte antes de percorrer o histórico.
             curves[(name, source)] = extract(history, name, source)
     return curves

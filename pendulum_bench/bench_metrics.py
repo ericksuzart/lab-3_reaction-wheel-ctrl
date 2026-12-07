@@ -16,7 +16,7 @@ from .telemetry import valid_sample
 
 TAU = math.tau
 GAP_FACTOR = 1.5
-# O firmware publica estado do controle e identificação a 20 Hz (src/main.cpp),
+# O firmware publica estado do controle e identificação a 20 Hz,
 # independente de control_period_us; a cadência do laço vem dos contadores.
 CONTROL_TELEMETRY_PERIOD_US = 50_000
 DEFAULT_SORT_KEY = "pendulum_filtered_mrad"

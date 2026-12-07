@@ -305,6 +305,15 @@ def form_to_settings(form, base=None):
             values[name] = _decode_curve(name, value)
         else:
             values[name] = _decode_number(name, value)
+    # Quando a interface omite balance_max_offset_mdeg mas altera o limite da
+    # haste, o deslocamento máximo acompanha o novo limite sem sobrescrever um
+    # valor vindo da placa (ou explícito no formulário) quando nada mudou.
+    if (
+        "balance_max_offset_mdeg" not in form
+        and "pendulum_limit_mdeg" in form
+        and values["pendulum_limit_mdeg"] != base.pendulum_limit_mdeg
+    ):
+        values["balance_max_offset_mdeg"] = values["pendulum_limit_mdeg"]
     settings = replace(base, **values)
     validate_settings(settings)
     return settings

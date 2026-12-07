@@ -3,7 +3,6 @@
 from dataclasses import replace
 from collections import deque
 import math
-from types import SimpleNamespace
 import unittest
 from queue import Queue
 import threading
@@ -295,11 +294,10 @@ class SimulatedBoard:
                 time_us, pa, True, 0, time_us, ma, True, 0, 103, 103))
         if index % 50 == 0:
             alignment_stage = 1
-            if self.mode == "align":
-                if self.t - self.alignment_start > .3:
-                    self.mode, self.calibrated, alignment_stage = "off", True, 5
-                else:
-                    alignment_stage = 2
+            if self.mode == "align" and self.t - self.alignment_start > .3:
+                self.mode, self.calibrated, alignment_stage = "off", True, 5
+            elif self.mode == "align":
+                alignment_stage = 2
             elif self.calibrated:
                 alignment_stage = 5
             self.events.append(MotorResult(time_us, alignment_stage, 100, 0, 7, 11278, 1739, 1162, 113920, 125737))
@@ -381,37 +379,6 @@ class AutomaticSequenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Sem confirmação serial"):
             calibration._tick(.5)
 
-    def test_tune_blocks_may_take_seconds_without_aborting(self):
-        board = SimulatedBoard()
-        calibration = LqrCalibration(board.write, lambda value: None, 0)
-        calibration.settings = board.settings
-        calibration.model = {}
-        calibration.pending = None
-        calibration.phase = "tune"
-        calibration.phase_started_s = 0
-        calibration.last_sample_s = 0
-        calibration.tuner = iter(({"progress": 1.0, "best": {
-            "settings": {}, "state_weights": [1, 1, 1], "torque_weight": 1}},))
-        # A sintonia roda em bloco e nenhuma amostra é processada por segundos;
-        # a placa continua adquirindo e a rotina não pode abortar por isso.
-        calibration._tick(3.0)
-        self.assertTrue(calibration.active)
-        self.assertIsNone(calibration.failure)
-        self.assertEqual(calibration.phase, "tune")
-        calibration.last_board_us = 12345
-        calibration._tick(3.1)  # StopIteration: aplica os ganhos
-        self.assertTrue(calibration.active)
-        self.assertEqual(calibration.phase, "apply")
-        self.assertEqual(calibration.last_board_us, 0)
-
-    def test_tune_tolerates_truncated_or_delayed_frames(self):
-        board = SimulatedBoard()
-        calibration = LqrCalibration(board.write, lambda value: None, 0)
-        calibration.settings = board.settings
-        calibration.phase = "tune"
-        calibration.last_board_us = 1000
-        calibration._sample(SimpleNamespace(time_us=10_000_000), 1.0)
-        self.assertEqual(calibration.last_board_us, 10_000_000)
 
     def test_other_phases_still_require_fresh_samples(self):
         board = SimulatedBoard()
@@ -497,7 +464,7 @@ class AutomaticSequenceTests(unittest.TestCase):
                 calibration._prepare_settings()
                 self.assertEqual(calibration.settings.control_period_us, control_period_us)
 
-    def test_sequence_keeps_the_active_control_period_in_the_saved_gains(self):
+    def test_sequence_keeps_the_active_control_period_in_the_applied_gains(self):
         for control_period_us in (2000, 1000):
             with self.subTest(control_period_us=control_period_us):
                 board = SimulatedBoard()
@@ -505,30 +472,30 @@ class AutomaticSequenceTests(unittest.TestCase):
                     board.settings, control_period_us=control_period_us)
                 board, notices, _ = self.run_sequence(board=board)
                 self.assertEqual(notices[-1]["phase"], "complete", notices[-1])
-                saved = board.stored_settings
-                self.assertEqual(saved.control_period_us, control_period_us)
-                # Para a fonte analógica o modelo do aviso já contém os pesos da
-                # sintonia; os ganhos gravados são o design nesse período.
+                applied = board.settings
+                self.assertEqual(applied.control_period_us, control_period_us)
+                # O modelo do aviso já contém os pesos; os ganhos aplicados são
+                # o design nesse período.
                 expected = design_settings(notices[-1]["model"])
-                self.assertEqual(saved.lqr_angle_gain_micro,
+                self.assertEqual(applied.lqr_angle_gain_micro,
                                  expected["lqr_angle_gain_micro"])
-                self.assertEqual(saved.lqr_pendulum_rate_gain_micro,
+                self.assertEqual(applied.lqr_pendulum_rate_gain_micro,
                                  expected["lqr_pendulum_rate_gain_micro"])
-                self.assertEqual(saved.lqr_wheel_rate_gain_micro,
+                self.assertEqual(applied.lqr_wheel_rate_gain_micro,
                                  expected["lqr_wheel_rate_gain_micro"])
 
-    def test_complete_sequence_saves_validated_settings_and_reads_them_back(self):
+    def test_complete_sequence_applies_validated_settings_without_saving(self):
         board, notices, phases = self.run_sequence()
         self.assertEqual(notices[-1]["phase"], "complete", notices[-1])
         self.assertIn("wait_identification", phases)
         self.assertIn("wait_validation", phases)
-        self.assertEqual(board.actions.count("SAVE"), 1)
-        self.assertEqual(board.actions[-2:], ["SAVE", "GET"])
-        self.assertIn("salva na NVS", notices[-1]["message"])
-        self.assertEqual(board.stored_settings, board.settings)
+        # Nada de SAVE automático: a NVS só muda pelo botão de gravar.
+        self.assertNotIn("SAVE", board.actions)
+        self.assertIn("Gravar ajustes na placa", notices[-1]["message"])
+        self.assertNotEqual(board.stored_settings, board.settings)
+        self.assertNotEqual(board.settings.lqr_angle_gain_micro, 0)
         self.assertEqual(board.mode, "off")
         self.assertGreater(notices[-1]["model"]["validation"]["duration_s"], 24.9)
-        self.assertNotEqual(board.settings.lqr_angle_gain_micro, 0)
         self.assertEqual(board.settings.current_limit_ma, board.original.current_limit_ma)
         self.assertEqual(board.settings.motor_voltage_limit_mv, board.original.motor_voltage_limit_mv)
         self.assertLessEqual(board.settings.torque_limit_unm, board.original.torque_limit_unm)
@@ -547,7 +514,6 @@ class AutomaticSequenceTests(unittest.TestCase):
 
                 board, notices, _ = self.run_sequence(remove_comparison, board=board)
                 self.assertEqual(notices[-1]["phase"], "complete", notices[-1])
-                self.assertEqual(board.stored_settings.read_mode, mode)
                 self.assertEqual(board.settings.read_mode, mode)
                 if mode == "ANALOG":
                     self.assertEqual(board.settings.oversampling, 4)
@@ -609,43 +575,6 @@ class AutomaticSequenceTests(unittest.TestCase):
         self.assertNotIn("ENABLE", board.actions)
         self.assertEqual(board.mode, "off")
 
-    def test_save_failure_keeps_validated_settings_and_does_not_claim_success(self):
-        def reject_save(event, board):
-            return replace(event, status="ERROR", settings=None) if event.action == "SAVE" else event
-        board, notices, _ = self.run_sequence(reply_filter=reject_save)
-        self.assertEqual(notices[-1]["phase"], "error")
-        self.assertIn("gravação na NVS sem confirmação", notices[-1]["message"])
-        self.assertNotEqual(board.settings, board.original)
-        self.assertEqual(board.mode, "off")
-
-    def test_save_ack_must_match_the_validated_settings(self):
-        def mismatch(event, board):
-            return replace(event, settings=board.original) if event.action == "SAVE" else event
-        board, notices, _ = self.run_sequence(reply_filter=mismatch)
-        self.assertEqual(notices[-1]["phase"], "error")
-        self.assertIn("diferentes", notices[-1]["message"])
-        self.assertEqual(board.mode, "off")
-
-    def test_get_after_save_must_match_before_reporting_success(self):
-        def mismatch(event, board):
-            if event.action == "GET" and "SAVE" in board.actions:
-                return replace(event, settings=board.original)
-            return event
-        board, notices, _ = self.run_sequence(reply_filter=mismatch)
-        self.assertEqual(notices[-1]["phase"], "error")
-        self.assertEqual(board.mode, "off")
-        self.assertEqual(board.settings, board.stored_settings)
-
-    def test_lost_save_ack_does_not_restore_old_ram_over_committed_settings(self):
-        def lose_reply(event, board):
-            return None if event.action == "SAVE" else event
-        board, notices, _ = self.run_sequence(reply_filter=lose_reply)
-        self.assertEqual(notices[-1]["phase"], "error")
-        self.assertIn("sem confirmação", notices[-1]["message"])
-        self.assertEqual(board.settings, board.stored_settings)
-        self.assertNotEqual(board.settings, board.original)
-        self.assertEqual(board.mode, "off")
-
     def test_cancel_during_pulse_stops_and_restores_original_settings(self):
         def cancel(board, calibration, index):
             if calibration.phase == "wheel" and calibration.step_index == 1:
@@ -657,9 +586,8 @@ class AutomaticSequenceTests(unittest.TestCase):
         self.assertNotIn("SAVE", board.actions)
 
     def test_identification_finishes_before_a_closer_measured_stop(self):
-        # A guarda de apoio exige o batente medido perto de ±90°, então um
-        # ensaio integrado não alcança mais um repouso medido a menos de 65°.
-        # A regra de encerramento antecipado continua verificada diretamente.
+        # A guarda de apoio exige o batente medido perto de ±90°, então o
+        # encerramento antecipado com repouso abaixo de 65° é verificado diretamente.
         board = SimulatedBoard()
         calibration = LqrCalibration(board.write, lambda value: None, 0)
         calibration.pending = None
@@ -886,8 +814,7 @@ class SerialWorkerTests(unittest.TestCase):
         notices = [value for kind, value in list(messages.queue) if kind == "lqr_calibration"]
         self.assertEqual(notices[-1]["phase"], "complete", notices[-1])
         self.assertEqual(board.mode, "off")
-        self.assertEqual(board.actions.count("SAVE"), 1)
-        self.assertEqual(board.stored_settings, board.settings)
+        self.assertNotIn("SAVE", board.actions)
         self.assertGreater(board.actions.count("HEARTBEAT"), 100)
 
     def test_cancel_before_start_releases_the_interface(self):

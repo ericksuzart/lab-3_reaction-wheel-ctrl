@@ -1,6 +1,6 @@
 """Leitura dos registros da bancada sem abrir serial nem interface.
 
-O CSV antigo guarda apenas telemetria e ângulos. Os registros ricos mantêm
+O CSV guarda apenas telemetria e ângulos. Os registros ricos mantêm
 telemetria, estados de controle e ajustes. O schema de entrada é preservado;
 este módulo só reconstrói dataclasses e uma ordem de eventos por time_us.
 Nenhum arquivo é criado ou alterado.

@@ -1,13 +1,12 @@
 """Verifica fluxos, rolagem e texto da GUI com sessão real e placa sintética.
 
-Não abre porta física. O registro usado na comparação tem cerca de 25 s; seus
-quadros de controle são estimativas registradas, não nova validação mecânica.
-As capturas cobrem 1920x1080 (Bancada sem rolagem) e 900x650. Use uma tela Xvfb
-de pelo menos 1920x1080: xvfb-run -a -s "-screen 0 1920x1080x24".
+Não abre porta física. O registro de reprodução é uma captura existente, não
+nova validação mecânica. As capturas cobrem 1920x1080 (Bancada sem rolagem) e
+900x650. Use uma tela Xvfb de pelo menos 1920x1080:
+xvfb-run -a -s "-screen 0 1920x1080x24".
 """
 
 import argparse
-from dataclasses import replace
 import json
 import math
 from pathlib import Path
@@ -19,7 +18,7 @@ import dearpygui.dearpygui as dpg
 from pendulum_bench.gui import BenchWindow
 from pendulum_bench.settings import minimum_fir_order
 from pendulum_bench.session import BenchSession
-from pendulum_bench.twin_panel import MODE_LIVE, MODE_REPLAY, MODE_SIMULATION
+from pendulum_bench.twin_panel import MODE_LIVE, MODE_REPLAY
 from scripts.benchmark_bench_gui import SyntheticBoard
 
 
@@ -134,17 +133,6 @@ def run(output_dir):
         assert heights == baseline["heights"], (label, baseline["heights"], heights)
         assert anchors == baseline["anchors"], (label, baseline["anchors"], anchors)
 
-    def scroll_until_visible(item_tag, container_tag, target_y, attempts=5):
-        """Rola o container até o item ficar perto de target_y na tela."""
-        for _ in range(attempts):
-            current = dpg.get_item_rect_min(item_tag)[1]
-            delta = current - target_y
-            if abs(delta) <= 2:
-                return
-            limit = dpg.get_y_scroll_max(container_tag)
-            value = max(0, min(limit, dpg.get_y_scroll(container_tag) + delta))
-            dpg.set_y_scroll(container_tag, value)
-            draw(2)
 
     def check_text_overflow(width, height):
         """Nenhum mvText pode passar da largura útil da janela."""
@@ -184,7 +172,7 @@ def run(output_dir):
         breakpoint = BREAKPOINTS[(width, height)]
         main_horizontal = dpg.get_item_configuration("monitor_main")["horizontal"]
         pair_horizontal = dpg.get_item_configuration("monitor_plot_pair")["horizontal"]
-        assert main_horizontal == (breakpoint != "narrow"), (
+        assert main_horizontal, (
             f"monitor_main em {width}x{height} ({breakpoint}): horizontal={main_horizontal}")
         assert pair_horizontal == (breakpoint == "wide"), (
             f"monitor_plot_pair em {width}x{height} ({breakpoint}): horizontal={pair_horizontal}")
@@ -201,8 +189,6 @@ def run(output_dir):
         stop_rect = assert_stop_motor(width, height, f"bancada {width}x{height}")
         assert dpg.get_item_configuration("enable_control")["label"] == "Ativar controle", (
             width, height, dpg.get_item_configuration("enable_control")["label"])
-        assert not dpg.does_item_exist("twin_model_box"), (
-            "o resumo do modelo deve ficar dentro do cabeçalho recolhível")
         data = {"breakpoint": breakpoint,
                 "monitor_main_horizontal": main_horizontal,
                 "monitor_plot_pair_horizontal": pair_horizontal,
@@ -212,29 +198,20 @@ def run(output_dir):
                 "plot_heights": [dpg.get_item_rect_size(f"{name}_plot")[1]
                                  for name in ("pendulum", "motor")],
                 "status_lines": len(panel.view.status_text.splitlines())}
-        if breakpoint in ("wide", "medium"):
-            # Gêmeo e gráficos preenchem a janela; nada fica abaixo da dobra.
-            assert scroll_max_y == 0, f"Bancada rola em {width}x{height}: {scroll_max_y}"
-            assert twin_scroll == (0, 0), (
-                f"Coluna do gêmeo rola em {width}x{height}: {twin_scroll}")
-            viewport_bottom = dpg.get_viewport_client_height()
-            bottoms = {}
-            for tag in ("pendulum_reading", "twin_notice", "pause", "pendulum_plot",
-                        "motor_plot", "plot_options", "sensor_summary"):
-                assert dpg.is_item_visible(tag), tag
-                bottoms[tag] = (dpg.get_item_rect_min(tag)[1]
-                                + dpg.get_item_rect_size(tag)[1])
-                assert bottoms[tag] <= viewport_bottom + 1, (tag, bottoms[tag], viewport_bottom)
-            data["item_bottoms"] = bottoms
+        assert scroll_max_y == 0, f"Bancada rola em {width}x{height}: {scroll_max_y}"
+        assert twin_scroll == (0, 0), (
+            f"Coluna do gêmeo rola em {width}x{height}: {twin_scroll}")
+        viewport_bottom = dpg.get_viewport_client_height()
+        bottoms = {}
+        for tag in ("pendulum_reading", "twin_notice", "pause", "pendulum_plot",
+                    "motor_plot", "plot_options", "sensor_summary"):
+            assert dpg.is_item_visible(tag), tag
+            bottoms[tag] = dpg.get_item_rect_min(tag)[1] + dpg.get_item_rect_size(tag)[1]
+            assert bottoms[tag] <= viewport_bottom + 1, (tag, bottoms[tag], viewport_bottom)
+        data["item_bottoms"] = bottoms
         dpg.set_y_scroll("monitor_content", 0)
         draw(3)
         capture(f"bancada_{width}x{height}")
-        if scroll_max_y > 0:
-            dpg.set_y_scroll("monitor_content", scroll_max_y)
-            draw(4)
-            capture(f"bancada_rolagem_{width}x{height}")
-            dpg.set_y_scroll("monitor_content", 0)
-            draw(3)
         if breakpoint in ("wide", "medium"):
             # "Escala e zoom" aberta encolhe os gráficos em vez de rolar.
             dpg.set_value("plot_options", True)
@@ -310,6 +287,11 @@ def run(output_dir):
         assert "REDUCED (10–90% VCC)" in labels["motor_adc_column"], labels
         assert "REDUCED (10–90% VCC)" in labels["pendulum_adc_column"], labels
         assert not dpg.does_item_exist("calibration_warning")
+        # A bancada só envia o comando; coleta, cálculo e gravação ficam no firmware.
+        for tag in ("motor_calibrate", "pendulum_calibrate",
+                    "pendulum_calibrate_center"):
+            assert dpg.does_item_exist(tag), tag
+        assert bench.calibration_status is None, bench.calibration_status
         defaults = {
             "pendulum_min_mv": dpg.get_value("setting_pendulum_min_mv"),
             "pendulum_max_mv": dpg.get_value("setting_pendulum_max_mv"),
@@ -374,7 +356,7 @@ def run(output_dir):
         }
         # O status tem uma linha por grandeza; sentido, qualidade e referência
         # ficam no desenho e não voltam como texto.
-        assert data["status_lines"] == 6, (label, view.status_text)
+        assert data["status_lines"] == 5, (label, view.status_text)
         for token in ("sentido", "marcador", "qualidade", "rotação"):
             assert token not in view.status_text, (label, token)
         if expect_rotation:
@@ -393,9 +375,6 @@ def run(output_dir):
              "parar motor")
         before_offline = list(board.commands)
         panel = bench.twin_panel
-        panel.load_model()
-        wait(lambda: panel.future is None, "carregar modelo")
-        assert panel.plant is not None, dpg.get_value("twin_notice")
         for width, height in SIZES:
             resize(width, height)
             dpg.set_y_scroll("monitor_content", 0)
@@ -431,78 +410,17 @@ def run(output_dir):
         panel.seek()
         for width, height in SIZES:
             resize(width, height)
-            dpg.set_y_scroll("monitor_twin_column",
-                             dpg.get_y_scroll_max("monitor_twin_column"))
+            dpg.set_y_scroll("monitor_twin_column", 0)
             dpg.set_y_scroll("monitor_content", 0)
             draw(4)
-            scroll_until_visible("twin_compare", "monitor_twin_column", 470)
             capture(f"replay_{width}x{height}")
         twin_orientation_check("twin_replay", expect_rotation=True)
         assert_layout_stable(layout, "replay")
-        # A comparação em malha aberta exige torque comandado; usa o registro de
-        # alinhamento do motor, que só tem quadros de controle e sem reinícios.
-        dpg.set_value("twin_record_path", "docs/measurements/lqr_after_motor_alignment_2026-11-03.json")
-        dpg.set_value("twin_trial", 6)
-        panel.load_recording()
-        wait(lambda: panel.future is None, "abrir registro de comparação")
-        assert panel.replay is not None and len(panel.replay.frames) > 100
-        dpg.set_value("twin_seek", .5)
-        panel.seek()
-        panel.compare()
-        wait(lambda: panel.future is None, "comparar trajetórias", timeout_s=30)
-        comparison = dpg.get_value("twin_comparison_status")
-        assert "RMSE" in comparison, dpg.get_value("twin_notice")
-        assert dpg.get_value("twin_error_curve")[0]
-        results["checks"]["real_recording_comparison"] = {
-            "source": str(panel.recording.path), "trial": 6,
+        results["checks"]["real_recording"] = {
+            "source": str(panel.recording.path),
             "duration_s": panel.recording.duration_us / 1e6,
-            "frames": len(panel.replay.frames), "summary": comparison,
-            "error_points": len(dpg.get_value("twin_error_curve")[0]),
+            "frames": len(panel.replay.frames),
         }
-        error_header = next(item for item in dpg.get_all_items()
-                            if dpg.get_item_configuration(item).get("label") == "Trajetórias e erro angular")
-        dpg.set_value(error_header, True)
-        draw(4)
-        for width, height in SIZES:
-            resize(width, height)
-            dpg.set_y_scroll("monitor_twin_column",
-                             dpg.get_y_scroll_max("monitor_twin_column"))
-            draw(4)
-            scroll_until_visible(error_header, "monitor_twin_column", 300)
-            capture(f"comparison_{width}x{height}")
-        dpg.set_value(error_header, False)
-        resize(1920, 1080)
-        dpg.set_y_scroll("monitor_content", 0)
-        draw(3)
-
-        mode(MODE_SIMULATION)
-        panel.run_simulation()
-        wait(lambda: panel.future is None, "calcular simulação")
-        assert panel.simulation is not None and len(panel.simulation.frames) > 1
-        results["checks"]["simulation"] = {
-            "frames": len(panel.simulation.frames), "stop": panel.simulation.stopped_reason,
-            "note": panel.simulation.note,
-        }
-        for width, height in SIZES:
-            resize(width, height)
-            dpg.set_y_scroll("monitor_twin_column",
-                             dpg.get_y_scroll_max("monitor_twin_column"))
-            dpg.set_y_scroll("monitor_content", 0)
-            draw(4)
-            scroll_until_visible("twin_simulate", "monitor_twin_column", 470)
-            capture(f"simulation_{width}x{height}")
-        twin_orientation_check("twin_simulation", expect_rotation=True)
-        assert_layout_stable(layout, "simulation")
-        original_plant, original_recording = panel.plant, panel.recording
-        panel.plant = None
-        panel.run_simulation()
-        assert "modelo identificado" in dpg.get_value("twin_notice")
-        panel.plant = original_plant
-        panel.recording = replace(original_recording, settings=None)
-        panel.run_simulation()
-        assert "Sem limites confirmados" in dpg.get_value("twin_notice")
-        panel.recording = original_recording
-        results["checks"]["missing_parameters_rejected"] = True
         panel._submit("cancelamento sintético", time.sleep, .2)
         panel.cancel()
         draw(10)

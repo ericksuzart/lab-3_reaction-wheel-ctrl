@@ -1,16 +1,14 @@
-"""Gêmeo digital da bancada: quadros, ao vivo, replay e simulação.
+"""Gêmeo digital da bancada: quadros, ao vivo e replay.
 
 Este módulo não abre serial nem cria fila de comandos. O modo ao vivo consome
-eventos já recebidos; o replay lê registros existentes; a simulação é síncrona e
-determinística. A física é a mesma de lqr._simulate_feedback: dois corpos com
-gravidade, inércias, acoplamento e amortecimento viscoso da roda. Atrito do pivô,
-Coulomb, dinâmica L/R, contato/restituição dos batentes e parâmetros não
-identificados são limitações explícitas, não efeitos inventados.
+eventos já recebidos; o replay lê registros existentes. O torque estimado é
+Kt * Iq corrigido pelo sentido da montagem do motor, inferido do par corrente
+alvo/torque comandado.
 
-O torque estimado é Kt * Iq corrigido pelo sentido da montagem do motor,
-inferido do par corrente alvo/torque comandado. A comparação reaplica o torque
-gravado em malha aberta; como a planta invertida é instável, o erro cresce de
-forma exponencial e o horizonte comparado precisa ser curto e explícito.
+O sentido usado pela velocidade absoluta da roda vem dos ajustes ativos, como em
+LqrController::absolute_wheel_speed (ganho angular negativo ⇒ +1), ou de um
+parâmetro explícito. Sem sentido conhecido, a vista não inventa a velocidade
+absoluta.
 """
 
 import bisect
@@ -27,15 +25,11 @@ from .settings import SettingsReply
 SOURCE_MEASURED = "measured"
 SOURCE_COMMANDED = "commanded"
 SOURCE_ESTIMATED = "estimated"
-SOURCE_SIMULATED = "simulated"
-SOURCE_HYPOTHESIS = "hypothesis"
 # Rótulos concordam com "fonte" na legenda da vista.
 SOURCE_LABELS = {
     SOURCE_MEASURED: "medida",
     SOURCE_COMMANDED: "comandada",
     SOURCE_ESTIMATED: "estimada",
-    SOURCE_SIMULATED: "simulada",
-    SOURCE_HYPOTHESIS: "hipótese",
 }
 
 QUALITY_OK = "ok"
@@ -113,21 +107,32 @@ def _finite_angle_or_none(value):
     return value if math.isfinite(value) else None
 
 
+def direction_from_settings(settings):
+    """Sentido implícito no ganho LQR ativo, como em LqrController::absolute_wheel_speed."""
+    if settings is None:
+        return None
+    return 1 if settings.lqr_angle_gain_micro < 0 else -1
+
+
 class FrameBuilder:
     """Constrói quadros sem reaplicar zero ou sentido.
 
     Entradas já vêm ajustadas pela aquisição. O único tratamento aqui é o
-    desenrolamento 0/2π, a velocidade absoluta e a qualificação de frescor.
+    desenrolamento 0/2π, a velocidade absoluta e a qualificação de frescor. A
+    velocidade absoluta só é calculada quando o sentido é conhecido: parâmetro
+    explícito ou ganho LQR dos ajustes ativos.
     """
 
-    def __init__(self, plant=None, stale_after_us=30000, max_gap_us=200000):
-        self.plant = plant
+    def __init__(self, direction=None, stale_after_us=30000, max_gap_us=200000):
+        if direction is not None and (type(direction) is not int or direction not in (-1, 1)):
+            raise ValueError("O sentido do gêmeo deve ser +1 ou −1")
+        self.direction = direction
         self.stale_after_us = stale_after_us
         self.max_gap_us = max_gap_us
         self._pendulum = AngleUnwrapper()
         self._wheel = AngleUnwrapper()
         # O firmware converte torque em corrente com o sentido da montagem do
-        # encoder (MotorDriver::set_torque). Kt * Iq só fica na convenção do
+        # encoder (MotorController::set_foc_torque). Kt * Iq só fica na convenção do
         # torque comandado depois de aplicar esse sentido.
         self.sensor_sign = 1
         self._last_valid_time_us = None
@@ -231,10 +236,10 @@ class FrameBuilder:
         self._pendulum_time_us = pendulum_time_us
         self._wheel_time_us = wheel_time_us
         absolute = None
-        if (self.plant is not None and wheel_speed_relative_rad_s is not None
+        if (self.direction is not None and wheel_speed_relative_rad_s is not None
                 and pendulum_speed_rad_s is not None):
             absolute = absolute_speed(wheel_speed_relative_rad_s, pendulum_speed_rad_s,
-                                      self.plant.direction)
+                                      self.direction)
         self._last_valid_time_us = time_us
         return TwinFrame(
             time_us=time_us, pendulum_angle_rad=wrap_signed(pendulum_angle),
@@ -368,14 +373,14 @@ def _build_control_frame(builder, actuator, event, balance=None):
 class TwinLive:
     """Consome eventos já recebidos, sem importar serial, sessão ou interface."""
 
-    def __init__(self, plant=None, settings=None, actuator=None, stale_after_us=None):
-        self.plant = plant
+    def __init__(self, settings=None, actuator=None, stale_after_us=None, direction=None):
         self.settings = settings
         self.actuator = actuator if actuator is not None else _actuator_from_settings(settings)
+        self.direction = direction if direction is not None else direction_from_settings(settings)
         stale = stale_after_us
         if stale is None:
             stale = settings.sample_timeout_us if settings is not None else 30000
-        self.builder = FrameBuilder(plant, stale_after_us=stale)
+        self.builder = FrameBuilder(self.direction, stale_after_us=stale)
         self.control_tolerance_us = _control_tolerance_us(settings)
         self.latest_control = None
         self.latest_balance = None
@@ -387,6 +392,8 @@ class TwinLive:
                 self.builder.stale_after_us = event.settings.sample_timeout_us
                 self.control_tolerance_us = _control_tolerance_us(event.settings)
                 self.actuator = _actuator_from_settings(event.settings)
+                self.direction = direction_from_settings(event.settings)
+                self.builder.direction = self.direction
             return None
         if isinstance(event, ControlStatus):
             self.latest_control = event
@@ -417,11 +424,10 @@ def _frames_from_recording(recording, builder, actuator, control_tolerance_us):
             if not has_telemetry:
                 frames.append(_build_control_frame(builder, actuator, latest_control,
                                                    latest_balance))
-        elif event.kind == "telemetry":
-            if has_telemetry or event.activation:
-                frames.append(_build_measured_frame(builder, actuator, event.value,
-                                                    latest_control, latest_balance,
-                                                    control_tolerance_us))
+        elif event.kind == "telemetry" and (has_telemetry or event.activation):
+            frames.append(_build_measured_frame(builder, actuator, event.value,
+                                                latest_control, latest_balance,
+                                                control_tolerance_us))
     return tuple(frames)
 
 
@@ -435,13 +441,13 @@ class TwinReplay:
     MIN_SPEED = .1
     MAX_SPEED = 4.0
 
-    def __init__(self, recording, plant=None, settings=None, actuator=None):
+    def __init__(self, recording, settings=None, actuator=None, direction=None):
         self.recording = recording
-        self.plant = plant
         self.settings = settings if settings is not None else recording.settings
         self.actuator = actuator if actuator is not None else _actuator_from_settings(self.settings)
+        self.direction = direction if direction is not None else direction_from_settings(self.settings)
         self.control_tolerance_us = _control_tolerance_us(self.settings)
-        builder = FrameBuilder(plant, stale_after_us=(
+        builder = FrameBuilder(self.direction, stale_after_us=(
             self.settings.sample_timeout_us if self.settings is not None else 30000))
         self.frames = _frames_from_recording(recording, builder, self.actuator,
                                              self.control_tolerance_us)
@@ -449,9 +455,10 @@ class TwinReplay:
 
     @classmethod
     def from_frames(cls, frames):
-        """Usa o mesmo relógio para quadros simulados sem criar um registro."""
+        """Usa o mesmo relógio para quadros já prontos, sem criar um registro."""
         replay = cls.__new__(cls)
-        replay.recording = replay.plant = replay.settings = replay.actuator = None
+        replay.recording = replay.settings = replay.actuator = None
+        replay.direction = None
         replay.frames = tuple(frames)
         replay._prepare_clock()
         return replay
@@ -530,287 +537,3 @@ class TwinReplay:
         self.current_frame = self.frames[index - 1] if index else None
         self._virtual_us = self.current_frame.time_us if self.current_frame else 0
         return self.current_frame
-
-def _torque_at(command_sequence, index, time_us):
-    while (index + 1 < len(command_sequence)
-           and command_sequence[index + 1][0] <= time_us):
-        index += 1
-    return command_sequence[index][1], index
-
-
-@dataclass(frozen=True)
-class SimulationResult:
-    frames: tuple[TwinFrame, ...]
-    dt_s: float
-    torque_source: str
-    torque_hypothesis_nm: float | None
-    stopped_reason: str | None
-    note: str
-
-    @property
-    def final_frame(self):
-        return self.frames[-1]
-
-
-def simulate(plant, actuator, initial_angle_rad, duration_s, *,
-             control_period_us=5000, torque_sequence=None, torque_nm=None,
-             stops_rad=None, lqr_limit_rad=None,
-             initial_wheel_speed_rad_s=0.0, wheel_angle_rad=0.0,
-             initial_pendulum_speed_rad_s=0.0):
-    """Simula com passo fixo, ZOH e envelope; exige hipótese explícita de torque.
-
-    O ângulo inicial, os batentes e o limite LQR são informados no referencial
-    do modelo (θ=0 no equilíbrio). O limite LQR é aplicado ao ângulo de
-    aquisição θ + equilíbrio, como a proteção angular do firmware. Sem controle
-    gravado, torque_nm é uma hipótese assumida e o resultado a rotula. Não há
-    corrente simulada nem dinâmica L/R. Batentes, quando fornecidos, são
-    tratados como parada inelástica; se não forem conhecidos, não são
-    inventados. A integração é Euler explícito com dt = período/10.
-    """
-    for label, value in (("ângulo inicial", initial_angle_rad),
-                         ("velocidade inicial da haste", initial_pendulum_speed_rad_s),
-                         ("velocidade inicial da roda", initial_wheel_speed_rad_s),
-                         ("ângulo inicial da roda", wheel_angle_rad)):
-        _require_present_number(value, label)
-    _require_present_number(duration_s, "duração da simulação")
-    if duration_s <= 0:
-        raise ValueError("Duração da simulação deve ser positiva")
-    if type(control_period_us) is not int or not 250 <= control_period_us <= 100000:
-        raise ValueError("Período de controle inválido")
-    if torque_sequence is not None:
-        if not torque_sequence:
-            raise ValueError("Sequência de torque vazia")
-        previous = -1
-        for time_us, value in torque_sequence:
-            if type(time_us) is not int or time_us < 0 or time_us <= previous:
-                raise ValueError("Sequência de torque deve ter tempos crescentes")
-            _require_present_number(value, "torque da sequência")
-            previous = time_us
-        torque_source = SOURCE_COMMANDED
-        hypothesis = None
-    elif torque_nm is not None:
-        _require_finite_number(torque_nm, "torque de hipótese")
-        torque_source = SOURCE_HYPOTHESIS
-        hypothesis = torque_nm
-    else:
-        raise ValueError("Simulação exige controle gravado ou hipótese explícita de torque")
-    if stops_rad is not None:
-        if len(stops_rad) != 2:
-            raise ValueError("Batentes devem ser um par crescente")
-        for stop in stops_rad:
-            _require_present_number(stop, "batente")
-        if stops_rad[0] >= stops_rad[1]:
-            raise ValueError("Batentes devem ser um par crescente")
-    if lqr_limit_rad is not None:
-        _require_finite_number(lqr_limit_rad, "limite LQR")
-        if lqr_limit_rad <= 0:
-            raise ValueError("Limite LQR inválido")
-
-    dt_s = control_period_us / 1e6 / 10
-    steps = max(1, int(round(duration_s / dt_s)))
-    substeps = 10
-    theta, rate, wheel = (float(initial_angle_rad), float(initial_pendulum_speed_rad_s),
-                          float(initial_wheel_speed_rad_s))
-    wheel_position = float(wheel_angle_rad)
-    frames = []
-    stopped_reason = None
-    sequence_index = 0
-    note = ("Simulação determinística; torque assumido por hipótese explícita, "
-            "não medido." if torque_source == SOURCE_HYPOTHESIS else
-            "Simulação determinística; torque comandado gravado por ZOH.")
-    for step in range(steps + 1):
-        time_us = int(round(step * dt_s * 1e6))
-        if torque_sequence is not None:
-            command, sequence_index = _torque_at(torque_sequence, sequence_index, time_us)
-        else:
-            command = torque_nm
-        delivered = actuator.limit_torque(command, wheel)
-        if step % substeps == 0:
-            frames.append(_simulation_frame(plant, time_us, theta, rate, wheel,
-                                            wheel_position, command, delivered,
-                                            torque_source, note))
-        if step == steps:
-            break
-        pendulum_acceleration, wheel_acceleration = plant.accelerations(
-            theta, rate, wheel, delivered)
-        theta += rate * dt_s
-        rate += pendulum_acceleration * dt_s
-        wheel_position += wheel * dt_s
-        wheel += wheel_acceleration * dt_s
-        stop_note = None
-        if stops_rad is not None:
-            lower, upper = stops_rad
-            if theta >= upper:
-                theta, rate, stopped_reason = upper, 0.0, "stop"
-                stop_note = "Contato físico no batente superior."
-            elif theta <= lower:
-                theta, rate, stopped_reason = lower, 0.0, "stop"
-                stop_note = "Contato físico no batente inferior."
-        acquisition_angle = theta + plant.equilibrium_offset_rad
-        if (stopped_reason is None and lqr_limit_rad is not None
-                and abs(acquisition_angle) > lqr_limit_rad):
-            # O firmware compara o ângulo de aquisição; a proteção é do
-            # controlador e não representa batente físico.
-            stopped_reason = "lqr_limit"
-            stop_note = ("Limite LQR excedido: proteção do controlador; simulação "
-                         "encerrada sem contato físico e sem alterar o estado dinâmico.")
-        if stopped_reason is not None:
-            stop_time_us = int(round((step + 1) * dt_s * 1e6))
-            frames.append(_simulation_frame(
-                plant, stop_time_us, theta, rate, wheel, wheel_position,
-                command, delivered, torque_source,
-                note + " " + stop_note, stopped_reason=stopped_reason))
-            break
-    return SimulationResult(tuple(frames), dt_s, torque_source, hypothesis,
-                            stopped_reason, note)
-
-
-def _simulation_frame(plant, time_us, theta, rate, wheel, wheel_position,
-                      command, delivered, torque_source, note,
-                      stopped_reason=None):
-    sources = FrameSources(angle=SOURCE_SIMULATED, speed=SOURCE_SIMULATED,
-                           torque_command=torque_source,
-                           torque_delivered=SOURCE_SIMULATED)
-    return TwinFrame(
-        time_us=time_us, pendulum_angle_rad=theta,
-        pendulum_speed_rad_s=rate, wheel_speed_relative_rad_s=wheel,
-        wheel_speed_absolute_rad_s=absolute_speed(wheel, rate, plant.direction),
-        wheel_angle_rad=wheel_position, torque_command_nm=command,
-        torque_current_nm=None, torque_delivered_nm=delivered, current_q_a=None,
-        sources=sources, valid=True, stale=False, quality=QUALITY_OK, note=note,
-        stopped_reason=stopped_reason,
-    )
-
-
-@dataclass(frozen=True)
-class TrajectorySegment:
-    start_time_us: int
-    end_time_us: int
-    samples: int
-    rmse_rad: float
-    max_abs_rad: float
-    bias_rad: float
-
-
-@dataclass(frozen=True)
-class TrajectoryError:
-    """Erro instantâneo para visualização, junto da referência ZOH usada."""
-
-    time_us: int
-    error_rad: float
-    simulated_time_us: int
-
-
-@dataclass(frozen=True)
-class TrajectoryComparison:
-    segments: tuple[TrajectorySegment, ...]
-    compared_samples: int
-    invalid_samples: int
-    stale_samples: int
-    gaps: int
-    resets: int
-    out_of_range_samples: int
-    rmse_rad: float
-    max_abs_rad: float
-    bias_rad: float
-    errors: tuple[TrajectoryError, ...]
-
-
-def _close_segment(segment, segments):
-    if segment is not None and segment[3]:
-        count = segment[3]
-        segments.append(TrajectorySegment(
-            segment[0], segment[1], count,
-            math.sqrt(segment[4] / count), segment[5], segment[2] / count))
-
-
-def compare_trajectories(measured, simulated, max_gap_us=200000):
-    """Compara nos timestamps medidos, com ZOH; nunca interpola métricas.
-
-    Dados inválidos, lacunas e reinícios separam segmentos e não entram no RMSE.
-    O valor simulado usado é o último quadro com time_us ≤ timestamp medido.
-    """
-    if measured is None or simulated is None:
-        raise ValueError("Comparação exige listas de TwinFrame")
-    measured = tuple(measured)
-    simulated = tuple(simulated)
-    for frame in measured + simulated:
-        if not isinstance(frame, TwinFrame):
-            raise ValueError("Comparação exige apenas TwinFrame")
-    if any(right.time_us <= left.time_us for left, right in zip(simulated, simulated[1:])):
-        raise ValueError("Trajetória simulada deve ter timestamps crescentes")
-    simulated_times = [frame.time_us for frame in simulated]
-    segments = []
-    segment = None
-    previous_time = None
-    errors = []
-    total_squared = max_abs = total_error = 0.0
-    compared = invalid = stale = gaps = resets = out_of_range = 0
-    for frame in measured:
-        if frame.quality == QUALITY_GAP:
-            _close_segment(segment, segments)
-            segment = None
-            gaps += 1
-            previous_time = None
-        elif frame.quality == QUALITY_RESET:
-            _close_segment(segment, segments)
-            segment = None
-            resets += 1
-            previous_time = None
-        if not frame.valid or frame.quality == QUALITY_INVALID:
-            _close_segment(segment, segments)
-            segment = None
-            invalid += 1
-            previous_time = None
-            continue
-        if frame.stale:
-            _close_segment(segment, segments)
-            segment = None
-            stale += 1
-            previous_time = None
-            continue
-        if previous_time is not None and (
-                frame.time_us <= previous_time or frame.time_us - previous_time > max_gap_us):
-            _close_segment(segment, segments)
-            segment = None
-            if frame.time_us <= previous_time:
-                resets += 1
-            else:
-                gaps += 1
-        # O cursor é recalculado por timestamp. Um reinício da medição pode
-        # voltar no tempo e precisa reencontrar o quadro simulado correto.
-        simulated_index = bisect.bisect_right(simulated_times, frame.time_us) - 1
-        if (simulated_index < 0 or not simulated or frame.time_us > simulated[-1].time_us):
-            _close_segment(segment, segments)
-            segment = None
-            out_of_range += 1
-            previous_time = None
-            continue
-        reference = simulated[simulated_index]
-        if (not reference.valid or reference.stale or reference.quality != QUALITY_OK
-                or frame.time_us - reference.time_us > max_gap_us):
-            _close_segment(segment, segments)
-            segment = None
-            previous_time = None
-            continue
-        error = wrap_signed(frame.pendulum_angle_rad - reference.pendulum_angle_rad)
-        errors.append(TrajectoryError(frame.time_us, error, reference.time_us))
-        if segment is None:
-            segment = [frame.time_us, frame.time_us, 0.0, 0, 0.0, 0.0]
-        segment[1] = frame.time_us
-        segment[2] += error
-        segment[3] += 1
-        segment[4] += error * error
-        segment[5] = max(segment[5], abs(error))
-        total_error += error
-        total_squared += error * error
-        max_abs = max(max_abs, abs(error))
-        compared += 1
-        previous_time = frame.time_us
-    _close_segment(segment, segments)
-    return TrajectoryComparison(
-        tuple(segments), compared, invalid, stale, gaps, resets, out_of_range,
-        math.sqrt(total_squared / compared) if compared else 0.0,
-        max_abs, total_error / compared if compared else 0.0,
-        tuple(errors),
-    )

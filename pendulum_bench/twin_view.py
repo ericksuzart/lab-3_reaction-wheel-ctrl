@@ -1,20 +1,20 @@
-"""Desenho 2D do gêmeo. É o único módulo do twin que importa Dear PyGui.
+"""Desenho 2D e leituras do gêmeo em Dear PyGui.
 
 A vista não valida física nem cria comandos: apenas mostra o quadro recebido.
 Batentes e limite LQR são elementos distintos da referência de equilíbrio. Se os
 batentes não forem conhecidos, a legenda diz isso e nenhuma linha é inventada.
 Se a referência de equilíbrio não estiver disponível, a vista também não inventa
 uma vertical: mostra a referência como desconhecida. O limite LQR é desenhado
-no ângulo de aquisição, como a proteção do firmware (Controller::check_limits).
-O torque entregue aparece quando a simulação o calcula pelo envelope.
+no ângulo de aquisição, como a proteção do firmware (LqrController::check_limits).
+O torque entregue aparece quando o quadro o informa.
 
 Convenção da vista: o eixo horizontal é espelhado (x = pivô − comprimento·sin)
 para coincidir com a montagem física da bancada — θ positivo desenha a haste
 para a esquerda. Os valores exibidos continuam na convenção do firmware. A roda
 mostra um ponteiro relativo e uma seta de rotação derivada de ω_roda relativa;
-sem modelo identificado usa-se direction = +1 apenas para desenhar a posição
-relativa. O sentido absoluto não é afirmado em texto: o ponteiro e a seta
-mostram só a posição relativa e o sinal de ω_roda relativa.
+sem sentido derivado dos ajustes usa-se direction = +1 apenas para desenhar a
+posição relativa. O sentido absoluto não é afirmado em texto: o ponteiro e a
+seta mostram só a posição relativa e o sinal de ω_roda relativa.
 
 A geometria não assume que a haste fica no curso de ±90° dos batentes: o
 drawlist é dimensionado para qualquer ângulo medido, de modo que a roda e as
@@ -34,6 +34,7 @@ import math
 
 import dearpygui.dearpygui as dpg
 
+from .bench_theme import ACCENT, ERROR, MUTED, SECONDARY, TEXT, WARNING
 from .twin import TwinFrame
 
 
@@ -41,7 +42,7 @@ def _fixed(value, width=9, places=3, scale=1.0):
     """Número com sinal e largura fixa; ausência ocupa a mesma largura."""
     if value is None:
         return "—".rjust(width)
-    return f"{value * scale:+0{width}.{places}f}"
+    return f"{value * scale:+{width}.{places}f}"
 
 
 def _finite_or_none(value, label):
@@ -100,7 +101,7 @@ def _mirrored_point(origin, radius, angle_rad):
 
 
 class TwinView:
-    """API simples de build/update para a interface futura."""
+    """Desenha a pose e apresenta as leituras do gêmeo."""
 
     def __init__(self, parent=None, width=380, height=320, tag=None):
         self.parent = parent
@@ -144,8 +145,10 @@ class TwinView:
             options["tag"] = self.tag
         self.drawlist = dpg.add_drawlist(**options)
         self.status_tag = dpg.add_text("", parent=self.parent, wrap=self.wrap_width)
+        if dpg.does_alias_exist("bench_readout_font"):
+            dpg.bind_item_font(self.status_tag, "bench_readout_font")
         self.warning_tag = dpg.add_text(
-            self.warning_text, parent=self.parent, color=(255, 190, 0), wrap=self.wrap_width
+            self.warning_text, parent=self.parent, color=WARNING, wrap=self.wrap_width
         )
         return self.drawlist
 
@@ -160,12 +163,12 @@ class TwinView:
         """Seta no topo da roda no sentido de rotação da vista espelhada."""
         tip_x = wheel_x + sign * 7
         tip_y = wheel_y - radius
-        dpg.draw_line((wheel_x, tip_y), (tip_x, tip_y), color=(235, 235, 235), thickness=2, parent=self.drawlist)
+        dpg.draw_line((wheel_x, tip_y), (tip_x, tip_y), color=TEXT, thickness=2, parent=self.drawlist)
         dpg.draw_line(
-            (tip_x - sign * 6, tip_y - 4), (tip_x, tip_y), color=(235, 235, 235), thickness=2, parent=self.drawlist
+            (tip_x - sign * 6, tip_y - 4), (tip_x, tip_y), color=TEXT, thickness=2, parent=self.drawlist
         )
         dpg.draw_line(
-            (tip_x - sign * 6, tip_y + 4), (tip_x, tip_y), color=(235, 235, 235), thickness=2, parent=self.drawlist
+            (tip_x - sign * 6, tip_y + 4), (tip_x, tip_y), color=TEXT, thickness=2, parent=self.drawlist
         )
 
     def update(
@@ -195,7 +198,7 @@ class TwinView:
         # física.
         self.out_of_course = abs(math.remainder(frame.pendulum_angle_rad, math.tau)) > math.radians(100)
         self.warning_text = (
-            "Haste fora do curso dos batentes (±90°): confira o apoio e o zero da haste." if self.out_of_course else ""
+            "Haste fora do curso dos batentes (±90°)\nConfira apoio e zero" if self.out_of_course else ""
         )
         dpg.delete_item(self.drawlist, children_only=True)
         pivot_x, pivot_y, length, wheel_radius = _layout(self.width, self.height)
@@ -203,9 +206,7 @@ class TwinView:
         angle = frame.pendulum_angle_rad
         wheel_x, wheel_y = _mirrored_point(self.pivot_point, length, angle)
         self.wheel_point = (wheel_x, wheel_y)
-        state_color = (
-            (110, 200, 120) if frame.valid and not frame.stale else ((230, 170, 70) if frame.valid else (220, 90, 90))
-        )
+        state_color = (WARNING if frame.stale else ACCENT) if frame.valid else ERROR
 
         # A referência é desenhada no ângulo real; desconhecida não vira zero.
         self.reference_endpoint = None
@@ -216,7 +217,7 @@ class TwinView:
             self.reference_text = f"Referência de equilíbrio: {_fixed(math.degrees(reference), 8, 2)}°"
             self.reference_endpoint = _mirrored_point(self.pivot_point, length * 1.1, reference)
             dpg.draw_line(
-                (pivot_x, pivot_y), self.reference_endpoint, color=(150, 150, 190), thickness=1, parent=self.drawlist
+                (pivot_x, pivot_y), self.reference_endpoint, color=SECONDARY, thickness=1, parent=self.drawlist
             )
             self.reference_label_point = (pivot_x + 6, pivot_y - length * 1.1 - 16)
 
@@ -224,12 +225,12 @@ class TwinView:
         # 210 px uma linha completa seria cortada na largura.
         if stops_rad is None:
             self.stops_text = "Batentes: não identificados"
-            stops_color = (170, 170, 170)
+            stops_color = MUTED
             detail = "não identificados"
         else:
             label = "nominal" if stops_source == "nominal" else stops_source
             self.stops_text = f"Batentes ({label})"
-            stops_color = (180, 120, 60)
+            stops_color = WARNING
             detail = label
             endpoints = []
             for stop in stops_rad:
@@ -240,7 +241,7 @@ class TwinView:
         self.stops_lines = ("Batentes:", detail)
         if lqr_limit_rad is not None:
             self.limit_text = f"Limite LQR ±{math.degrees(lqr_limit_rad):.1f}°"
-            limit_color = (190, 80, 80)
+            limit_color = ERROR
             endpoints = []
             for limit in (-lqr_limit_rad, lqr_limit_rad):
                 endpoint = _mirrored_point(self.pivot_point, length * 1.05, limit)
@@ -249,13 +250,13 @@ class TwinView:
             self.limit_endpoints = tuple(endpoints)
         else:
             self.limit_text = "Limite LQR: não informado"
-            limit_color = (170, 170, 170)
+            limit_color = MUTED
 
-        dpg.draw_circle((pivot_x, pivot_y), 4, color=(230, 230, 230), fill=(230, 230, 230), parent=self.drawlist)
+        dpg.draw_circle((pivot_x, pivot_y), 4, color=TEXT, fill=TEXT, parent=self.drawlist)
         dpg.draw_line((pivot_x, pivot_y), (wheel_x, wheel_y), color=state_color, thickness=4, parent=self.drawlist)
         dpg.draw_circle((wheel_x, wheel_y), wheel_radius, color=state_color, thickness=2, parent=self.drawlist)
-        # A posição do encoder é relativa à haste. Sem modelo identificado,
-        # direction=+1 é apenas a hipótese de desenho da posição relativa.
+        # A posição do encoder é relativa à haste. Sem sentido derivado dos
+        # ajustes, direction=+1 é apenas a hipótese de desenho da posição relativa.
         self.marker_angle_rad = None
         self.marker_model_angle_rad = None
         self.marker_endpoint = None
@@ -267,18 +268,17 @@ class TwinView:
             self.marker_angle_rad = -self.marker_model_angle_rad
             marker_point = _mirrored_point((wheel_x, wheel_y), wheel_radius, self.marker_model_angle_rad)
             opposite = _mirrored_point((wheel_x, wheel_y), -wheel_radius, self.marker_model_angle_rad)
-            dpg.draw_line(opposite, marker_point, color=(230, 230, 230), thickness=2, parent=self.drawlist)
+            dpg.draw_line(opposite, marker_point, color=TEXT, thickness=2, parent=self.drawlist)
             self.marker_endpoint = marker_point
             speed = frame.wheel_speed_relative_rad_s
             if speed is not None and speed != 0:
                 # σ = −(θ + direction·φ); σ̇ ≈ −direction·ω_roda.
                 self.rotation_screen_sign = -effective_direction * (1 if speed > 0 else -1)
                 self._draw_rotation_arrow(wheel_x, wheel_y, wheel_radius, self.rotation_screen_sign)
-        dpg.draw_text((8, 6), f"θ = {math.degrees(angle):+.2f}°", color=state_color, size=14, parent=self.drawlist)
         # Rótulos por último: ficam por cima da haste/roda em ângulos extremos.
         if self.reference_label_point is not None:
             dpg.draw_text(
-                self.reference_label_point, self.reference_label, color=(170, 170, 200), size=12, parent=self.drawlist
+                self.reference_label_point, self.reference_label, color=SECONDARY, size=12, parent=self.drawlist
             )
         for index, text in enumerate(self.stops_lines):
             dpg.draw_text((8, self.height - 46 + 14 * index), text, color=stops_color, size=12, parent=self.drawlist)
@@ -289,15 +289,15 @@ class TwinView:
         # marcador aparecem no próprio desenho, sem repetir texto no painel.
         # Números têm largura fixa: o comprimento das linhas não muda de uma
         # amostra para outra.
-        lines = [
-            f"θ: {_fixed(math.degrees(angle), 8, 2)}°",
-            f"ω_h: {_fixed(frame.pendulum_speed_rad_s)} rad/s",
-            f"ω_roda rel: {_fixed(frame.wheel_speed_relative_rad_s)} rad/s",
-            f"τ_cmd: {_fixed(frame.torque_command_nm, scale=1000)} mN·m",
-            f"Iq: {_fixed(frame.current_q_a)} A",
-        ]
+        lines = (
+            ("θ:", f"{_fixed(math.degrees(angle), places=2)}°"),
+            ("ω_h:", f"{_fixed(frame.pendulum_speed_rad_s)} rad/s"),
+            ("ω_roda rel:", f"{_fixed(frame.wheel_speed_relative_rad_s)} rad/s"),
+            ("τ_cmd:", f"{_fixed(frame.torque_command_nm, scale=1000)} mN·m"),
+            ("Iq:", f"{_fixed(frame.current_q_a)} A"),
+        )
         self.note_text = frame.note
-        status_text = "\n".join(lines)
+        status_text = "\n".join(f"{label:<11} {value}" for label, value in lines)
         self.status_text = status_text
         due = now_s is None or self.last_status_s is None or now_s - self.last_status_s >= self.status_interval_s
         if due:

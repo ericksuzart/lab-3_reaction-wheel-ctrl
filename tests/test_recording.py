@@ -1,4 +1,4 @@
-"""Leitura de CSV antigo e dos registros ricos JSON/JSON.GZ existentes."""
+"""Leitura do CSV e dos registros ricos JSON/JSON.GZ existentes."""
 
 import csv
 from dataclasses import asdict
@@ -121,7 +121,7 @@ class RichRecordingTests(unittest.TestCase):
             "telemetry": [telemetry_values(0, 1000, .01),
                           telemetry_values(1, 2000, .02)],
             "control_states": [control_values(1000), control_values(2000)],
-            # Chave de registro antigo: tolerada, mas não vira evento nem metadado.
+            # Chave bridge_states: tolerada, mas não vira evento nem metadado.
             "bridge_states": [{"time_us": 1000, "duty_a": 10}],
             "latest": {
                 "SettingsReply": {"action": "STATUS", "request_id": None,
@@ -263,7 +263,7 @@ class RichRecordingTests(unittest.TestCase):
         self.assertIsInstance(recording.settings, BenchSettings)
         self.assertEqual(recording.settings.read_mode, "ANALOG")
         self.assertEqual(recording.invalid_frames, 0)
-        # A ponte e o modelo de origem saíram do registro: não há consumidor.
+        # Recording expõe apenas telemetria, controle, equilíbrio e ajustes.
         self.assertFalse(hasattr(recording, "bridges"))
         self.assertFalse(hasattr(recording, "model_source"))
         self.assertEqual(recording.trial_count, 1)

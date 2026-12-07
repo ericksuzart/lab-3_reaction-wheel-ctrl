@@ -3,9 +3,10 @@
 from binascii import crc_hqx
 from struct import Struct, error as StructError
 
+from .telemetry_bp import EncoderTelemetry
+
 
 DEFAULT_BAUD = 921600
-VERSION = 10
 MSG_TELEMETRY, MSG_DIAGNOSTIC, MSG_SETTINGS, MSG_COMMAND = range(1, 5)
 MSG_CONTROL, MSG_MOTOR, MSG_MOTOR_DIAGNOSTIC, MSG_MOTOR_DRIVE = range(5, 9)
 MSG_SYSTEM_DIAGNOSTIC = 9
@@ -14,40 +15,93 @@ MSG_INDUCTANCE = 11
 MSG_MOTION = 12
 MSG_BALANCE = 13
 MSG_BURST = 14
+MSG_CALIBRATION = 15
 MOTOR_COMMAND = Struct("<IBB8i")
 MOTION = Struct("<QB11i")
+# Comando: BenchCommand + encoder, modo e iniciar (a gravação é o SAVE).
+CALIBRATION_COMMAND = Struct("<IBBBB")
+# Status: instante, encoder, modo, estado, progresso, cobertura, amostras e erro.
+CALIBRATION = Struct("<QBBBBHIi")
 
 
-class IntegerStruct:
-    """Inteiros little-endian alinhados em bytes; largura negativa indica sinal."""
+class MessageCodec:
+    """Mensagem gerada pelo bitproto exposta como tupla plana de inteiros.
 
-    def __init__(self, widths):
-        self.widths = widths
-        self.size = sum(abs(width) for width in widths)
+    A tupla segue a ordem dos campos no fio com validação de faixa em cada
+    elemento; os bytes vêm do codec gerado pelo mesmo esquema do firmware. Cada
+    campo é (caminho, bits, sinalizado); o caminho usa ponto para os campos das
+    mensagens aninhadas. As larguras repetem o esquema e os vetores de
+    referência do teste travam os bytes.
+    """
+
+    def __init__(self, message_class, fields):
+        self.message_class = message_class
+        self.fields = fields
+        self.size = message_class.BYTES_LENGTH
 
     def pack(self, *values):
-        if len(values) != len(self.widths):
+        if len(values) != len(self.fields):
             raise StructError("Quantidade de campos inválida")
-        try:
-            return b"".join(value.to_bytes(abs(width), "little", signed=width < 0)
-                            for value, width in zip(values, self.widths))
-        except OverflowError as error:
-            raise StructError("Inteiro fora da faixa do protocolo") from error
+        message = self.message_class()
+        for value, (path, bits, signed) in zip(values, self.fields):
+            _store_field(message, path, _checked_value(value, bits, signed))
+        return bytes(message.encode())
 
     def unpack(self, payload):
         if len(payload) != self.size:
             raise StructError("Tamanho de mensagem inválido")
-        values, offset = [], 0
-        for width in self.widths:
-            end = offset + abs(width)
-            values.append(int.from_bytes(payload[offset:end], "little", signed=width < 0))
-            offset = end
-        return tuple(values)
+        message = self.message_class()
+        message.decode(payload)
+        return tuple(_load_field(message, path) for path, _, _ in self.fields)
 
 
-# uint24 conserva 1 µrad; timestamps, erros e contadores mantêm suas faixas.
-READING_WIDTHS = (8, 3, 3, -4, -2, 8, 3, -4, -2)
-TELEMETRY = IntegerStruct((4, 4, 8, 1) + READING_WIDTHS * 2 + (4, 4))
+def _checked_value(value, bits, signed):
+    minimum = -(1 << (bits - 1)) if signed else 0
+    maximum = (1 << (bits - 1)) - 1 if signed else (1 << bits) - 1
+    if not minimum <= value <= maximum:
+        raise StructError("Inteiro fora da faixa do protocolo")
+    return value
+
+
+def _store_field(message, path, value):
+    *owners, name = path.split(".")
+    for owner in owners:
+        message = getattr(message, owner)
+    setattr(message, name, value)
+
+
+def _load_field(message, path):
+    for name in path.split("."):
+        message = getattr(message, name)
+    return message
+
+
+# Leitura de um encoder: uint24 conserva 1 µrad; timestamps, erros e
+# contadores mantêm suas faixas.
+READING_FIELDS = (
+    ("time_us", 64, False),
+    ("angle_urad", 24, False),
+    ("raw_angle_urad", 24, False),
+    ("error", 32, True),
+    ("voltage_mv", 16, True),
+    ("reference.time_us", 64, False),
+    ("reference.angle_urad", 24, False),
+    ("reference.error", 32, True),
+    ("reference.magnet_status", 16, True),
+)
+TELEMETRY = MessageCodec(
+    EncoderTelemetry,
+    (
+        ("sequence", 32, False),
+        ("sample_sequence", 32, False),
+        ("time_us", 64, False),
+        ("read_mode", 8, False),
+        *(("pendulum." + path, bits, signed) for path, bits, signed in READING_FIELDS),
+        *(("motor." + path, bits, signed) for path, bits, signed in READING_FIELDS),
+        ("pendulum_missed_periods", 32, False),
+        ("motor_missed_periods", 32, False),
+    ),
+)
 DIAGNOSTIC = Struct("<BQBBihh")
 SNAPSHOT = Struct("<IBBB48i62b")
 COMMAND = Struct("<IB")
@@ -60,14 +114,11 @@ SYSTEM_DIAGNOSTIC = Struct("<QBBB5I4H")
 CURRENT_SENSE = Struct("<QB4h")
 INDUCTANCE = Struct("<Q4BH4i")
 BALANCE = Struct("<Q4iBBi")
-# Rajada de 2 s: sequência, instante, corrente de quadratura, velocidade e torque.
-# Velocidade e torque em 32 bits: os tetos da bancada não cabem em 16 bits.
-BURST = Struct("<IIhii")
 MAX_CHUNK = 382
 
 
 def frame_message(kind, message):
-    payload = b"PB" + bytes((VERSION, kind)) + message
+    payload = b"PB" + bytes((kind,)) + message
     payload += crc_hqx(payload, 0xFFFF).to_bytes(2, "little")
     output = bytearray((0, 0))
     code_index, code = 1, 1
@@ -101,12 +152,12 @@ def decode_frame(chunk):
         if code != 255 and position < len(chunk):
             payload.append(0)
     if (
-        len(payload) < 6
-        or payload[:3] != b"PB" + bytes((VERSION,))
+        len(payload) < 5
+        or payload[:2] != b"PB"
         or crc_hqx(payload[:-2], 0xFFFF) != int.from_bytes(payload[-2:], "little")
     ):
         return None
-    return payload[3], bytes(payload[4:-2])
+    return payload[2], bytes(payload[3:-2])
 
 
 class FrameDecoder:
@@ -126,10 +177,9 @@ class FrameDecoder:
                         frames.append(frame)
                 self.buffer.clear()
                 self.discarding = False
+            elif not self.discarding and len(self.buffer) == MAX_CHUNK:
+                self.buffer.clear()
+                self.discarding = True
             elif not self.discarding:
-                if len(self.buffer) == MAX_CHUNK:
-                    self.buffer.clear()
-                    self.discarding = True
-                else:
-                    self.buffer.append(byte)
+                self.buffer.append(byte)
         return frames

@@ -3,8 +3,10 @@
 from dataclasses import dataclass
 
 from .protocol import (
-    BALANCE, BURST, CONTROL, CURRENT_SENSE, INDUCTANCE, MOTOR, MOTOR_DIAGNOSTIC, MOTOR_DRIVE,
+    BALANCE, CALIBRATION, CONTROL, CURRENT_SENSE, INDUCTANCE, MOTOR, MOTOR_DIAGNOSTIC,
+    MOTOR_DRIVE,
 )
+from .telemetry_bp import BurstTelemetry
 
 
 @dataclass(frozen=True)
@@ -26,6 +28,58 @@ def parse_balance(payload):
     if value.phase > 5 or value.save_state > 4 or abs(value.reference_urad) > 100000 or value.wheel_rms_urad_s < 0:
         return None
     return value
+
+
+CALIBRATION_STATES = ("ociosa", "coletando", "pronta", "aplicada", "erro")
+# Espelha ESP_ERR_INVALID_RESPONSE do firmware: cobertura insuficiente/curva rejeitada.
+ESP_ERR_INVALID_RESPONSE = 0x108
+CALIBRATION_ENCODERS = ("motor", "haste")
+CALIBRATION_MODES = ("volta completa", "refino central")
+
+
+@dataclass(frozen=True)
+class CalibrationStatus:
+    """Estado e progresso publicados pelo firmware durante a calibração."""
+
+    time_us: int
+    encoder: int
+    mode: int
+    state: int
+    progress: int
+    coverage_deg: int
+    samples: int
+    error: int
+
+
+def parse_calibration(payload):
+    if len(payload) != CALIBRATION.size:
+        return None
+    status = CalibrationStatus(*CALIBRATION.unpack(payload))
+    if (status.encoder >= len(CALIBRATION_ENCODERS) or status.mode >= len(CALIBRATION_MODES)
+            or status.state >= len(CALIBRATION_STATES) or status.progress > 100
+            or status.coverage_deg > 360):
+        return None
+    return status
+
+
+def calibration_text(status):
+    """Resumo curto do estado da calibração para a bancada."""
+    encoder = "do motor" if status.encoder == 0 else "da haste"
+    mode = CALIBRATION_MODES[status.mode]
+    if status.state == 1:
+        return (f"Coletando {mode} do encoder {encoder}: {status.progress}% · "
+                f"{status.coverage_deg}° · {status.samples} amostras")
+    if status.state == 2:
+        return "Coleta concluída; aplicando o conjunto calculado."
+    if status.state == 3:
+        return (f"Calibração ({mode}) do encoder {encoder} aplicada: "
+                f"{status.coverage_deg}° · {status.samples} amostras.")
+    if status.state == 4:
+        if status.error == ESP_ERR_INVALID_RESPONSE:
+            return (f"Calibração do encoder {encoder} recusada: cobertura insuficiente "
+                    "para concluir ou curva rejeitada; refaça a varredura.")
+        return f"Calibração do encoder {encoder} falhou: erro 0x{status.error:x}."
+    return "Calibração ociosa."
 
 
 FAULT_LABELS = (
@@ -91,13 +145,15 @@ class BurstSample:
 
 
 def parse_burst(payload):
-    if len(payload) != BURST.size:
+    if len(payload) != BurstTelemetry.BYTES_LENGTH:
         return None
-    # O Struct já impõe uint32/int16; a sequência precisa avançar (ou reiniciar em 1).
-    sample = BurstSample(*BURST.unpack(payload))
-    if sample.sequence == 0 or not 0 <= sample.time_us <= 0xFFFFFFFF:
+    # O codec gerado impõe as larguras; a sequência precisa avançar (ou reiniciar em 1).
+    message = BurstTelemetry()
+    message.decode(payload)
+    if message.sequence == 0:
         return None
-    return sample
+    return BurstSample(message.sequence, message.time_us, message.current_q_ma,
+                       message.speed_mrad_s, message.torque_unm)
 
 
 @dataclass(frozen=True)

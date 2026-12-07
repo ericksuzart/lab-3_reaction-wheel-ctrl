@@ -1,6 +1,6 @@
 """Valida a sessão de bancada sem serial real e sem interface gráfica."""
 
-from dataclasses import replace
+from dataclasses import astuple, replace
 import threading
 import time
 import unittest
@@ -9,14 +9,18 @@ from queue import Queue
 
 from pendulum_bench import StreamStats
 from pendulum_bench.__main__ import _feed_text
-from pendulum_bench.control import ControlStatus
+from pendulum_bench.control import (BalanceStatus, CalibrationStatus, ControlStatus,
+                                   MotorDiagnostic, MotorDriveDiagnostic)
 from pendulum_bench.discovery import PortResult
 from pendulum_bench.protocol import (
     BALANCE,
+    CALIBRATION,
+    CALIBRATION_COMMAND,
     COMMAND,
     CONTROL,
     FrameDecoder,
     MSG_BALANCE,
+    MSG_CALIBRATION,
     MSG_COMMAND,
     MSG_CONTROL,
     MSG_SETTINGS,
@@ -30,7 +34,10 @@ from pendulum_bench.settings import (
     WIRE_SETTINGS_FIELDS,
     settings_from_values,
 )
-from pendulum_bench.session import BenchSession
+from pendulum_bench.session import (ROUTINE_CENTER_STOPS, ROUTINE_ENCODER_CALIBRATION,
+                                    ROUTINE_LQR_CALIBRATION, ROUTINE_VERTICAL_CENTER,
+                                    BenchSession, BenchState, LqrCalibrationUpdate,
+                                    PendingRequest, control_block_reason)
 
 from serial_fixtures import parse_line, telemetry_frame
 
@@ -107,6 +114,9 @@ class FakeBoard:
             request_id, action_id, mode, *values = SET_COMMAND.unpack(payload)
             settings = settings_from_values("ANALOG" if mode == 0 else "I2C", values)
             return ACTIONS[action_id], request_id, settings
+        if len(payload) == CALIBRATION_COMMAND.size:
+            request_id, action_id, *_fields = CALIBRATION_COMMAND.unpack(payload)
+            return ACTIONS[action_id], request_id, None
         request_id, action_id = COMMAND.unpack(payload)
         return ACTIONS[action_id], request_id, None
 
@@ -185,6 +195,96 @@ class SessionTestCase(unittest.TestCase):
         self.board.push(telemetry_frame(sample))
 
 
+class ControlDecisionTests(unittest.TestCase):
+    """Decisão de ARM/ENABLE/DISABLE sem Dear PyGui, sem serial e sem janela."""
+
+    @staticmethod
+    def status(**changes):
+        return replace(ControlStatus(10000, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), **changes)
+
+    @staticmethod
+    def state(**changes):
+        state = BenchState(connection="connected", port="sintetica",
+                           active_settings=BenchSettings())
+        return replace(state, **changes)
+
+    def test_disconnected_board_refuses_commands_and_reports_why(self):
+        for action in ("ARM", "ENABLE", "DISABLE"):
+            with self.subTest(action=action):
+                reason = control_block_reason(BenchState(), action)
+                self.assertIn("Placa desconectada", reason)
+        self.assertIsNone(control_block_reason(self.state(), "DISABLE"))
+
+    def test_missing_alignment_blocks_arming_and_enabling(self):
+        self.assertIn("estado do alinhamento",
+                      control_block_reason(self.state(), "ARM"))
+        not_calibrated = self.state(control_status=self.status(calibrated=0, state_ready=0))
+        for action in ("ARM", "ENABLE"):
+            with self.subTest(action=action):
+                self.assertIn("Identificar polos",
+                              control_block_reason(not_calibrated, action))
+
+    def test_active_fault_requires_stop_before_arming(self):
+        driver = self.state(control_status=self.status(driver_error=0x103))
+        self.assertIn("limpar a falha", control_block_reason(driver, "ARM"))
+        diagnostic = MotorDiagnostic(10000, 4, 0, 0, 0, 0, 0, 30000, 0, 0, 0, 0, 0)
+        motor = self.state(control_status=self.status(), motor_diagnostic=diagnostic)
+        self.assertIn("limpar a falha", control_block_reason(motor, "ENABLE"))
+
+    def test_stop_pose_allows_arming_but_the_lqr_requires_the_angle_limit(self):
+        at_stop = self.state(control_status=self.status(pendulum_angle_urad=1570796))
+        self.assertIsNone(control_block_reason(at_stop, "ARM"))
+        reason = control_block_reason(at_stop, "ENABLE")
+        self.assertIn("Leve a haste perto da vertical", reason)
+        self.assertIn("batente", reason)
+        centered = self.state(control_status=self.status(pendulum_angle_urad=50000))
+        self.assertIsNone(control_block_reason(centered, "ENABLE"))
+
+    def test_pending_request_blocks_new_commands_but_not_disable(self):
+        state = self.state(pending_request=PendingRequest(9, "SET", deadline_s=1.0))
+        self.assertIn("pedido pendente", control_block_reason(state, "ARM"))
+        self.assertIn("pedido pendente", control_block_reason(state, "ENABLE"))
+        self.assertIsNone(control_block_reason(state, "DISABLE"))
+
+    def test_local_routines_block_new_commands_but_not_disable(self):
+        for routine in (ROUTINE_LQR_CALIBRATION, ROUTINE_ENCODER_CALIBRATION,
+                        ROUTINE_CENTER_STOPS, ROUTINE_VERTICAL_CENTER):
+            with self.subTest(routine=routine):
+                self.assertTrue(control_block_reason(self.state(), "ARM", local_routine=routine))
+                self.assertTrue(control_block_reason(self.state(), "ENABLE", local_routine=routine))
+                self.assertIsNone(control_block_reason(self.state(), "DISABLE",
+                                                       local_routine=routine))
+        self.assertIn("Calibração automática do LQR",
+                      control_block_reason(self.state(), "ENABLE",
+                                           local_routine=ROUTINE_LQR_CALIBRATION))
+        self.assertIn("Medição dos batentes",
+                      control_block_reason(self.state(), "ARM",
+                                           local_routine=ROUTINE_CENTER_STOPS))
+
+    def test_lqr_calibration_state_blocks_without_the_local_flag(self):
+        state = self.state(lqr_calibration=LqrCalibrationUpdate(True, "stop", 0.1, "Preparando"))
+        self.assertIn("Calibração automática do LQR",
+                      control_block_reason(state, "ENABLE"))
+        self.assertIsNone(control_block_reason(state, "DISABLE"))
+
+    def test_powered_bridge_refuses_arming_but_not_enabling(self):
+        powered = MotorDriveDiagnostic(10000, 1, 1, 1024, 1024, 1024, 0, 0, 10, 0, 0, 0, 1)
+        state = self.state(control_status=self.status(), motor_drive=powered)
+        self.assertIn("Motor energizado", control_block_reason(state, "ARM"))
+        self.assertIsNone(control_block_reason(state, "ENABLE"))
+
+    def test_balance_reference_save_blocks_arming(self):
+        balance = BalanceStatus(10000, 0, 0, 0, 0, 3, 3, 0)
+        state = self.state(control_status=self.status(), balance_status=balance)
+        self.assertIn("gravação da referência", control_block_reason(state, "ARM"))
+
+    def test_invalid_action_and_local_routine_are_rejected(self):
+        with self.assertRaises(ValueError):
+            control_block_reason(self.state(), "MOTOR")
+        with self.assertRaises(ValueError):
+            control_block_reason(self.state(), "ARM", local_routine="inventada")
+
+
 class RequestTests(SessionTestCase):
     def test_request_timeout_keeps_active_settings_and_saved_unknown(self):
         # O conjunto ativo vem da placa; um GET sem resposta não pode apagá-lo
@@ -206,28 +306,24 @@ class RequestTests(SessionTestCase):
         self.assertIsNone(state.saved_settings)
         self.assertNotIn("SAVE", self.board.command_actions())
 
-    def test_get_does_not_mark_saved_settings(self):
-        # Após conectar, a persistência é desconhecida. GET confirma só o ativo.
-        self.board.settings = replace(BenchSettings(), motor_period_us=7500)
-        session = self.connect()
-        state = session.poll()
-        self.assertEqual(state.active_settings, self.board.settings)
-        self.assertIsNone(state.saved_settings)
-        session.send_request("GET")
-        state = self.wait(lambda value: value.pending_request is None
-                          and value.request_outcome.action == "GET")
-        self.assertEqual(state.active_settings, self.board.settings)
-        self.assertIsNone(state.saved_settings)
-
-    def test_status_does_not_mark_saved_settings(self):
+    def test_get_and_status_confirm_active_settings_without_marking_them_saved(self):
         self.board.settings = replace(BenchSettings(), motor_period_us=7500)
         session = self.connect()
         self.assertIsNone(session.poll().saved_settings)
-        self.board.push_reply("STATUS", 0, settings=self.board.settings)
-        state = self.wait(lambda value: value.last_reply is not None
-                          and value.last_reply.action == "STATUS")
-        self.assertEqual(state.active_settings, self.board.settings)
-        self.assertIsNone(state.saved_settings)
+        with self.subTest(reply="GET"):
+            request_id = session.send_request("GET")
+            state = self.wait(lambda value: value.pending_request is None
+                              and value.request_outcome.request_id == request_id)
+            self.assertEqual(state.request_outcome.action, "GET")
+            self.assertEqual(state.active_settings, self.board.settings)
+            self.assertIsNone(state.saved_settings)
+        with self.subTest(reply="STATUS"):
+            self.board.settings = replace(self.board.settings, motor_period_us=8000)
+            self.board.push_reply("STATUS", 0, settings=self.board.settings)
+            state = self.wait(lambda value: value.last_reply is not None
+                              and value.last_reply.action == "STATUS")
+            self.assertEqual(state.active_settings, self.board.settings)
+            self.assertIsNone(state.saved_settings)
 
     def test_set_then_save_updates_active_and_saved_settings(self):
         session = self.connect()
@@ -342,6 +438,93 @@ class RequestTests(SessionTestCase):
         self.assertEqual(session.poll().request_outcome.status, "cancelled")
 
 
+class RequestControlTests(SessionTestCase):
+    """O mesmo pedido de ARM/ENABLE/DISABLE que botão e ponte usam."""
+
+    def push_control(self, **changes):
+        status = replace(ControlStatus(10000, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+                         **changes)
+        self.board.push(frame_message(MSG_CONTROL, CONTROL.pack(*astuple(status))))
+
+    def test_request_control_returns_the_request_id_or_the_refusal_reason(self):
+        session = self.connect()
+        self.push_control(calibrated=0, state_ready=0)
+        self.wait(lambda value: value.control_status is not None)
+        requested = session.request_control("ARM")
+        self.assertFalse(requested.sent)
+        self.assertIn("Identificar polos", requested.reason)
+        self.assertEqual(self.board.command_actions(), ["GET"])
+        self.push_control()
+        self.wait(lambda value: value.control_status is not None
+                  and value.control_status.calibrated == 1)
+        requested = session.request_control("ARM")
+        self.assertTrue(requested.sent)
+        self.assertEqual(requested.action, "ARM")
+        self.assertTrue(self.board.wait_for_command("ARM"))
+        self.assertEqual(requested.request_id, session.state.pending_request.request_id)
+
+    def test_disconnected_session_returns_the_reason_without_queueing(self):
+        session = BenchSession()
+        for action in ("ARM", "ENABLE", "DISABLE"):
+            with self.subTest(action=action):
+                requested = session.request_control(action)
+                self.assertFalse(requested.sent)
+                self.assertIn("Placa desconectada", requested.reason)
+        self.assertIsNone(session.state.pending_request)
+
+    def test_pending_request_refuses_new_commands_but_disable_keeps_priority(self):
+        session = self.connect()
+        self.board.reply_enabled = False
+        first_id = session.send_request("SET", replace(BenchSettings(), motor_period_us=7500))
+        self.assertTrue(self.board.wait_for_command("SET"))
+        refused = session.request_control("ENABLE")
+        self.assertFalse(refused.sent)
+        self.assertIn("pedido pendente", refused.reason)
+        requested = session.request_control("DISABLE")
+        self.assertTrue(requested.sent)
+        self.assertNotEqual(requested.request_id, first_id)
+        self.assertTrue(self.board.wait_for_command("DISABLE"))
+        self.assertEqual(session.state.pending_request.action, "DISABLE")
+
+    def test_disable_replaces_the_pending_request_and_late_ack_does_not_confirm_it(self):
+        session = self.connect()
+        self.board.reply_enabled = False
+        set_id = session.send_request("SET", replace(BenchSettings(), motor_period_us=7600))
+        self.assertTrue(self.board.wait_for_command("SET"))
+        requested = session.request_control("DISABLE")
+        self.assertTrue(requested.sent)
+        self.assertNotEqual(requested.request_id, set_id)
+        self.assertTrue(self.board.wait_for_command("DISABLE"))
+        state = session.state
+        self.assertEqual(state.pending_request.request_id, requested.request_id)
+        self.assertEqual(state.request_outcome.request_id, set_id)
+        self.assertEqual(state.request_outcome.status, "cancelled")
+        # O ACK atrasado do SET não confirma a parada nem muda os ajustes.
+        self.board.push_reply("SET", set_id, settings=BenchSettings())
+        state = session.poll()
+        self.assertEqual(state.pending_request.request_id, requested.request_id)
+        self.assertNotEqual(state.request_outcome.status, "OK")
+        self.assertEqual(state.active_settings, BenchSettings())
+        self.assertNotIn("SAVE", self.board.command_actions())
+        # Somente a resposta correspondente confirma a parada.
+        self.board.push_reply("DISABLE", requested.request_id)
+        state = self.wait(lambda value: value.pending_request is None)
+        self.assertEqual(state.request_outcome.action, "DISABLE")
+        self.assertEqual(state.request_outcome.status, "OK")
+
+    def test_disable_during_lqr_calibration_uses_the_same_entry(self):
+        session = self.connect()
+        self.assertTrue(session.start_lqr_calibration())
+        self.wait(lambda value: value.lqr_calibration is not None)
+        requested = session.request_control("DISABLE")
+        self.assertTrue(requested.sent)
+        self.assertTrue(self.board.wait_for_command("DISABLE", timeout=1.0))
+        state = self.wait(lambda value: value.lqr_calibration is not None
+                          and not value.lqr_calibration.active
+                          and value.pending_request is None)
+        self.assertEqual(state.request_outcome.request_id, requested.request_id)
+
+
 class CalibrationTests(SessionTestCase):
     def test_stop_removes_calibration_start_before_the_worker_consumes_it(self):
         session = BenchSession()
@@ -389,6 +572,57 @@ class CalibrationTests(SessionTestCase):
         session.cancel_lqr_calibration()
         self.wait(lambda value: value.lqr_calibration is not None
                   and not value.lqr_calibration.active)
+
+    def request_encoder_calibration(self, session):
+        """Envia a calibração da curva e confirma o ACK, como a GUI faz."""
+        session.send_request("CALIBRATION", calibration=(1, 0, 1))
+        state = self.wait(lambda value: value.pending_request is None)
+        self.assertEqual(state.request_outcome.action, "CALIBRATION")
+        self.assertEqual(state.request_outcome.status, "OK")
+        self.assertTrue(self.board.wait_for_command("CALIBRATION"))
+
+    def deliver_calibration(self, settings, state, error=0, samples=402):
+        """Publica o conjunto calculado e o estado de calibração da placa."""
+        self.board.settings = settings
+        self.board.push_reply("STATUS", 0, settings=settings)
+        self.wait(lambda value: value.active_settings == settings)
+        status = CalibrationStatus(10000, 1, 0, state, 100 if state != 4 else 0, 180,
+                                   samples, error)
+        self.board.push(frame_message(MSG_CALIBRATION, CALIBRATION.pack(*astuple(status))))
+        return status
+
+    def test_applied_calibration_never_marks_settings_as_saved(self):
+        session = self.connect()
+        self.assertIsNone(session.state.saved_settings)
+        self.request_encoder_calibration(session)
+        calibrated = replace(BenchSettings(), pendulum_min_mv=358, pendulum_max_mv=2993)
+        self.deliver_calibration(calibrated, state=3)
+        # O STATUS e o APPLIED anunciam o conjunto novo, mas não gravam na NVS.
+        self.assertIsNone(session.state.saved_settings)
+        state = self.wait(lambda value: value.calibration_status is not None
+                          and value.calibration_status.state == 3)
+        self.assertEqual(state.active_settings, calibrated)
+        self.assertIsNone(state.saved_settings)
+        self.assertNotIn("SAVE", self.board.command_actions())
+
+    def test_failed_calibration_keeps_persistence_unknown(self):
+        session = self.connect()
+        self.request_encoder_calibration(session)
+        calibrated = replace(BenchSettings(), pendulum_min_mv=358, pendulum_max_mv=2993)
+        self.deliver_calibration(calibrated, state=4, error=0x103, samples=10)
+        state = self.wait(lambda value: value.calibration_status is not None
+                          and value.calibration_status.state == 4)
+        self.assertIsNone(state.saved_settings)
+
+    def test_rejected_request_keeps_persistence_unknown(self):
+        session = self.connect()
+        self.board.reply_enabled = False
+        request_id = session.send_request("CALIBRATION", calibration=(1, 0, 1))
+        self.assertTrue(self.board.wait_for_command("CALIBRATION"))
+        self.board.push_reply("CALIBRATION", request_id, status=3)
+        state = self.wait(lambda value: value.pending_request is None)
+        self.assertEqual(state.request_outcome.status, "ERROR")
+        self.assertIsNone(state.saved_settings)
 
 
 class StateTests(SessionTestCase):
@@ -554,7 +788,7 @@ class StateTests(SessionTestCase):
         self.assertEqual(state.board_reset_count, 0)
         self.assertEqual(self.board.command_actions(), ["GET"])
 
-    def test_close_joins_worker_and_clears_transient_state(self):
+    def test_close_observation_without_disarming_board(self):
         session = self.connect()
         thread = session._thread  # noqa: SLF001 - verifica o join do worker
         session.close()
@@ -563,8 +797,7 @@ class StateTests(SessionTestCase):
         self.assertEqual(session.state.connection, "closed")
         self.assertIsNone(session.state.pending_request)
         self.assertIsNone(session.state.lqr_calibration)
-        self.assertEqual(self.board.command_actions()[-1], "DISABLE")
-        self.assertNotIn("SAVE", self.board.command_actions())
+        self.assertEqual(self.board.command_actions(), ["GET"])
 
     def test_terminal_feeder_can_stop_with_a_full_display_queue(self):
         pending = Queue(maxsize=1)
@@ -592,8 +825,8 @@ class StateTests(SessionTestCase):
 
 class PortSearchTests(SessionTestCase):
     def test_search_cancellation_passes_stop_to_scan(self):
-        # Recupera a cobertura do teste antigo removido: o stop do fechamento
-        # chega à varredura e interrompe a busca sem esperar o timeout de porta.
+        # O stop do fechamento chega à varredura e interrompe a busca sem
+        # esperar o timeout de porta.
         stop_seen = []
 
         def scan(baud, stop):

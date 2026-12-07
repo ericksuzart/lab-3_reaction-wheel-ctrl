@@ -54,10 +54,10 @@ class SyntheticCaptureTests(unittest.TestCase):
         board = SyntheticBoard()
         payload = run_capture(
             label="filtro", scenario="idle", duration_s=0.3, settle_s=0.05,
-            overrides={"filter_order": 4, "pendulum_filter_cutoff_hz": 15},
+            overrides={"filter_order": 3, "pendulum_filter_cutoff_hz": 15},
             synthetic=True, board=board,
         )
-        self.assertEqual(payload["settings"]["filter_order"], 4)
+        self.assertEqual(payload["settings"]["filter_order"], 3)
         self.assertEqual(payload["settings"]["pendulum_filter_cutoff_hz"], 15)
         self.assertIn("SET", board.commands)
         self.assertIn("DISABLE", board.commands)
@@ -96,7 +96,7 @@ class SyntheticCaptureTests(unittest.TestCase):
         board = SyntheticBoard()
         with self.assertRaises(ValueError):
             run_capture(label="filtro", scenario="idle", duration_s=0.2,
-                        overrides={"filter_order": 11}, synthetic=True, board=board)
+                        overrides={"filter_order": 4}, synthetic=True, board=board)
         self.assertEqual(board.commands, [])
 
     def test_burst_capture_writes_csv_summary_and_restores_telemetry(self):
@@ -143,7 +143,7 @@ class CompareTests(unittest.TestCase):
         board = SyntheticBoard()
         configs = [
             {"label": "ordem 1", "settings": {"filter_order": 1}},
-            {"label": "ordem 6", "settings": {"filter_order": 6}},
+            {"label": "ordem 3", "settings": {"filter_order": 3}},
         ]
         with tempfile.TemporaryDirectory() as directory:
             report = run_compare(
@@ -165,7 +165,7 @@ class CompareTests(unittest.TestCase):
             self.assertIn("### Configuração e amostragem", markdown)
             self.assertIn("### Ruído e jitter", markdown)
             self.assertIn("ordem 1", markdown)
-            self.assertIn("ordem 6", markdown)
+            self.assertIn("ordem 3", markdown)
             self.assertGreaterEqual(board.commands.count("SET"), 2)
             self.assertGreaterEqual(board.commands.count("DISABLE"), 2)
 

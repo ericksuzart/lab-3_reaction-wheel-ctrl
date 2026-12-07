@@ -14,27 +14,29 @@ from unittest.mock import patch
 import dearpygui.dearpygui as dpg
 import serial
 
-from pendulum_bench import StreamStats
-from pendulum_bench.control import ControlStatus, MotorResult, MotorDiagnostic, MotorDriveDiagnostic
+from pendulum_bench import StreamStats, bench_theme
+from pendulum_bench.control import (CalibrationStatus, ControlStatus, MotorResult,
+                                   MotorDiagnostic, MotorDriveDiagnostic)
 from pendulum_bench.control import CurrentSenseDiagnostic, InductanceDiagnostic
 from pendulum_bench.settings import (
     BenchSettings,
     SETTING_LIMITS,
     SettingsReply,
+    calibration_command,
     minimum_fir_order,
     settings_command,
-    settings_from_values,
     validate_settings,
 )
 from pendulum_bench.discovery import PortResult
 from pendulum_bench.diagnostics import SystemDiagnostic
-from pendulum_bench.gui import DRIVER_SETTINGS, LQR_SETTINGS, BenchWindow, link_error_text
+from pendulum_bench.gui import (APP_TITLE, DRIVER_SETTINGS, LQR_SETTINGS, BenchWindow,
+                                link_error_text)
 from pendulum_bench.agent_bridge import DEFAULT_AGENT_HOST, AgentError, call as bridge_call
 from pendulum_bench.lqr_calibration import CANCEL_LQR_CALIBRATION, START_LQR_CALIBRATION
 from pendulum_bench.session import BenchSession, LqrCalibrationUpdate, StreamStatsSnapshot
 from serial_fixtures import read_serial
 from pendulum_bench.protocol import COMMAND, SET_COMMAND, MSG_COMMAND, FrameDecoder
-from pendulum_bench.twin_panel import MODE_LIVE, MODE_REPLAY, MODE_SIMULATION
+from pendulum_bench.twin_panel import MODE_LIVE, MODE_REPLAY
 from pendulum_bench.motion import (MotorCommand, MotionStatus, motor_command, dial_point,
                                    dial_angle, dial_target_position)
 from serial_fixtures import (
@@ -45,8 +47,6 @@ from serial_fixtures import (
     binary_sample,
     telemetry_frame,
     settings_frame,
-    calibration_samples,
-    static_samples,
 )
 
 
@@ -97,12 +97,12 @@ class CommandProtocolTests(unittest.TestCase):
             validate_settings(replace(defaults, read_mode="PWM"))
 
     def test_filter_order_cutoff_and_both_sample_rates_are_validated(self):
-        # O IIR vai da 1ª à 10ª ordem; o FIR continua de 2 a 64.
-        for order in range(1, 11):
+        # O IIR vai da 1ª à 3ª ordem; o FIR vai de 2 a 64.
+        for order in range(1, 4):
             validate_settings(replace(BenchSettings(), filter_order=order))
         validate_settings(replace(BenchSettings(), filter_type=1, filter_order=16))
-        with self.assertRaisesRegex(ValueError, "IIR: escolha uma ordem entre 1 e 10"):
-            validate_settings(replace(BenchSettings(), filter_order=11))
+        with self.assertRaisesRegex(ValueError, "IIR: escolha uma ordem entre 1 e 3"):
+            validate_settings(replace(BenchSettings(), filter_order=4))
         for changed in (
             {"filter_type": 1, "filter_order": 1},
             {"filter_type": 1, "filter_order": 4},
@@ -189,13 +189,40 @@ class GuiTests(unittest.TestCase):
         dpg.delete_item("bench")
         dpg.delete_item("bench_handlers")
 
-    def test_config_tab_owns_settings_and_has_four_sections(self):
+    def test_theme_switches_between_light_and_dark_and_updates_items(self):
+        self.assertEqual(dpg.get_item_configuration("bench")["label"], "bench")
+        self.assertIn("bench", APP_TITLE)
+        self.bench.apply_theme("light")
+        self.assertEqual(bench_theme.current_name(), "light")
+        light = list(bench_theme.PALETTES["light"]["SECONDARY"])
+        configuration = dpg.get_item_configuration("save_hint")
+        self.assertEqual(list(self.bench._rgb(configuration["color"])), light)
+        self.assertEqual(configuration["color"][3], 1.0)
+        self.bench.apply_theme("dark")
+        self.assertEqual(bench_theme.current_name(), "dark")
+        dark = list(bench_theme.PALETTES["dark"]["SECONDARY"])
+        color = self.bench._rgb(dpg.get_item_configuration("save_hint")["color"])
+        self.assertEqual(list(color), dark)
+        self.bench.apply_theme(bench_theme.detect_system_theme())
+        self.assertIn("bench", dpg.get_item_configuration("bench")["label"])
+
+    def test_poll_system_theme_switches_automatically(self):
+        with patch.object(bench_theme, "detect_system_theme", return_value="dark"):
+            self.bench.last_theme_check_s = 0.0
+            self.bench.poll_system_theme(10.0)
+        self.assertEqual(bench_theme.current_name(), "dark")
+        with patch.object(bench_theme, "detect_system_theme", return_value="light"):
+            self.bench.poll_system_theme(20.0)
+        self.assertEqual(bench_theme.current_name(), "light")
+        self.bench.apply_theme(bench_theme.detect_system_theme())
+
+    def test_config_tab_owns_settings_in_three_named_sections(self):
         labels = {tag: dpg.get_item_configuration(tag)["label"]
                   for tag in ("monitor_tab", "config_tab", "diagnostics_tab")}
         self.assertEqual(labels, {
-            "monitor_tab": "1. Bancada",
-            "config_tab": "2. Configuração e calibração",
-            "diagnostics_tab": "3. Diagnóstico",
+            "monitor_tab": "Bancada",
+            "config_tab": "Configuração e calibração",
+            "diagnostics_tab": "Diagnóstico",
         })
         self.assertEqual(len(dpg.get_item_children("bench_tabs", 1)), 3)
         for tag in ("encoders_tab", "motor_tab", "lqr_tab"):
@@ -251,12 +278,14 @@ class GuiTests(unittest.TestCase):
     def test_plot_axes_curve_toggles_and_nested_headers_are_configured(self):
         for name, label in (("pendulum", "Ângulo (rad)"), ("motor", "Velocidade (rad/s)")):
             self.assertEqual(dpg.get_item_configuration(f"{name}_y")["label"], label)
-            # A legenda dentro do gráfico foi substituída pela faixa de curvas:
-            # a série colorida do seletor é a única indicação de cor.
+            # A faixa de curvas é a única indicação de cor; não há legenda
+            # dentro do gráfico.
             self.assertFalse(dpg.does_item_exist(f"{name}_legend"), name)
             for suffix in ("raw_curve", "curve", "i2c_curve"):
                 self.assertEqual(dpg.get_item_parent(f"{name}_show_{suffix}"), f"{name}_curves")
+            self.assertFalse(dpg.get_value(f"{name}_show_raw_curve"))
             self.assertTrue(dpg.get_value(f"{name}_show_curve"))
+            self.assertTrue(dpg.get_value(f"{name}_show_i2c_curve"))
         self.assertFalse(dpg.does_item_exist("help_button"))
         nested = ("filter_panel", "rate_filter_panel", "settings_panel",
                   "manual_gains_panel", "motor_diagnostics_panel",
@@ -275,16 +304,27 @@ class GuiTests(unittest.TestCase):
                     "plot_options_hint"):
             self.assertEqual(dpg.get_item_configuration(tag)["indent"], 18, tag)
 
-    def test_reset_cause_and_memory_margins_are_visible(self):
-        diagnostic = SystemDiagnostic(10000, 9, 15, 15, 200000, 180000, 3072, 1500, 1024,
-                                      420, 880, 170, 250)
-        self.inject(("system_diagnostic", diagnostic))
+    def test_diagnostics_show_system_and_motor_measurements(self):
+        system = SystemDiagnostic(10000, 9, 15, 15, 200000, 180000, 3072, 1500, 1024,
+                                  420, 880, 170, 250)
+        pulse = InductanceDiagnostic(10000, 1, 4, 8, 0, 100, 108, -2000, 150000, 930000)
+        current = CurrentSenseDiagnostic(10000, 1, 1700, 1675, 1650, 1650)
+        self.inject(("system_diagnostic", system))
+        self.inject(("inductance", pulse))
+        self.inject(("current_sense", current))
         self.draw()
-        text = dpg.get_value("system_diagnostic")
-        self.assertIn("queda de tensão (brownout)", text)
-        self.assertIn("controle 3072", text)
-        self.assertIn("Trabalho da task de controle 420 µs (máx. 880)", text)
-        self.assertIn("FOC 170 µs (máx. 250)", text)
+        readings = {
+            "system_diagnostic": ("queda de tensão (brownout)", "controle 3072",
+                                  "Trabalho da task de controle 420 µs (máx. 880)",
+                                  "FOC 170 µs (máx. 250)"),
+            "inductance": ("corrente estabilizada", "108 µs", "0.1500 A"),
+            "current_sense": ("1700 / 1675 mV", "offsets 1650 / 1650 mV"),
+        }
+        for tag, expected in readings.items():
+            with self.subTest(widget=tag):
+                text = dpg.get_value(tag)
+                for fragment in expected:
+                    self.assertIn(fragment, text)
 
     def test_driver_fault_requires_stop_instead_of_offering_rejected_tests(self):
         diagnostic = MotorDiagnostic(10000, 8, 2, 0x103, 3000, 0, 500, 30000, 1,
@@ -298,23 +338,6 @@ class GuiTests(unittest.TestCase):
         self.inject(("motor_diagnostic", replace(diagnostic, fault=0, error=0)))
         self.draw()
         self.assertTrue(dpg.get_item_configuration("calibrate_motor")["enabled"])
-
-    def test_inductance_pulse_failure_is_visible(self):
-        pulse = InductanceDiagnostic(10000, 1, 4, 8, 0, 100, 108, -2000, 150000, 930000)
-        self.inject(("inductance", pulse))
-        self.draw()
-        text = dpg.get_value("inductance")
-        self.assertIn("corrente estabilizada", text)
-        self.assertIn("108 µs", text)
-        self.assertIn("0.1500 A", text)
-
-    def test_current_adc_offsets_are_visible(self):
-        diagnostic = CurrentSenseDiagnostic(10000, 1, 1700, 1675, 1650, 1650)
-        self.inject(("current_sense", diagnostic))
-        self.draw()
-        text = dpg.get_value("current_sense")
-        self.assertIn("1700 / 1675 mV", text)
-        self.assertIn("offsets 1650 / 1650 mV", text)
 
     def test_motor_results_require_explicit_apply_and_save_and_stop_bypasses_pending(self):
         result = MotorResult(10000, 10, 100, 0, 7, 5300, 1200, 1300, 140000, 102300)
@@ -339,12 +362,6 @@ class GuiTests(unittest.TestCase):
         self.inject(("reply", SettingsReply("DISABLE", 3, "OK", before)))
         self.draw()
         self.assertIn("Motor parado", dpg.get_value("command_status"))
-
-    def test_stop_replaces_an_unsent_motor_command(self):
-        self.assertTrue(self.bench.send_request("CALIBRATE"))
-        self.assertTrue(self.bench.send_request("DISABLE"))
-        self.assertEqual(self.next_command(), settings_command(3, "DISABLE"))
-        self.assertTrue(self.commands_empty())
 
     def test_saved_motor_parameters_require_alignment_before_kv(self):
         saved = replace(self.bench.active_settings, motor_pole_pairs=7, motor_resistance_mohm=11278)
@@ -629,14 +646,19 @@ class GuiTests(unittest.TestCase):
         self.assertTrue(self.commands_empty())
         self.assertIn("Identificar polos", dpg.get_value("command_status"))
 
-    def test_board_reset_clears_the_stale_armed_state(self):
+    def test_board_reset_clears_history_and_stale_armed_state(self):
         self.inject(("motor_drive", MotorDriveDiagnostic(
             10000, 1, 1, 1024, 1024, 1024, 0, 0, 0, 0, 0, 0, 1)))
         self.inject(("control", ControlStatus(10000, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)))
         self.draw()
         self.assertFalse(dpg.get_item_configuration("arm_control")["enabled"])
+        self.receive(replace(self.first, sequence=2, time_us=30000, pendulum_time_us=29000))
+        self.assertEqual(len(self.bench.history), 2)
         # Depois do reset o firmware inicia com EN baixo; não herdar a ponte anterior.
-        self.receive(replace(self.first, time_us=1000, sequence=self.first.sequence + 1))
+        first_after_reset = replace(self.first, sequence=0, time_us=1000,
+                                    pendulum_time_us=500, motor_time_us=500)
+        self.receive(first_after_reset)
+        self.assertEqual(list(self.bench.history), [first_after_reset])
         self.assertIsNone(self.bench.motor_drive_diagnostic)
         self.assertFalse(dpg.get_item_configuration("arm_control")["enabled"])
         self.assertIn("ponte volta desligada", dpg.get_value("motor_drive_diagnostic"))
@@ -685,68 +707,20 @@ class GuiTests(unittest.TestCase):
         self.draw()
         self.assertTrue(self.bench.alignment_calibration_pending)
 
-    def test_alignment_save_chain_after_calibrate(self):
+    def test_alignment_stage_5_never_saves_automatically(self):
         self._start_calibration_request()
-        active = self.bench.active_settings
         dpg.set_value("setting_motor_period_us", 7.5)
-        result = MotorResult(10000, 5, 100, 0, 7, 11278, 1739, 1162, 0, 0)
-        self.inject(("motor", result))
-        self.draw()
-        self.assertFalse(self.bench.alignment_calibration_pending)
-        self.assertTrue(self.bench.alignment_save_active)
-        command = self.session._next_command()  # noqa: SLF001 - verifica a cadeia SET+SAVE
-        self.assertIsNotNone(command)
-        self.session._publish("request_sent", command.request_id, time.monotonic())
-        self.draw()
-        pending = self.session.state.pending_request
-        self.assertEqual(pending.action, "SET")
-        kind, payload = FrameDecoder().feed(command.packet)[0]
-        self.assertEqual(kind, MSG_COMMAND)
-        _request_id, _action, mode, *values = SET_COMMAND.unpack(payload)
-        self.assertEqual(settings_from_values("ANALOG" if mode == 0 else "I2C", values),
-                         active)
-        self.assertNotEqual(dpg.get_value("setting_motor_period_us"), 5.0)
-        self.inject(("reply", SettingsReply("SET", command.request_id, "OK", active)))
-        self.draw()
-        save_command = self.session._next_command()  # noqa: SLF001 - continua a cadeia
-        self.assertIsNotNone(save_command)
-        self.session._publish("request_sent", save_command.request_id, time.monotonic())
-        self.draw()
-        pending = self.session.state.pending_request
-        self.assertEqual(pending.action, "SAVE")
-        self.inject(("reply", SettingsReply("SAVE", save_command.request_id, "OK", active)))
-        self.draw()
-        self.assertFalse(self.bench.alignment_save_active)
-        self.assertEqual(self.bench.active_settings, active)
-        self.assertIn("Alinhamento concluído e salvo na placa", dpg.get_value("command_status"))
-        self.assertIn("Salvar para persistir R/L/KV/Kt", dpg.get_value("command_status"))
-
-    def test_alignment_save_failure_or_timeout_guides_manual_save(self):
-        self._start_calibration_request()
-        active = self.bench.active_settings
         self.inject(("motor", MotorResult(10000, 5, 100, 0, 7, 11278, 1739, 1162, 0, 0)))
         self.draw()
-        command = self.session._next_command()  # noqa: SLF001
-        self.session._publish("request_sent", command.request_id, time.monotonic())
-        self.draw()
-        self.inject(("reply", SettingsReply("SET", command.request_id, "OK", active)))
-        self.draw()
-        save_command = self.session._next_command()  # noqa: SLF001
-        self.session._publish("request_sent", save_command.request_id, time.monotonic())
-        self.draw()
-        self.inject(("reply", SettingsReply("SAVE", save_command.request_id, "ERROR")))
-        self.draw()
-        self.assertFalse(self.bench.alignment_save_active)
-        self.assertIn("Não foi possível salvar o alinhamento", dpg.get_value("command_status"))
-        self.assertIn("Salvar na placa", dpg.get_value("command_status"))
-        self.assertEqual(self.bench.active_settings, active)
+        self.assertFalse(self.bench.alignment_calibration_pending)
+        self.assertTrue(self.commands_empty())  # nada de SET+SAVE automático
+        self.assertIn("Gravar ajustes na placa", dpg.get_value("command_status"))
 
     def test_alignment_stage_14_and_other_tests_do_not_autosave(self):
         self._start_calibration_request()
         self.inject(("motor", MotorResult(10000, 14, 100, 0, 0, 11278, 1739, 1162, 0, 0)))
         self.draw()
         self.assertFalse(self.bench.alignment_calibration_pending)
-        self.assertFalse(self.bench.alignment_save_active)
         self.assertTrue(self.commands_empty())
         self._start_calibration_request()
         self.inject(("motor", MotorResult(20000, 10, 100, 0, 7, 11278, 1739, 1162, 138230, 103630)))
@@ -928,265 +902,182 @@ class GuiTests(unittest.TestCase):
             else:
                 self.assertEqual(got, want)
 
-    def collect_calibration(self, name="motor"):
-        self.bench.start_calibration(None, None, name)
-        for index, sample in enumerate(calibration_samples(name, self.bench.active_settings)):
-            self.inject_sample((sample, StreamStats(received_frames=sample.sequence)))
-            if index % 100 == 99:
-                self.draw()
-                if self.bench.calibration_stage != "collect":
-                    break
-        self.draw()
-        self.assertEqual(self.bench.calibration_stage, "SET")
-        return self.bench.read_settings_form()
+    @staticmethod
+    def calibration_status(encoder=0, mode=0, state=1, progress=40, coverage=120,
+                           samples=500, error=0):
+        return CalibrationStatus(10000, encoder, mode, state, progress, coverage, samples, error)
 
-    def test_motor_calibration_button_spins_instead_of_waiting_for_manual_turn(self):
-        self.assertEqual(dpg.get_item_label("motor_calibrate"), "Calibrar com o motor e salvar")
-        self.assertEqual(dpg.get_item_label("pendulum_calibrate"), "Calibrar e salvar")
-        self.assertFalse(dpg.does_item_exist("motor_spin_calibration"))
-        dpg.get_item_callback("motor_calibrate")("motor_calibrate", None, None)
-        self.assertEqual(self.next_command(), settings_command(2, "SPIN"))
-        self.assertTrue(self.bench.spin_calibration)
-        self.assertEqual(self.bench.calibration_stage, "collect")
-        self.assertIn("Girando com o motor", dpg.get_value("motor_calibration_status"))
-
-    def test_motor_spin_calibration_turns_the_motor_and_applies_min_max(self):
-        self.bench.start_motor_spin_calibration()
-        self.assertEqual(self.next_command(), settings_command(2, "SPIN"))
-        self.assertEqual(self.bench.calibration_stage, "collect")
-        self.assertTrue(self.bench.spin_calibration)
-        self.inject(("reply", SettingsReply("SPIN", 2, "OK", self.bench.active_settings)))
-        self.draw()
-        self.assertIn("Giro com o motor", dpg.get_value("motor_calibration_status"))
-        # Enquanto o motor gira, a coleta não fecha antes da etapa 16.
-        for index, sample in enumerate(calibration_samples("motor", self.bench.active_settings)):
-            self.inject_sample((sample, StreamStats(received_frames=sample.sequence)))
-            if index % 100 == 99:
-                self.draw()
-        self.draw()
-        self.assertEqual(self.bench.calibration_stage, "collect")
-        self.assertTrue(self.commands_empty())
-        self.inject(("motor", MotorResult(900000, 16, 100, 0, 0, 0, 0, 0, 0, 0)))
-        self.draw()
-        wanted = self.bench.read_settings_form()
-        self.assertEqual(self.bench.calibration_stage, "SET")
-        self.assertAlmostEqual(wanted.motor_min_mv, -35, delta=1)
-        self.assertAlmostEqual(wanted.motor_max_mv, 3350, delta=1)
-        self.assertEqual(self.next_command(), settings_command(3, "SET", wanted))
-
-    def test_spin_calibration_runs_with_pending_form_edits_and_keeps_them(self):
-        active = self.bench.active_settings
-        dpg.set_value("setting_motor_period_us", 7.5)
-        dpg.set_value("setting_pendulum_zero_mdeg", 123.0)
-        self.assertTrue(self.bench.form_has_pending_edits())
-        # O giro usa o conjunto que a placa executa; o formulário editado não
-        # bloqueia o botão (o aviso antigo era "Aplique os campos editados").
-        self.bench.start_motor_spin_calibration()
-        self.assertEqual(self.next_command(), settings_command(2, "SPIN"))
-        self.assertTrue(self.bench.spin_calibration)
-        self.inject(("reply", SettingsReply("SPIN", 2, "OK", active)))
-        self.draw()
-        for index, sample in enumerate(calibration_samples("motor", active)):
-            self.inject_sample((sample, StreamStats(received_frames=sample.sequence)))
-            if index % 100 == 99:
-                self.draw()
-        self.inject(("motor", MotorResult(900000, 16, 100, 0, 0, 0, 0, 0, 0, 0)))
-        self.draw()
-        self.assertEqual(self.bench.calibration_stage, "SET")
-        self.assertEqual(self.session.state.pending_request.action, "SET")
-        packet = self.next_command()
-        kind, payload = FrameDecoder().feed(packet)[0]
-        self.assertEqual(kind, MSG_COMMAND)
-        _request_id, _action, mode, *values = SET_COMMAND.unpack(payload)
-        sent = settings_from_values("ANALOG" if mode == 0 else "I2C", values)
-        # O SET da calibração parte do conjunto ativo: os campos pendentes não
-        # entram nele e continuam no formulário.
-        self.assertEqual(sent.motor_period_us, active.motor_period_us)
-        self.assertEqual(sent.pendulum_zero_mdeg, active.pendulum_zero_mdeg)
-        self.assertAlmostEqual(sent.motor_min_mv, -35, delta=1)
-        self.assertAlmostEqual(sent.motor_max_mv, 3350, delta=1)
+    def start_and_confirm_calibration(self, start, encoder, mode):
+        start()
         request_id = self.session.state.pending_request.request_id
-        self.inject(("reply", SettingsReply("SET", request_id, "OK", sent)))
+        self.assertEqual(self.next_command(),
+                         calibration_command(request_id, encoder, mode, 1))
+        self.inject(("reply", SettingsReply("CALIBRATION", request_id, "OK", None)))
         self.draw()
-        self.assertEqual(self.session.state.pending_request.action, "SAVE")
-        save_id = self.session.state.pending_request.request_id
+        self.assertTrue(self.bench.calibration_busy)
+        return request_id
+
+    def test_encoder_calibration_buttons_send_only_the_firmware_request(self):
+        cases = (
+            ("motor_calibrate", self.bench.start_motor_spin_calibration, 0, 0),
+            ("pendulum_calibrate", lambda: self.bench.start_calibration(None, None, "pendulum"), 1, 0),
+            ("pendulum_calibrate_center", self.bench.start_center_adc_calibration, 1, 1),
+        )
+        for tag, start, encoder, mode in cases:
+            with self.subTest(tag=tag):
+                self.start_and_confirm_calibration(start, encoder, mode)
+                self.assertIn("solicitada", dpg.get_value(
+                    f"{'motor' if encoder == 0 else 'pendulum'}_calibration_status"))
+                self.inject(("calibration_status", self.calibration_status(
+                    encoder=encoder, mode=mode, state=3, progress=100, coverage=300)))
+                self.draw()
+                self.assertFalse(self.bench.calibration_busy)
+
+    def test_encoder_calibration_applies_without_saving(self):
+        # A calibração só aplica na RAM; a NVS muda exclusivamente no botão.
+        self.start_and_confirm_calibration(
+            lambda: self.bench.start_calibration(None, None, "pendulum"), 1, 0)
+        calibrated = replace(BenchSettings(), pendulum_min_mv=358, pendulum_max_mv=2993,
+                             balance_max_offset_mdeg=15000)
+        self.inject(("reply", SettingsReply("STATUS", None, "OK", calibrated)))
+        self.draw()
+        self.inject(("calibration_status", self.calibration_status(
+            encoder=1, mode=0, state=3, progress=100, coverage=180, samples=402)))
+        self.draw()
+        self.assertIsNone(self.session.state.saved_settings)
+        self.assertTrue(self.commands_empty())  # nenhum SAVE automático
+        self.assertIn("Use Gravar ajustes na placa para persistir",
+                      dpg.get_value("pendulum_calibration_status"))
+        self.assertIn("ainda não gravado", dpg.get_value("save_hint"))
+
+    def test_early_finish_click_guides_without_aborting(self):
+        self.start_and_confirm_calibration(
+            lambda: self.bench.start_calibration(None, None, "pendulum"), 1, 0)
+        self.inject(("calibration_status", self.calibration_status(
+            encoder=1, mode=0, state=1, progress=90, coverage=150, samples=9000)))
+        self.draw()
+        self.assertTrue(dpg.get_item_configuration("pendulum_finish_calibration")["enabled"])
+        dpg.get_item_callback("pendulum_finish_calibration")()
+        self.assertTrue(self.commands_empty())
+        self.assertIn("Faltam 10°", dpg.get_value("pendulum_calibration_status"))
+        self.assertIn("continue varrendo", dpg.get_value("pendulum_calibration_status"))
+        self.assertTrue(self.bench.calibration_busy)
+
+    def test_finish_button_is_only_offered_for_the_full_curve(self):
+        self.start_and_confirm_calibration(self.bench.start_center_adc_calibration, 1, 1)
+        self.inject(("calibration_status", self.calibration_status(
+            encoder=1, mode=1, state=1, progress=60, coverage=20, samples=600)))
+        self.draw()
+        self.assertFalse(dpg.get_item_configuration("pendulum_finish_calibration")["enabled"])
+
+    def test_finish_calibration_button_closes_the_active_collection(self):
+        # O anteparo limita o curso; o operador conclui sem esperar 180 graus.
+        self.assertFalse(dpg.get_item_configuration("pendulum_finish_calibration")["enabled"])
+        self.start_and_confirm_calibration(
+            lambda: self.bench.start_calibration(None, None, "pendulum"), 1, 0)
+        self.inject(("calibration_status", self.calibration_status(
+            encoder=1, mode=0, state=1, progress=99, coverage=166, samples=16128)))
+        self.draw()
+        self.assertTrue(dpg.get_item_configuration("pendulum_finish_calibration")["enabled"])
+        self.assertFalse(dpg.get_item_configuration("motor_finish_calibration")["enabled"])
+        dpg.get_item_callback("pendulum_finish_calibration")()
+        request_id = self.session.state.pending_request.request_id
+        self.assertEqual(self.next_command(), calibration_command(request_id, 1, 0, 2))
+        self.inject(("reply", SettingsReply("CALIBRATION", request_id, "OK", None)))
+        self.draw()
+        self.assertIn("Conclusão solicitada", dpg.get_value("pendulum_calibration_status"))
+        self.inject(("calibration_status", self.calibration_status(
+            encoder=1, mode=0, state=3, progress=100, coverage=166, samples=16128)))
+        self.draw()
+        self.assertFalse(dpg.get_item_configuration("pendulum_finish_calibration")["enabled"])
+
+    def test_board_status_drives_progress_result_and_cancel_command(self):
+        self.start_and_confirm_calibration(self.bench.start_motor_spin_calibration, 0, 0)
+        self.inject(("calibration_status", self.calibration_status()))
+        self.draw()
+        text = dpg.get_value("motor_calibration_status")
+        self.assertIn("Coletando", text)
+        self.assertIn("40%", text)
+        self.assertIn("120°", text)
+        self.assertIn("500 amostras", text)
+        self.assertTrue(dpg.get_item_configuration("motor_cancel_calibration")["enabled"])
+        self.assertFalse(dpg.get_item_configuration("apply_settings")["enabled"])
+        self.assertIn("Aguarde a calibração", dpg.get_value("toolbar_hint"))
+
+        self.inject(("calibration_status", self.calibration_status(
+            state=3, progress=100, coverage=320, samples=900)))
+        self.draw()
+        self.assertFalse(self.bench.calibration_busy)
+        self.assertIn("aplicada", dpg.get_value("motor_calibration_status"))
+
+        self.bench.start_motor_spin_calibration()
+        request_id = self.session.state.pending_request.request_id
         self.next_command()
-        self.inject(("reply", SettingsReply("SAVE", save_id, "OK", sent)))
+        self.inject(("reply", SettingsReply("CALIBRATION", request_id, "OK", None)))
         self.draw()
-        self.assertIsNone(self.bench.calibration)
-        self.assertIn("Salvo na NVS", dpg.get_value("motor_calibration_status"))
-        self.assertIn("Campos editados continuam pendentes",
-                      dpg.get_value("motor_calibration_status"))
-        # As edições pendentes sobrevivem à calibração e o formulário mostra os
-        # limites novos que foram gravados.
-        self.assertEqual(dpg.get_value("setting_motor_period_us"), 7.5)
-        self.assertEqual(dpg.get_value("setting_pendulum_zero_mdeg"), 123.0)
-        self.assertTrue(self.bench.form_has_pending_edits())
-        self.assertAlmostEqual(dpg.get_value("setting_motor_min_mv"), sent.motor_min_mv / 1000)
-        self.assertEqual(self.bench.active_settings.motor_min_mv, sent.motor_min_mv)
+        self.inject(("calibration_status", self.calibration_status(state=1)))
+        self.draw()
+        dpg.get_item_callback("motor_cancel_calibration")()
+        cancel_id = self.session.state.pending_request.request_id
+        self.assertEqual(self.next_command(), calibration_command(cancel_id, 0, 0, 0))
+        self.assertIn("Cancelamento solicitado", dpg.get_value("motor_calibration_status"))
+        self.inject(("calibration_status", self.calibration_status(state=0)))
+        self.draw()
+        self.assertFalse(self.bench.calibration_busy)
+        self.assertIn("cancelada", dpg.get_value("motor_calibration_status"))
 
-    def test_offset_alignment_shifts_the_adc_endpoints_and_saves(self):
-        self.assertEqual(dpg.get_item_label("pendulum_align_i2c"), "Alinhar ao I2C e salvar")
-        active = self.bench.active_settings
-        self.bench.start_offset_alignment()
-        self.assertEqual(self.bench.calibration_stage, "collect")
-        for index, sample in enumerate(static_samples("pendulum", offset_deg=1.4)):
-            self.inject_sample((sample, StreamStats(received_frames=sample.sequence)))
-            if index == 99:
-                self.draw()
-                self.assertIn("desvio +1.", dpg.get_value("pendulum_calibration_status"))
+    def test_calibration_progress_does_not_accumulate_samples_or_send_settings(self):
+        self.start_and_confirm_calibration(self.bench.start_motor_spin_calibration, 0, 0)
+        self.inject(("calibration_status", self.calibration_status()))
         self.draw()
-        self.assertEqual(self.bench.calibration_stage, "SET")
-        shift_mv = round(math.radians(1.4) * (active.pendulum_max_mv - active.pendulum_min_mv) / math.tau)
-        wanted = replace(active, pendulum_min_mv=active.pendulum_min_mv + shift_mv,
-                         pendulum_max_mv=active.pendulum_max_mv + shift_mv)
-        form = self.bench.read_settings_form()
-        self.assertEqual(form.pendulum_min_mv, wanted.pendulum_min_mv)
-        self.assertEqual(form.pendulum_max_mv, wanted.pendulum_max_mv)
-        self.assertEqual(form.pendulum_adc_correction_mv, active.pendulum_adc_correction_mv)
-        self.assertEqual(form.motor_min_mv, active.motor_min_mv)
-        request_id = self.session.state.pending_request.request_id
-        self.assertEqual(self.next_command(), settings_command(request_id, "SET", wanted))
-        self.inject(("reply", SettingsReply("SET", request_id, "OK", wanted)))
+        before = len(self.bench.history)
+        for index in range(5):
+            self.inject_sample((replace(self.first, sequence=index + 2,
+                                        time_us=20000 + index * 5000,
+                                        pendulum_time_us=19500 + index * 5000,
+                                        motor_time_us=19800 + index * 5000),
+                                StreamStats(received_frames=index + 2)))
         self.draw()
-        save_id = self.session.state.pending_request.request_id
-        self.assertEqual(self.next_command(), settings_command(save_id, "SAVE"))
-        self.inject(("reply", SettingsReply("SAVE", save_id, "OK", wanted)))
-        self.draw()
-        self.assertIsNone(self.bench.calibration)
-        status = dpg.get_value("pendulum_calibration_status")
-        self.assertIn("Salvo na NVS", status)
-        self.assertIn("desvio ADC", status)
+        self.assertEqual(len(self.bench.history), before + 5)
+        self.assertTrue(self.commands_empty())
+        self.assertEqual(self.bench.calibration_status, self.calibration_status())
 
-    def test_offset_alignment_refuses_a_pose_that_does_not_stay_still(self):
-        self.bench.start_offset_alignment()
-        for index, sample in enumerate(static_samples("pendulum", offset_deg=1.0, drift_deg=2.0)):
-            self.inject_sample((sample, StreamStats(received_frames=sample.sequence)))
-            if index % 100 == 99:
-                self.draw()
+    def test_calibration_rejects_powered_motor_and_noni2c_curve(self):
+        self.inject(("control", ControlStatus(10000, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)))
+        self.inject(("motor_drive", MotorDriveDiagnostic(
+            10000, 1, 1, 1024, 1024, 1024, 0, 0, 0, 0, 0, 0, 1)))
         self.draw()
-        self.assertIsNone(self.bench.calibration)
-        self.assertIn("não está parada", dpg.get_value("pendulum_calibration_status"))
+        self.bench.start_calibration(None, None, "pendulum")
+        self.assertIn("Desarme o motor", dpg.get_value("pendulum_calibration_status"))
         self.assertTrue(self.commands_empty())
 
-    def test_calibration_uses_the_applied_read_mode_instead_of_the_edited_form(self):
-        self.confirm_settings(replace(BenchSettings(), read_mode="I2C", telemetry_enabled=0), True)
-        # O formulário pede analógico, mas a placa continua em I2C.
-        dpg.set_value("mode", "Analógico")
-        dpg.set_value("setting_telemetry_enabled", True)
-        self.bench.start_motor_spin_calibration()
-        self.assertIn("Aplique a leitura analógica", dpg.get_value("motor_calibration_status"))
-        self.assertTrue(self.commands_empty())
+        self.inject(("motor_drive", MotorDriveDiagnostic(
+            20000, 0, 0, 1024, 1024, 1024, 0, 0, 0, 0, 0, 0, 1)))
+        self.confirm_settings(replace(BenchSettings(), read_mode="I2C"), True)
         self.bench.start_calibration(None, None, "pendulum")
         self.assertIn("Aplique a leitura analógica", dpg.get_value("pendulum_calibration_status"))
-        self.assertIsNone(self.bench.calibration)
-        self.bench.start_offset_alignment()
-        self.assertIn("Aplique a leitura analógica", dpg.get_value("pendulum_calibration_status"))
-        self.assertIsNone(self.bench.calibration)
+        self.assertTrue(self.commands_empty())
 
-    def test_manual_calibration_collects_with_pending_form_edits(self):
-        dpg.set_value("setting_motor_period_us", 7.5)
-        self.assertTrue(self.bench.form_has_pending_edits())
-        self.bench.start_calibration(None, None, "pendulum")
-        self.assertIsNotNone(self.bench.calibration)
-        self.assertEqual(self.bench.calibration_stage, "collect")
-        self.assertIn("Coletando", dpg.get_value("pendulum_calibration_status"))
-
-    def test_spin_calibration_cancel_stops_the_motor_and_interruption_ends_collection(self):
+    def test_calibration_failure_reply_and_disconnect_clear_the_routine(self):
         self.bench.start_motor_spin_calibration()
+        request_id = self.session.state.pending_request.request_id
         self.next_command()
-        self.inject(("reply", SettingsReply("SPIN", 2, "OK", self.bench.active_settings)))
+        self.inject(("reply", SettingsReply("CALIBRATION", request_id, "ERROR", None)))
         self.draw()
-        self.bench.cancel_calibration()
-        self.assertEqual(self.next_command(), settings_command(3, "DISABLE"))
-        self.assertIsNone(self.bench.calibration)
-        self.assertIn("Giro cancelado", dpg.get_value("motor_calibration_status"))
-        self.inject(("reply", SettingsReply("DISABLE", 3, "OK", self.bench.active_settings)))
-        self.draw()
+        self.assertFalse(self.bench.calibration_busy)
+        self.assertIn("não iniciada", dpg.get_value("motor_calibration_status"))
 
         self.bench.start_motor_spin_calibration()
+        request_id = self.session.state.pending_request.request_id
         self.next_command()
-        self.inject(("reply", SettingsReply("SPIN", 4, "OK", self.bench.active_settings)))
+        self.inject(("reply", SettingsReply("CALIBRATION", request_id, "OK", None)))
         self.draw()
-        self.inject(("motor", MotorResult(900000, 11, 0, 0x103, 0, 0, 0, 0, 0, 0)))
+        self.inject(("calibration_status", self.calibration_status()))
         self.draw()
-        self.assertIsNone(self.bench.calibration)
-        self.assertIn("interrompido", dpg.get_value("motor_calibration_status"))
-
-    def test_spin_calibration_rejected_by_board_ends_collection(self):
-        self.bench.start_motor_spin_calibration()
-        self.next_command()
-        self.inject(("reply", SettingsReply("SPIN", 2, "ERROR", self.bench.active_settings)))
+        self.inject_sample(OSError("USB removida"))
         self.draw()
-        self.assertIsNone(self.bench.calibration)
-        self.assertFalse(self.bench.spin_calibration)
-        self.assertIn("Giro não iniciado", dpg.get_value("motor_calibration_status"))
-
-    def test_automatic_calibration_applies_then_saves_only_after_matching_confirmation(self):
-        wanted = self.collect_calibration()
-        self.assertAlmostEqual(wanted.motor_min_mv, -35, delta=1)
-        self.assertAlmostEqual(wanted.motor_max_mv, 3350, delta=1)
-        self.assertEqual(wanted.pendulum_min_mv, self.bench.active_settings.pendulum_min_mv)
-        self.assertEqual(self.next_command(), settings_command(2, "SET", wanted))
-        self.inject(("reply", SettingsReply("SET", 99, "OK", wanted)))
-        self.draw()
-        self.assertTrue(self.commands_empty())
-        self.inject(("reply", SettingsReply("SET", 2, "OK", wanted)))
-        self.draw()
-        self.assertEqual(self.next_command(), settings_command(3, "SAVE"))
-        self.assertEqual(self.bench.calibration_stage, "SAVE")
-        self.assertNotIn("Salvo na NVS", dpg.get_value("motor_calibration_status"))
-        self.inject(("reply", SettingsReply("SAVE", 3, "OK", wanted)))
-        self.draw()
-        self.assertIsNone(self.bench.calibration)
-        self.assertIn("Salvo na NVS", dpg.get_value("motor_calibration_status"))
-        self.assertEqual(self.bench.active_settings, wanted)
-
-    def test_calibration_save_failure_reports_applied_but_not_persisted(self):
-        wanted = self.collect_calibration()
-        self.next_command()
-        self.inject(("reply", SettingsReply("SET", 2, "OK", wanted)))
-        self.draw()
-        self.next_command()
-        self.inject(("reply", SettingsReply("SAVE", 3, "ERROR")))
-        self.draw()
-        self.assertIsNone(self.bench.calibration)
-        self.assertIn("falha ao salvar", dpg.get_value("motor_calibration_status"))
-        self.assertEqual(self.bench.active_settings, wanted)
-
-    def test_calibration_set_rejection_never_sends_save(self):
-        self.collect_calibration()
-        self.next_command()
-        self.inject(("reply", SettingsReply("SET", 2, "INVALID")))
-        self.draw()
-        self.assertTrue(self.commands_empty())
-        self.assertIsNone(self.bench.calibration)
-        self.assertEqual(self.bench.active_settings, BenchSettings())
-        self.assertIn("Falha ao aplicar", dpg.get_value("motor_calibration_status"))
-
-    def test_calibration_timeout_discards_late_confirmation_without_saving(self):
-        wanted = self.collect_calibration()
-        self.next_command()
-        self.session._state = replace(self.session.state, pending_request=replace(
-            self.session.state.pending_request, deadline_s=0))
-        self.draw()
-        self.assertIsNone(self.bench.calibration)
-        self.inject(("reply", SettingsReply("SET", 2, "OK", wanted)))
-        self.draw()
-        self.assertTrue(self.commands_empty())
-        self.assertEqual(self.bench.active_settings, BenchSettings())
-
-    def test_calibration_can_cancel_or_timeout_without_sending_settings(self):
-        self.bench.start_calibration(None, None, "motor")
-        self.bench.cancel_calibration()
-        self.assertTrue(self.commands_empty())
-        self.assertIsNone(self.bench.calibration)
-        self.bench.start_calibration(None, None, "pendulum")
-        self.bench.calibration_deadline_s = 0
-        self.draw()
-        self.assertTrue(self.commands_empty())
-        self.assertIsNone(self.bench.calibration)
-        self.assertIn("Tempo esgotado", dpg.get_value("pendulum_calibration_status"))
+        self.assertFalse(self.bench.calibration_busy)
+        self.assertIn("interrompida", dpg.get_value("motor_calibration_status"))
 
     def test_curve_toggles_are_independent_refit_y_and_restore_recorded_history(self):
         dpg.set_y_scroll("monitor_content", dpg.get_y_scroll_max("monitor_content"))
@@ -1315,19 +1206,10 @@ class GuiTests(unittest.TestCase):
         self.draw()
         self.assertAlmostEqual(dpg.get_value("motor_i2c_curve")[0][-1], 0.0398)
 
-    def test_pause_freezes_curve_but_keeps_consuming_then_resumes(self):
-        before = dpg.get_value("pendulum_curve")
-        self.bench.toggle_pause()
-        self.receive(replace(self.first, sequence=2, time_us=30000, pendulum_time_us=29000, pendulum_angle_rad=1.5))
-        self.assertEqual(dpg.get_value("pendulum_curve"), before)
-        self.assertEqual(len(self.bench.history), 2)
-        self.assertTrue(not self.session._samples)
-        self.bench.toggle_pause()
-        self.draw()
-        self.assertEqual(dpg.get_value("pendulum_curve")[1], [1.0, 1.5])
-
-    def test_both_encoders_show_three_curves_and_pause_all(self):
+    def test_pause_freezes_all_encoder_curves_and_keeps_consuming_samples(self):
         self.bench.history.clear()
+        self.set_curve_visibility("pendulum", "raw_curve", True)
+        self.set_curve_visibility("motor", "raw_curve", True)
         point = replace(
             self.first,
             sequence=2,
@@ -1394,15 +1276,11 @@ class GuiTests(unittest.TestCase):
                         pendulum_i2c_time_us=39700, pendulum_i2c_angle_rad=1.45,
                         motor_i2c_time_us=39800, motor_i2c_angle_rad=2.55)
         self.receive(final)
+        self.assertEqual(list(self.bench.history), [point, later, final])
+        self.assertFalse(self.session._samples)
         for tag, data in before.items():
-            current = dpg.get_value(tag)
-            self.assertEqual(current[0], data[0])
-            self.assertEqual(len(current[1]), len(data[1]))
-            for actual, expected in zip(current[1], data[1]):
-                if math.isnan(expected):
-                    self.assertTrue(math.isnan(actual))
-                else:
-                    self.assertEqual(actual, expected)
+            with self.subTest(curve=tag):
+                self.assert_curve_equal(dpg.get_value(tag), data)
         self.bench.toggle_pause()
         self.draw()
         self.assertEqual(dpg.get_value("pendulum_curve")[1][-1], 1.6)
@@ -1438,12 +1316,14 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(dpg.get_value("pendulum_state"), "Leitura válida")
         self.assertIn("aviso: ímã fraco", dpg.get_value("pendulum_i2c_state"))
         color = dpg.get_item_configuration("pendulum_i2c_state")["color"][:3]
-        self.assertEqual([round(channel * 255) for channel in color], [245, 180, 105])
+        self.assertEqual([round(channel * 255) for channel in color],
+                         list(bench_theme.WARNING))
         self.receive(replace(point, time_us=40000, read_mode="I2C", pendulum_angle_rad=1.15))
         self.assertIn("Leitura com aviso", dpg.get_value("pendulum_state"))
 
     def test_both_auto_y_axes_follow_data_and_freeze_on_pause(self):
         self.bench.history.clear()
+        self.set_curve_visibility("motor", "raw_curve", True)
         self.draw()
         self.assertTrue(dpg.get_value("pendulum_auto_y"))
         self.assertTrue(dpg.get_value("motor_auto_y"))
@@ -1532,10 +1412,110 @@ class GuiTests(unittest.TestCase):
                              pendulum_angle_rad=3.0, pendulum_raw_angle_rad=3.0))
         self.assertAlmostEqual(dpg.get_axis_limits("pendulum_y")[1], 3.0, places=5)
 
+    def test_follow_window_and_double_click_restore_suspended_auto_y_only(self):
+        self.bench.history.clear()
+        self.assertFalse(dpg.is_item_shown("pendulum_raw_curve"))
+        self.assertFalse(dpg.is_item_shown("motor_raw_curve"))
+        for name in ("pendulum", "motor"):
+            self.assertTrue(dpg.get_item_configuration(f"{name}_y")["range_fit"])
+        # Cliques simples não têm handler mouse_down ligado a manual_view.
+        handler_types = [dpg.get_item_type(item)
+                         for item in dpg.get_item_children("bench_handlers", 1) or ()]
+        self.assertNotIn("mvAppItemType::mvMouseDownHandler", handler_types)
+        point = replace(self.first, time_us=10_000_000, pendulum_time_us=9_999_500,
+                        pendulum_angle_rad=0.0, pendulum_raw_angle_rad=0.0,
+                        pendulum_i2c_time_us=9_990_000, pendulum_i2c_angle_rad=0.0,
+                        pendulum_i2c_valid=True, pendulum_i2c_error=0)
+        self.receive(point)
+        # Interação manual no gráfico desliga auto_y sem prender limites em axes_to_release.
+        with patch("pendulum_bench.gui.dpg.is_item_hovered",
+                   side_effect=lambda tag: tag == "pendulum_plot"):
+            self.bench.manual_view()
+        self.assertNotIn("pendulum_y", self.bench.axes_to_release)
+        self.draw()
+        self.assertFalse(dpg.get_value("pendulum_auto_y"))
+        self.assertFalse(dpg.get_value("follow"))
+        self.receive(replace(point, sequence=3, time_us=10_100_000,
+                             pendulum_time_us=10_099_500, pendulum_angle_rad=-0.05,
+                             pendulum_raw_angle_rad=-0.05, pendulum_i2c_time_us=10_090_000,
+                             pendulum_i2c_angle_rad=-0.05))
+        # Voltar a seguir o tempo religa o Y automático suspenso pela interação.
+        dpg.set_value("follow", True)
+        self.bench.change_follow()
+        self.draw()
+        self.assertTrue(dpg.get_value("pendulum_auto_y"))
+        self.assertTrue(dpg.get_item_configuration("pendulum_y")["auto_fit"])
+        self.assertAlmostEqual(dpg.get_axis_limits("pendulum_y")[0], -0.05, places=5)
+        # Alterar a janela também restaura o Y automático suspenso.
+        with patch("pendulum_bench.gui.dpg.is_item_hovered",
+                   side_effect=lambda tag: tag == "pendulum_plot"):
+            self.bench.manual_view()
+        self.draw()
+        self.assertFalse(dpg.get_value("pendulum_auto_y"))
+        dpg.set_value("window_s", 3.0)
+        self.bench.change_window()
+        self.draw()
+        self.assertTrue(dpg.get_value("pendulum_auto_y"))
+        self.assertTrue(dpg.get_item_configuration("pendulum_y")["auto_fit"])
+        # Duplo clique sobre o gráfico também religa o Y automático.
+        with patch("pendulum_bench.gui.dpg.is_item_hovered",
+                   side_effect=lambda tag: tag == "pendulum_plot"):
+            self.bench.manual_view()
+            self.draw()
+            self.assertFalse(dpg.get_value("pendulum_auto_y"))
+            self.bench.refit_hovered_plot()
+        self.draw()
+        self.assertTrue(dpg.get_value("pendulum_auto_y"))
+        self.assertTrue(dpg.get_item_configuration("pendulum_y")["auto_fit"])
+        # Faixa manual explícita em Escala e zoom é preservada ao mudar janela ou Seguir tempo.
+        dpg.set_value("y_min", -0.2)
+        dpg.set_value("y_max", 0.2)
+        self.bench.apply_y_range()
+        self.draw()
+        dpg.set_value("window_s", 5.0)
+        self.bench.change_window()
+        self.draw()
+        self.assertFalse(dpg.get_value("pendulum_auto_y"))
+        self.assertAlmostEqual(dpg.get_axis_limits("pendulum_y")[0], -0.2, places=5)
+        self.assertAlmostEqual(dpg.get_axis_limits("pendulum_y")[1], 0.2, places=5)
+
+    def test_toggle_curve_with_numeric_sender_refits_manual_y_and_range_fit_ignores_offscreen_i2c(self):
+        self.bench.history.clear()
+        dpg.set_value("window_s", 3.0)
+        self.bench.change_window()
+        # Referência I2C em cache com carimbo anterior ao início da janela [7, 10]
+        # não deve puxar o eixo Y automático para fora da faixa visível.
+        first = replace(self.first, time_us=7_010_000, pendulum_time_us=7_009_500,
+                        pendulum_angle_rad=-0.04, pendulum_raw_angle_rad=-0.04,
+                        pendulum_i2c_time_us=6_950_000, pendulum_i2c_angle_rad=1.5,
+                        pendulum_i2c_valid=True, pendulum_i2c_error=0)
+        second = replace(first, sequence=3, time_us=10_000_000,
+                         pendulum_time_us=9_999_500, pendulum_angle_rad=-0.03,
+                         pendulum_raw_angle_rad=-0.08, pendulum_i2c_time_us=9_990_000,
+                         pendulum_i2c_angle_rad=-0.035)
+        self.receive(first)
+        self.receive(second)
+        lower, upper = dpg.get_axis_limits("pendulum_y")
+        self.assertLess(upper, 0.0)
+        self.assertAlmostEqual(lower, -0.04, places=5)
+        # Com Y manual, marcar Antes usando o ID numérico de sender ainda reajusta Y.
+        dpg.set_value("y_min", -0.02)
+        dpg.set_value("y_max", 0.01)
+        self.bench.apply_y_range()
+        self.draw()
+        sender_id = dpg.get_alias_id("pendulum_show_raw_curve")
+        dpg.set_value("pendulum_show_raw_curve", True)
+        self.bench.toggle_curve(sender_id, True, "pendulum_raw_curve")
+        self.draw()
+        lower, upper = dpg.get_axis_limits("pendulum_y")
+        self.assertLess(lower, -0.08)
+        self.assertGreater(upper, -0.03)
+
     def test_curves_keep_only_visible_points_when_history_is_long(self):
         old = replace(self.first, time_us=1000000, motor_time_us=1000000, pendulum_time_us=1000000)
         latest = replace(self.first, time_us=20000000, motor_time_us=20000000, pendulum_time_us=20000000)
         self.bench.history.extend((old, latest))
+        self.set_curve_visibility("motor", "raw_curve", True)
         self.receive(replace(latest, sequence=3))
         self.assertEqual(dpg.get_value("motor_curve")[0], [20.0])
         self.assertEqual(dpg.get_value("motor_raw_curve")[0], [20.0])
@@ -1638,17 +1618,15 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(dpg.get_value("setting_filter_order"), 1)
 
     def test_legacy_iir_order_from_the_board_is_shown_without_clamping(self):
-        # Uma placa com ordem antiga (acima de 3) continua sendo mostrada como
-        # está: o formulário não pode mentir sobre o que a placa executa.
+        # Uma placa com ordem acima de 3 continua sendo mostrada como está:
+        # o formulário não pode mentir sobre o que a placa executa. Reenviar
+        # essa ordem, porém, é recusado pela validação atual.
         legacy = replace(BenchSettings(), filter_order=10)
         self.bench.write_settings_form(legacy)
         self.assertEqual(dpg.get_value("setting_filter_order"), 10)
         self.bench.apply_settings()
-        wanted = replace(BenchSettings(), filter_order=10)
-        self.assertEqual(self.next_command(), settings_command(2, "SET", wanted))
-        self.inject(("reply", SettingsReply("SET", 2, "OK", wanted)))
-        self.draw()
-        self.assertIn("IIR ordem 10", dpg.get_value("active_mode"))
+        self.assertTrue(self.commands_empty())
+        self.assertIn("Ajustes inválidos", dpg.get_value("command_status"))
 
     def test_form_converts_readable_units_without_changing_protocol_precision(self):
         wanted = replace(
@@ -1868,7 +1846,7 @@ class GuiTests(unittest.TestCase):
         self.inject(("reply", SettingsReply("SAVE", 3, "OK", wanted)))
         self.draw()
         self.assertEqual(self.bench.active_settings, wanted)
-        self.assertIn("salvos", dpg.get_value("command_status"))
+        self.assertIn("gravados", dpg.get_value("command_status"))
 
     def test_saving_measured_kv_applies_the_form_and_reload_keeps_it(self):
         self.inject(("control", ControlStatus(10000, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)))
@@ -1888,7 +1866,7 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(self.next_command(), settings_command(3, "SAVE"))
         self.inject(("reply", SettingsReply("SAVE", 3, "OK", saved)))
         self.draw()
-        self.assertIn("salvos", dpg.get_value("command_status"))
+        self.assertIn("gravados", dpg.get_value("command_status"))
         self.inject(("motor", MotorResult(20000, 10, 100, 0, 7, 11278, 1739, 1162, 138230, 103630)))
         self.draw()
         self.assertIn("já estão", dpg.get_value("motor_parameters_hint"))
@@ -1955,11 +1933,6 @@ class GuiTests(unittest.TestCase):
         callback(button, None, dpg.get_item_user_data(button))
         self.assertEqual(self.session._port, "COM4")
 
-    def test_restart_clears_history(self):
-        self.receive(replace(self.first, sequence=2, time_us=30000, pendulum_time_us=29000))
-        self.receive(replace(self.first, sequence=0, time_us=1000, pendulum_time_us=500, motor_time_us=500))
-        self.assertEqual(len(self.bench.history), 1)
-
     def test_confirmation_while_paused_keeps_display_frozen_until_resume(self):
         before = dpg.get_value("pendulum_curve")
         self.bench.toggle_pause()
@@ -1996,82 +1969,65 @@ class GuiTests(unittest.TestCase):
             self.assertEqual({tag: dpg.get_item_rect_min(tag)[1] for tag in watched},
                              positions, lines)
 
-    def test_responsive_breakpoints_and_no_horizontal_overflow(self):
-        cases = (
-            (1920, 1080, True, True),
-            (1366, 768, True, False),
-            (1280, 800, True, False),
-            (900, 650, False, False),
+    def test_live_layout_fits_and_prioritizes_the_pendulum_plot(self):
+        sizes = (
+            (1920, 1080, 640),
+            (1366, 768, 750),
+            (1366, 700, 750),
+            (1280, 800, 650),
+            (900, 650, 500),
         )
+        dpg.set_value("bench_tabs", "monitor_tab")
         try:
-            for width, height, main_horizontal, pair_horizontal in cases:
+            for width, height, min_plot_width in sizes:
                 with self.subTest(size=(width, height)):
                     dpg.set_viewport_width(width)
                     dpg.set_viewport_height(height)
-                    dpg.set_value("bench_tabs", "monitor_tab")
                     for _ in range(4):
                         self.draw()
-                    self.assertEqual(
-                        dpg.get_item_configuration("monitor_main")["horizontal"],
-                        main_horizontal,
-                    )
-                    self.assertEqual(
-                        dpg.get_item_configuration("monitor_plot_pair")["horizontal"],
-                        pair_horizontal,
-                    )
-                    self.assertEqual(dpg.get_x_scroll_max("monitor_content"), 0)
-                    stop_pos = dpg.get_item_rect_min("stop_motor")
-                    stop_size = dpg.get_item_rect_size("stop_motor")
-                    self.assertTrue(dpg.is_item_visible("stop_motor"))
-                    self.assertLessEqual(stop_pos[0] + stop_size[0], width + 1)
-                    self.assertLessEqual(stop_pos[1] + stop_size[1], height + 1)
-                    dpg.set_y_scroll("monitor_content",
-                                     dpg.get_y_scroll_max("monitor_content"))
-                    for _ in range(3):
-                        self.draw()
-                    for item in dpg.get_all_items():
-                        if dpg.get_item_type(item) != "mvAppItemType::mvText":
-                            continue
-                        if not dpg.is_item_visible(item):
-                            continue
-                        state = dpg.get_item_state(item)
-                        position, size = state.get("rect_min"), state.get("rect_size")
-                        if not position or not size or size[0] <= 1:
-                            continue
-                        self.assertLessEqual(position[0] + size[0], width + 1, item)
-                    for name in ("pendulum", "motor"):
-                        rect = dpg.get_item_rect_size(f"{name}_plot")
-                        self.assertGreater(rect[0], 0, name)
-                        self.assertGreater(rect[1], 0, name)
-                    self.assertEqual(dpg.get_x_scroll_max("monitor_content"), 0)
-        finally:
-            dpg.set_viewport_width(1180)
-            dpg.set_viewport_height(880)
-            dpg.set_value("bench_tabs", "monitor_tab")
-            self.draw()
 
-    def test_bancada_fits_1920x1080_without_scrolling(self):
-        try:
-            dpg.set_viewport_width(1920)
-            dpg.set_viewport_height(1080)
-            dpg.set_value("bench_tabs", "monitor_tab")
-            for _ in range(4):
-                self.draw()
-            self.assertEqual(dpg.get_y_scroll_max("monitor_content"), 0)
-            content_bottom = dpg.get_viewport_client_height()
-            for tag in ("pendulum_reading", "twin_notice", "pause", "pendulum_plot",
-                        "motor_plot", "plot_options", "sensor_summary"):
-                self.assertTrue(dpg.is_item_visible(tag), tag)
-            for tag in ("pendulum_plot", "motor_plot", "plot_options"):
-                bottom = dpg.get_item_rect_min(tag)[1] + dpg.get_item_rect_size(tag)[1]
-                self.assertLessEqual(bottom, content_bottom + 1, tag)
-            # O rótulo do último tick do eixo X precisa de margem à direita.
-            column = dpg.get_item_state("monitor_plot_column")
-            plot = dpg.get_item_state("motor_plot")
-            column_right = column["pos"][0] + column["rect_size"][0]
-            plot_right = plot["rect_min"][0] + plot["rect_size"][0]
-            self.assertGreaterEqual(column_right - plot_right, 12)
+                    self.assertTrue(dpg.get_item_configuration("monitor_main")["horizontal"])
+                    self.assertEqual(dpg.get_item_configuration("monitor_plot_pair")["horizontal"],
+                                     width >= 1500)
+                    for tag in ("monitor_content", "monitor_twin_column", "monitor_plot_column",
+                                "twin_status_box"):
+                        self.assertEqual(dpg.get_x_scroll_max(tag), 0, tag)
+                        self.assertEqual(dpg.get_y_scroll_max(tag), 0, tag)
+                    for tag in ("stop_motor", "pendulum_reading", "motor_reading", "twin_notice",
+                                "pause", "pendulum_plot", "motor_plot", "plot_options",
+                                "sensor_summary"):
+                        self.assertTrue(dpg.is_item_visible(tag), tag)
+                        left, top = dpg.get_item_rect_min(tag)
+                        item_width, item_height = dpg.get_item_rect_size(tag)
+                        self.assertLessEqual(left + item_width, width + 1, tag)
+                        self.assertLessEqual(top + item_height, height + 1, tag)
+
+                    content = dpg.get_item_state("monitor_content")
+                    column = dpg.get_item_state("monitor_plot_column")
+                    twin = dpg.get_item_state("monitor_twin_column")
+                    twin_right = twin["pos"][0] + twin["rect_size"][0]
+                    column_right = column["pos"][0] + column["rect_size"][0]
+                    content_right = content["pos"][0] + content["rect_size"][0]
+                    self.assertEqual(column["pos"][0], twin_right + 8)
+                    self.assertLessEqual(content_right - column_right, 2)
+                    pendulum_width, pendulum_height = dpg.get_item_rect_size("pendulum_plot")
+                    motor_width, motor_height = dpg.get_item_rect_size("motor_plot")
+                    self.assertGreaterEqual(min(pendulum_width, motor_width), min_plot_width)
+                    self.assertGreater(pendulum_width * pendulum_height, motor_width * motor_height)
+                    motor_right = dpg.get_item_rect_min("motor_plot")[0] + motor_width
+                    self.assertGreaterEqual(column_right - motor_right, 12)
+
+                    if (width, height) == (1366, 768):
+                        dpg.set_value("plot_options", True)
+                        for _ in range(4):
+                            self.draw()
+                        self.assertEqual(dpg.get_x_scroll_max("monitor_plot_column"), 0)
+                        self.assertEqual(dpg.get_y_scroll_max("monitor_plot_column"), 0)
+                        for tag in ("y_min", "y_max", "pendulum_auto_y", "motor_auto_y"):
+                            self.assertTrue(dpg.is_item_visible(tag), tag)
+                        dpg.set_value("plot_options", False)
         finally:
+            dpg.set_value("plot_options", False)
             dpg.set_viewport_width(1180)
             dpg.set_viewport_height(880)
             self.draw()
@@ -2087,24 +2043,6 @@ class GuiTests(unittest.TestCase):
         self.draw()
         self.assertEqual(dpg.get_x_scroll_max("monitor_twin_column"), 0)
         self.assertEqual(dpg.get_x_scroll_max("monitor_content"), 0)
-
-    def test_plot_options_open_does_not_scroll_the_plot_column(self):
-        try:
-            dpg.set_viewport_width(1366)
-            dpg.set_viewport_height(768)
-            dpg.set_value("bench_tabs", "monitor_tab")
-            dpg.set_value("plot_options", True)
-            for _ in range(4):
-                self.draw()
-            self.assertEqual(dpg.get_x_scroll_max("monitor_plot_column"), 0)
-            self.assertEqual(dpg.get_y_scroll_max("monitor_plot_column"), 0)
-            for tag in ("y_min", "y_max", "pendulum_auto_y", "motor_auto_y"):
-                self.assertTrue(dpg.is_item_visible(tag), tag)
-        finally:
-            dpg.set_value("plot_options", False)
-            dpg.set_viewport_width(1180)
-            dpg.set_viewport_height(880)
-            self.draw()
 
     def test_motor_dial_panel_fits_without_internal_scroll(self):
         try:
@@ -2125,80 +2063,18 @@ class GuiTests(unittest.TestCase):
             dpg.set_viewport_height(880)
             self.draw()
 
-    def test_bancada_fits_1366x768_and_1280x800_without_scrolling(self):
-        """A tela menor do operador também mostra tudo sem rolar a aba."""
-        try:
-            for width, height in ((1366, 768), (1366, 700), (1280, 800)):
-                with self.subTest(size=(width, height)):
-                    dpg.set_viewport_width(width)
-                    dpg.set_viewport_height(height)
-                    dpg.set_value("bench_tabs", "monitor_tab")
-                    for _ in range(4):
-                        self.draw()
-                    self.assertEqual(dpg.get_y_scroll_max("monitor_content"), 0)
-                    self.assertEqual(dpg.get_y_scroll_max("monitor_twin_column"), 0)
-                    self.assertEqual(dpg.get_y_scroll_max("monitor_plot_column"), 0)
-                    self.assertEqual(dpg.get_x_scroll_max("monitor_content"), 0)
-                    for tag in ("pendulum_reading", "motor_reading", "twin_notice",
-                                "pause", "pendulum_plot", "motor_plot", "plot_options"):
-                        self.assertTrue(dpg.is_item_visible(tag), tag)
-        finally:
-            dpg.set_viewport_width(1180)
-            dpg.set_viewport_height(880)
-            self.draw()
-
-    def test_plot_column_uses_the_free_band_next_to_the_twin(self):
-        """Os gráficos vão do fim do gêmeo até a borda útil, sem faixa vazia."""
-        try:
-            for width, height, min_plot in ((1366, 700, 750), (1280, 800, 650),
-                                            (1920, 1080, 640)):
-                with self.subTest(size=(width, height)):
-                    dpg.set_viewport_width(width)
-                    dpg.set_viewport_height(height)
-                    dpg.set_value("bench_tabs", "monitor_tab")
-                    for _ in range(4):
-                        self.draw()
-                    content = dpg.get_item_state("monitor_content")
-                    column = dpg.get_item_state("monitor_plot_column")
-                    twin = dpg.get_item_state("monitor_twin_column")
-                    content_right = content["pos"][0] + content["rect_size"][0]
-                    column_right = column["pos"][0] + column["rect_size"][0]
-                    twin_right = twin["pos"][0] + twin["rect_size"][0]
-                    # A coluna dos gráficos começa logo depois do gêmeo e termina
-                    # na borda útil da aba: nenhuma faixa vazia na lateral.
-                    self.assertEqual(column["pos"][0], twin_right + 8)
-                    self.assertLessEqual(content_right - column_right, 2)
-                    # O gráfico deixa só a folga do rótulo do último tick do X.
-                    plot = dpg.get_item_state("motor_plot")
-                    plot_right = plot["rect_min"][0] + plot["rect_size"][0]
-                    self.assertGreaterEqual(column_right - plot_right, 12)
-                    for name in ("pendulum", "motor"):
-                        self.assertGreaterEqual(dpg.get_item_rect_size(f"{name}_plot")[0],
-                                                min_plot, name)
-                    # O status do gêmeo cabe na coluna, sem cortar nem rolar.
-                    self.assertEqual(dpg.get_x_scroll_max("twin_status_box"), 0)
-                    self.assertEqual(dpg.get_y_scroll_max("monitor_twin_column"), 0)
-                    self.assertEqual(dpg.get_x_scroll_max("monitor_twin_column"), 0)
-        finally:
-            dpg.set_viewport_width(1180)
-            dpg.set_viewport_height(880)
-            self.draw()
-
-    def test_twin_offline_controls_fit_without_horizontal_scroll(self):
-        """Reprodução e simulação cabem na coluna do gêmeo, sem rolagem lateral."""
+    def test_twin_replay_controls_fit_without_horizontal_scroll(self):
+        """Reprodução cabe na coluna do gêmeo, sem rolagem lateral."""
         try:
             dpg.set_viewport_width(1366)
             dpg.set_viewport_height(700)
             dpg.set_value("bench_tabs", "monitor_tab")
-            for mode in (MODE_REPLAY, MODE_SIMULATION):
-                with self.subTest(mode=mode):
-                    dpg.set_value("twin_mode", mode)
-                    self.bench.twin_panel.change_mode()
-                    for _ in range(3):
-                        self.draw()
-                    self.assertEqual(dpg.get_x_scroll_max("monitor_twin_column"), 0,
-                                     mode)
-                    self.assertEqual(dpg.get_x_scroll_max("twin_status_box"), 0, mode)
+            dpg.set_value("twin_mode", MODE_REPLAY)
+            self.bench.twin_panel.change_mode()
+            for _ in range(3):
+                self.draw()
+            self.assertEqual(dpg.get_x_scroll_max("monitor_twin_column"), 0)
+            self.assertEqual(dpg.get_x_scroll_max("twin_status_box"), 0)
         finally:
             dpg.set_value("twin_mode", MODE_LIVE)
             self.bench.twin_panel.change_mode()
@@ -2281,13 +2157,10 @@ class GuiTests(unittest.TestCase):
         self.draw()
         self.assertTrue(self.bench.motor_powered)
         self.assertFalse(dpg.get_item_configuration("pendulum_calibrate")["enabled"])
-        self.assertFalse(dpg.get_item_configuration("pendulum_align_i2c")["enabled"])
         self.bench.start_calibration(None, None, "pendulum")
-        self.assertIsNone(self.bench.calibration)
+        self.assertFalse(self.bench.calibration_busy)
         self.assertIn("Desarme o motor", dpg.get_value("pendulum_calibration_status"))
-        self.bench.start_offset_alignment()
-        self.assertIsNone(self.bench.calibration)
-        self.assertIn("Desarme o motor", dpg.get_value("pendulum_calibration_status"))
+        self.assertTrue(self.commands_empty())
 
     def test_board_reset_clears_lqr_calibration_display(self):
         self.inject(("calibration", LqrCalibrationUpdate(True, "validate", 0.42, "Validando ganhos...")))
@@ -2345,6 +2218,7 @@ class GuiTests(unittest.TestCase):
                         pendulum_i2c_time_us=29500, pendulum_i2c_angle_rad=1.1,
                         pendulum_i2c_valid=True, pendulum_i2c_error=0,
                         pendulum_i2c_magnet_status=0x20)
+        self.set_curve_visibility("pendulum", "raw_curve", True)
         self.receive(point)
         for tag in ("pendulum_curve", "pendulum_raw_curve", "pendulum_i2c_curve"):
             self.assertTrue(dpg.get_value(tag)[0], tag)
@@ -2558,6 +2432,105 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(reply["request_id"], 3)
         self.assertEqual(self.next_command(), settings_command(3, "DISABLE"))
 
+    def test_arm_and_enable_share_the_decision_between_button_and_bridge(self):
+        self.start_agent()
+        # Haste no batente: motor alinhado e pronto, mas fora do limite angular.
+        self.inject(("control", ControlStatus(10000, 0, 0, 1, 1, 0, 0, 1570796, 0, 0, 0, 0, 0, 0, 0)))
+        self.draw()
+        arm_reason = self.bench.control_block_reason("ARM")
+        enable_reason = self.bench.control_block_reason("ENABLE")
+        self.assertIsNone(arm_reason)
+        # Os mesmos guards de alinhamento alimentam as dicas da GUI.
+        self.assertEqual(self.bench.arm_block_reason(), arm_reason)
+        self.assertEqual(self.bench.lqr_block_reason(), enable_reason)
+        self.assertIn("Leve a haste perto da vertical", enable_reason)
+        self.assertIn("batente", enable_reason)
+        self.assertTrue(dpg.get_item_configuration("arm_control")["enabled"])
+        self.assertFalse(dpg.get_item_configuration("enable_control")["enabled"])
+        self.assertFalse(dpg.get_item_configuration("quick_enable")["enabled"])
+        reply = self.agent_call("arm")
+        self.assertEqual(reply["request_id"], 2)
+        self.assertEqual(self.next_command(), settings_command(2, "ARM"))
+        self.inject(("reply", SettingsReply("ARM", 2, "OK", self.bench.active_settings)))
+        self.draw()
+        # A ponte devolve o mesmo motivo da decisão compartilhada.
+        self.assertEqual(self.agent_error("enable"), enable_reason)
+        self.assertTrue(self.commands_empty())
+
+    def test_button_and_bridge_refuse_the_same_incomplete_states(self):
+        self.start_agent()
+        cases = (
+            ("alignment", ControlStatus(10000, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+             "Identificar polos"),
+            ("fault", ControlStatus(10000, 0, 0, 1, 1, 0, 0x103, 0, 0, 0, 0, 0, 0, 0, 0),
+             "limpar a falha"),
+        )
+        for label, status, fragment in cases:
+            with self.subTest(label=label):
+                self.inject(("control", status))
+                self.draw()
+                arm_reason = self.bench.control_block_reason("ARM")
+                enable_reason = self.bench.control_block_reason("ENABLE")
+                self.assertIn(fragment, arm_reason)
+                self.assertEqual(enable_reason, arm_reason)
+                self.assertFalse(dpg.get_item_configuration("arm_control")["enabled"])
+                self.assertFalse(dpg.get_item_configuration("enable_control")["enabled"])
+                self.assertEqual(self.agent_error("arm"), arm_reason)
+                self.assertEqual(self.agent_error("enable"), enable_reason)
+                self.assertTrue(self.commands_empty())
+
+    def test_confirmed_reply_shows_the_board_state_and_late_ack_is_ignored(self):
+        self.start_agent()
+        self.assertTrue(self.bench.send_request("CALIBRATE"))
+        self.assertEqual(self.session.state.pending_request.action, "CALIBRATE")
+        reply = self.agent_call("stop")
+        self.assertEqual(reply["request_id"], 3)
+        self.assertEqual(self.next_command(), settings_command(3, "DISABLE"))
+        self.assertEqual(self.session.state.pending_request.action, "DISABLE")
+        # O ACK atrasado do pedido substituído não confirma a parada.
+        self.inject(("reply", SettingsReply("CALIBRATE", 2, "OK", None)))
+        self.draw()
+        self.assertEqual(self.session.state.pending_request.action, "DISABLE")
+        self.assertNotIn("Calibração confirmada", dpg.get_value("command_status"))
+        # A resposta correspondente mostra o estado confirmado pela placa.
+        self.inject(("control", ControlStatus(10000, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)))
+        self.inject(("reply", SettingsReply("DISABLE", 3, "OK", self.bench.active_settings)))
+        self.draw()
+        message = dpg.get_value("command_status")
+        self.assertIn("Motor parado", message)
+        self.assertIn("A placa confirma o motor desabilitado", message)
+
+    def test_local_stop_pose_routines_block_commands_and_stop_cancels_them(self):
+        self.inject(("control", ControlStatus(10000, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)))
+        self.inject(("motor_drive", MotorDriveDiagnostic(
+            10000, 0, 0, 1024, 1024, 1024, 0, 0, 0, 0, 0, 0, 1)))
+        sample = replace(self.first, sequence=2, time_us=20000, pendulum_time_us=19500,
+                         pendulum_i2c_time_us=20000, pendulum_i2c_angle_rad=0.5,
+                         pendulum_i2c_valid=True, pendulum_i2c_error=0)
+        self.receive(sample)
+        self.bench.start_center_calibration()
+        self.assertIsNotNone(self.bench.center_capture_start_us)
+        refused = self.bench.request_control("ARM")
+        self.assertFalse(refused.sent)
+        self.assertIn("Medição dos batentes", refused.reason)
+        self.assertTrue(self.commands_empty())
+        stopped = self.bench.request_control("DISABLE")
+        self.assertTrue(stopped.sent)
+        self.assertIsNone(self.bench.center_capture_start_us)
+        self.assertEqual(self.next_command(), settings_command(2, "DISABLE"))
+        # A calibração do centro pela vertical segue o mesmo fluxo.
+        self.bench.vertical_center_calibration = {
+            "started": time.monotonic(), "settings": self.bench.active_settings,
+            "still_since": None, "text_s": 0.0,
+        }
+        refused = self.bench.request_control("ENABLE")
+        self.assertFalse(refused.sent)
+        self.assertIn("Calibração do centro", refused.reason)
+        stopped = self.bench.request_control("DISABLE")
+        self.assertTrue(stopped.sent)
+        self.assertIsNone(self.bench.vertical_center_calibration)
+        self.assertEqual(self.next_command(), settings_command(3, "DISABLE"))
+
     def test_agent_save_without_settings_persists_active_and_with_settings_applies_first(self):
         self.start_agent()
         reply = self.agent_call("save")
@@ -2671,6 +2644,26 @@ class GuiTests(unittest.TestCase):
         self.draw()
         self.assertIsNone(dpg.get_item_theme("start_vertical_center"))
         self.assertEqual(dpg.get_value("vertical_center_progress"), 0.0)
+
+    def test_stop_wins_during_the_lqr_calibration_start_window(self):
+        calibrated = replace(BenchSettings(), motor_pole_pairs=7, motor_resistance_mohm=11278,
+                             torque_constant_unm_a=103630)
+        self.inject(("reply", SettingsReply("STATUS", None, "OK", calibrated)))
+        self.inject(("control", ControlStatus(10000, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)))
+        self.inject(("motor_drive", MotorDriveDiagnostic(
+            10000, 0, 0, 1024, 1024, 1024, 0, 0, 0, 0, 0, 0, 1)))
+        self.bench.last_motor_drive_s = time.monotonic()
+        self.draw()
+        self.assertTrue(self.bench.start_lqr_calibration())
+        self.assertTrue(self.bench.lqr_calibrating)
+        self.assertIsNone(self.session.state.lqr_calibration)
+        refused = self.bench.request_control("ENABLE")
+        self.assertFalse(refused.sent)
+        self.assertIn("Calibração automática do LQR", refused.reason)
+        stopped = self.bench.request_control("DISABLE")
+        self.assertTrue(stopped.sent)
+        self.assertEqual(self.next_command(), settings_command(stopped.request_id, "DISABLE"))
+        self.assertIn("Parada solicitada", dpg.get_value("lqr_calibration_status"))
 
     def test_agent_bridge_lifecycle_is_idempotent(self):
         self.start_agent()

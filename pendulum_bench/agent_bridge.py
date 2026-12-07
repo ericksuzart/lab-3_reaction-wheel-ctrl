@@ -59,8 +59,8 @@ class AgentError(Exception):
 def validate_bind_host(host):
     """Aceita apenas loopback IPv4 (127.0.0.1/8) ou 'localhost'.
 
-    A API do agente não pode ser alcançada pela rede local nem pela web. Um modo
-    LAN exigiria opt-in explícito com token e não é oferecido hoje.
+    A API do agente não aceita conexões da rede local nem da web; acesso fora
+    de loopback não é suportado.
     """
     if not isinstance(host, str) or not host.strip():
         raise ValueError("host da ponte deve ser um texto não vazio")
@@ -249,9 +249,10 @@ class AgentBridge:
                             break
                         request, error_payload = self._parse_request(raw_line)
                         if request is None:
-                            if error_payload is not None:
-                                if not self._send_line(connection, _encode(error_payload)):
-                                    break
+                            if error_payload is not None and not self._send_line(
+                                connection, _encode(error_payload)
+                            ):
+                                break
                             continue
                         self._requests.put(request)
                         line = self._await_response(request)

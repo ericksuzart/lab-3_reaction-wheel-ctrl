@@ -10,17 +10,20 @@ import tempfile
 import unittest
 
 from pendulum_bench.control import BurstSample
+from pendulum_bench.protocol import MSG_BURST, frame_message
 from pendulum_bench.settings import BenchSettings
 from pendulum_bench.telemetry import TelemetrySample
+from pendulum_bench.telemetry_bp import BurstTelemetry
 from scripts.bench_control_session import (
-    BAND_KEYS, STEPS, _i2c_cadence, _parse_steps, _select_configs,
-    _validate_session_args, analyze_burst, burst_band_deltas, build_report_markdown,
-    main, run_session,
+    BAND_KEYS, STEPS, _i2c_cadence, _parse_raw_burst, _parse_steps,
+    _raw_burst_capture, _select_configs, _validate_session_args, analyze_burst,
+    burst_band_deltas, build_report_markdown, main, run_session,
 )
 from scripts.benchmark_control import PRESETS, SyntheticBoard
 
 
-def burst_frames(tones, duration_s=2.0, rate_hz=2000.0):
+def burst_frames(tones, duration_s=2.0, rate_hz=2000.0, *, sequence_start=1,
+                 time_start_us=0):
     """Rajada sintética com tons conhecidos na corrente de quadratura."""
     count = int(round(duration_s * rate_hz))
     frames = []
@@ -29,8 +32,8 @@ def burst_frames(tones, duration_s=2.0, rate_hz=2000.0):
         value = sum(amplitude * math.sin(math.tau * frequency * time_s)
                     for frequency, amplitude in tones)
         frames.append(BurstSample(
-            sequence=index + 1,
-            time_us=int(round(index * 1e6 / rate_hz)) & 0xFFFFFFFF,
+            sequence=sequence_start + index,
+            time_us=(time_start_us + int(round(index * 1e6 / rate_hz))) & 0xFFFFFFFF,
             current_q_ma=round(value),
             speed_mrad_s=0,
             torque_unm=0,
@@ -72,8 +75,14 @@ class SpectrumTests(unittest.TestCase):
         analysis = analyze_burst(frames)
         self.assertEqual(analysis["count"], 4000)
         self.assertAlmostEqual(analysis["rate_hz"], 2000.0, delta=1.0)
+        self.assertAlmostEqual(analysis["expected_rate_hz"], 2000.0, delta=0.01)
         self.assertAlmostEqual(analysis["duration_s"], 2.0, delta=0.01)
         self.assertEqual(analysis["sequence_gaps"], 0)
+        self.assertEqual(len(analysis["segments"]), 1)
+        self.assertTrue(analysis["segments"][0]["usable"])
+        self.assertEqual(analysis["spectrum"]["segment"], 1)
+        self.assertEqual(analysis["spectrum"]["count"], 4000)
+        self.assertEqual(analysis["warnings"], [])
         bands = analysis["series"]["current_q_ma"]["bands"]
         self.assertEqual(set(bands), set(BAND_KEYS))
         self.assertAlmostEqual(bands["150-250"], 100.0 / math.sqrt(2), delta=3.0)
@@ -97,6 +106,80 @@ class SpectrumTests(unittest.TestCase):
         analysis = analyze_burst(frames)
         self.assertEqual(analysis["sequence_gaps"], 2)
         self.assertGreater(analysis["gap_fraction"], 0)
+        # A lacuna divide o trecho; o espectro usa a maior parte contínua.
+        self.assertEqual(len(analysis["segments"]), 2)
+        self.assertFalse(analysis["segments"][0]["usable"])
+        self.assertEqual(analysis["spectrum"]["segment"], 2)
+
+    def test_burst_gap_splits_halves_before_fft(self):
+        first = burst_frames(((50.0, 100.0),), duration_s=1.2)
+        # Segunda metade com outro tom e sequência pulada: concatenar as duas
+        # metades na FFT inventaria um espectro que a captura não mediu.
+        second = burst_frames(((400.0, 100.0),), duration_s=0.8,
+                              sequence_start=len(first) + 2,
+                              time_start_us=int(round(1.2e6)))
+        analysis = analyze_burst(first + second)
+        self.assertEqual(analysis["count"], 4000)
+        self.assertEqual(analysis["sequence_gaps"], 1)
+        self.assertEqual(len(analysis["segments"]), 2)
+        self.assertEqual(analysis["spectrum"]["segment"], 1)
+        self.assertEqual(analysis["spectrum"]["count"], len(first))
+        bands = analysis["series"]["current_q_ma"]["bands"]
+        self.assertAlmostEqual(bands["0-100"], 100.0 / math.sqrt(2), delta=3.0)
+        self.assertLess(bands["350-450"], 1.0)
+        peaks = analysis["series"]["current_q_ma"]["peaks"]
+        self.assertTrue(any(abs(frequency - 50.0) < 10.0
+                            for frequency, _amplitude in peaks))
+        self.assertFalse(any(abs(frequency - 400.0) < 10.0
+                             for frequency, _amplitude in peaks))
+        # Se as metades fossem emendadas sem lacuna, a FFT mostraria os dois tons.
+        spliced = first + [replace(frame, sequence=len(first) + 1 + index)
+                           for index, frame in enumerate(second)]
+        joined = analyze_burst(spliced)
+        self.assertEqual(len(joined["segments"]), 1)
+        joined_peaks = joined["series"]["current_q_ma"]["peaks"]
+        self.assertTrue(any(abs(frequency - 50.0) < 10.0
+                            for frequency, _amplitude in joined_peaks))
+        self.assertTrue(any(abs(frequency - 400.0) < 10.0
+                            for frequency, _amplitude in joined_peaks))
+
+    def test_burst_timestamp_jump_splits_segment(self):
+        frames = burst_frames(((200.0, 10.0),), duration_s=1.0)
+        split = 1200
+        shifted = frames[:split] + [replace(frame, time_us=frame.time_us + 100_000)
+                                    for frame in frames[split:]]
+        analysis = analyze_burst(shifted)
+        self.assertEqual(analysis["sequence_gaps"], 0)
+        self.assertEqual(len(analysis["segments"]), 2)
+        self.assertEqual(analysis["spectrum"]["segment"], 1)
+        self.assertAlmostEqual(analysis["duration_s"], 1.1, delta=0.01)
+
+    def test_burst_clock_wrap_keeps_continuity(self):
+        frames = burst_frames(((50.0, 100.0),))
+        shift = (1 << 32) - 500_000
+        wrapped = [replace(frame, time_us=(frame.time_us + shift) & 0xFFFFFFFF)
+                   for frame in frames]
+        self.assertGreater(wrapped[0].time_us, wrapped[-1].time_us)
+        analysis = analyze_burst(wrapped)
+        self.assertEqual(analysis["count"], 4000)
+        self.assertEqual(len(analysis["segments"]), 1)
+        self.assertEqual(analysis["spectrum"]["segment"], 1)
+        self.assertAlmostEqual(analysis["rate_hz"], 2000.0, delta=1.0)
+        self.assertAlmostEqual(analysis["duration_s"], 2.0, delta=0.01)
+        bands = analysis["series"]["current_q_ma"]["bands"]
+        self.assertAlmostEqual(bands["0-100"], 100.0 / math.sqrt(2), delta=3.0)
+
+    def test_burst_without_usable_segment_keeps_capture_totals(self):
+        frames = burst_frames(((200.0, 10.0),), duration_s=0.5)
+        del frames[333]
+        del frames[665]  # três trechos menores que a duração mínima da FFT
+        analysis = analyze_burst(frames)
+        self.assertEqual(analysis["count"], len(frames))
+        self.assertEqual(analysis["count"], 998)
+        self.assertAlmostEqual(analysis["duration_s"], 0.5, delta=0.01)
+        self.assertEqual(len(analysis["segments"]), 3)
+        self.assertIsNone(analysis["spectrum"])
+        self.assertEqual(analysis["series"], {})
 
 
 class CadenceTests(unittest.TestCase):
@@ -114,6 +197,74 @@ class CadenceTests(unittest.TestCase):
         self.assertAlmostEqual(cadence["valid_fraction"], 1.0)
 
 
+class BurstRateTests(unittest.TestCase):
+    def test_bimodal_timestamps_keep_two_khz_cadence(self):
+        frames = []
+        time_us = 1_000_000
+        for index in range(4000):
+            frames.append(BurstSample(
+                sequence=1 + index,
+                time_us=time_us & 0xFFFFFFFF,
+                current_q_ma=0,
+                speed_mrad_s=0,
+                torque_unm=0,
+            ))
+            time_us += 429 if index % 2 == 0 else 571
+        analysis = analyze_burst(frames)
+        self.assertEqual(analysis["count"], 4000)
+        self.assertEqual(analysis["sequence_gaps"], 0)
+        self.assertAlmostEqual(analysis["rate_hz"], 2000.0, delta=0.1)
+        self.assertAlmostEqual(analysis["duration_s"], 2.0, delta=0.01)
+        self.assertEqual(len(analysis["segments"]), 1)
+        self.assertFalse(any("Cadência" in warning for warning in analysis["warnings"]))
+
+
+class RawBurstCaptureTests(unittest.TestCase):
+    def test_raw_capture_decodes_all_frames_after_a_burst(self):
+        payloads = []
+        for index in range(4000):
+            message = BurstTelemetry(
+                sequence=1 + index,
+                time_us=(1_000_000 + index * 500) & 0xFFFFFFFF,
+                current_q_ma=100,
+                speed_mrad_s=0,
+                torque_unm=0,
+            )
+            payloads.append(bytes(message.encode()))
+        raw = b"".join(frame_message(MSG_BURST, payload) for payload in payloads)
+
+        class FakeConnection:
+            def __init__(self):
+                self.written = bytearray()
+                self.reads = 0
+
+            def write(self, data):
+                self.written.extend(data)
+                return len(data)
+
+            def read(self, size):
+                self.reads += 1
+                return raw if self.reads == 1 else b""
+
+            def close(self):
+                pass
+
+        connection = FakeConnection()
+        captured = _raw_burst_capture(
+            "fake", duration_s=0.05,
+            open_connection=lambda port, baud: connection,
+        )
+        self.assertEqual(captured, raw)
+        self.assertTrue(connection.written)
+        samples = _parse_raw_burst(captured)
+        self.assertEqual(len(samples), 4000)
+        self.assertEqual((samples[0].sequence, samples[-1].sequence), (1, 4000))
+        analysis = analyze_burst(samples)
+        self.assertEqual(analysis["count"], 4000)
+        self.assertEqual(analysis["sequence_gaps"], 0)
+        self.assertAlmostEqual(analysis["rate_hz"], 2000.0, delta=0.1)
+
+
 class SessionTests(unittest.TestCase):
     def test_verify_reports_protocol_settings_and_p7_work_times(self):
         board = SyntheticBoard()
@@ -121,7 +272,6 @@ class SessionTests(unittest.TestCase):
         results = run_session(steps=["verify"], synthetic=True, board=board)
         verify = results["verify"]
         self.assertEqual(results["schema"], "bench_control_session/1")
-        self.assertEqual(verify["protocol_version"], 10)
         self.assertTrue(verify["telemetry_ok"])
         self.assertEqual(verify["reset_reason"], "energização")
         system = verify["system_diagnostic"]
@@ -232,11 +382,16 @@ class SessionTests(unittest.TestCase):
             analysis = run["analysis"]
             self.assertGreater(analysis["count"], 500)
             self.assertAlmostEqual(analysis["rate_hz"], 2000.0, delta=10.0)
+            self.assertEqual(len(analysis["segments"]), 1)
+            self.assertEqual(analysis["spectrum"]["segment"], 1)
             self.assertEqual(set(analysis["series"]["current_q_ma"]["bands"]), set(BAND_KEYS))
             self.assertTrue((Path(run["directory"]) / "burst.csv").exists())
             markdown = (output / "RELATORIO.md").read_text(encoding="utf-8")
             self.assertIn("Bandas de Iq", markdown)
             self.assertIn("Resumo da rajada", markdown)
+            self.assertIn("Trechos contínuos da rajada", markdown)
+            self.assertIn("Trecho FFT", markdown)
+            self.assertIn("não são concatenados", markdown)
 
     def test_spin_requires_torque_constant(self):
         board = SyntheticBoard(settings=replace(BenchSettings(), torque_constant_unm_a=0))
@@ -275,7 +430,6 @@ class SessionTests(unittest.TestCase):
         results = {
             "schema": "bench_control_session/1",
             "synthetic": True,
-            "protocol_version": 10,
             "steps": list(STEPS),
             "generated_utc": "2026-01-01T00:00:00+00:00",
             "output_dir": ".cache/teste",
@@ -303,7 +457,6 @@ class CliTests(unittest.TestCase):
             self.assertTrue((output / "results.json").exists())
             summary = json.loads(stdout.getvalue())
             self.assertEqual(summary["steps"], ["verify"])
-            self.assertEqual(summary["protocol_version"], 10)
             self.assertIn("relatório", stderr.getvalue())
 
     def test_cli_synthetic_rates_smoke(self):

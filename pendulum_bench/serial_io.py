@@ -6,15 +6,15 @@ import serial
 
 from .telemetry import parse_telemetry
 from .control import (
-    parse_balance, parse_burst, parse_control, parse_current_sense, parse_inductance, parse_motor,
-    parse_motor_diagnostic, parse_motor_drive,
+    parse_balance, parse_burst, parse_calibration, parse_control, parse_current_sense,
+    parse_inductance, parse_motor, parse_motor_diagnostic, parse_motor_drive,
 )
 from .diagnostics import parse_encoder_status, parse_system_diagnostic
 from .motion import parse_motion
 from .protocol import (
     FrameDecoder, MSG_DIAGNOSTIC, MSG_SETTINGS, MSG_TELEMETRY, MSG_CONTROL, MSG_MOTOR,
     MSG_MOTOR_DIAGNOSTIC, MSG_MOTOR_DRIVE, MSG_SYSTEM_DIAGNOSTIC, MSG_CURRENT_SENSE,
-    MSG_INDUCTANCE, MSG_MOTION, MSG_BALANCE, MSG_BURST,
+    MSG_INDUCTANCE, MSG_MOTION, MSG_BALANCE, MSG_BURST, MSG_CALIBRATION,
 )
 from .settings import parse_snapshot
 
@@ -44,6 +44,7 @@ def read_events(connection, stop, deadline_s=None, raw_log=None):
         MSG_MOTION: parse_motion,
         MSG_BALANCE: parse_balance,
         MSG_BURST: parse_burst,
+        MSG_CALIBRATION: parse_calibration,
     }
     while not stop.is_set() and (deadline_s is None or time.monotonic() < deadline_s):
         # Atende comandos antes de esperar bytes novos (timeout de 10 ms).

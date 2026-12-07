@@ -1,34 +1,24 @@
-"""Controles do gêmeo e tarefas offline, sem acesso à conexão serial.
+"""Controles do gêmeo e abertura de registros, sem acesso à conexão serial.
 
-A thread auxiliar carrega arquivos e calcula simulações. Somente a thread da
-janela toca em widgets; trocar de modo ou cancelar invalida a entrega pendente.
+A thread auxiliar lê arquivos. Somente a thread da janela toca em widgets;
+trocar de modo ou cancelar invalida a entrega pendente.
 """
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-import json
 import math
-from pathlib import Path
 
 import dearpygui.dearpygui as dpg
 
-from .model import ActuatorModel, PlantModel
+from .bench_theme import SECONDARY
 from .recording import load_recording
 from .settings import SettingsReply
-from .twin import (QUALITY_GAP, QUALITY_RESET, QUALITY_STALE, SOURCE_ESTIMATED,
-                    SOURCE_MEASURED, TwinLive, TwinReplay, compare_trajectories,
-                    simulate)
+from .twin import QUALITY_STALE, TwinLive, TwinReplay, direction_from_settings
 from .twin_view import TwinView
 
 
 MODE_LIVE = "Ao vivo"
 MODE_REPLAY = "Reprodução"
-MODE_SIMULATION = "Simulação"
-
-# A comparação reaplica o torque gravado em malha aberta sobre a planta
-# invertida; o erro cresce de forma exponencial. O horizonte padrão cobre o
-# trecho em que a trajetória ainda acompanha o modelo na bancada atual.
-DEFAULT_COMPARISON_HORIZON_S = 0.5
 
 
 def _join_note(*notes):
@@ -36,35 +26,13 @@ def _join_note(*notes):
     return "; ".join(note for note in notes if note)
 
 
-def _curve_source(measured):
-    """Diz se a trajetória comparada é medida (telemetria) ou estimada.
-
-    Registro só com quadros de controle tem uma amostra de ativação medida;
-    vale a origem dominante das amostras válidas, não a primeira delas.
-    """
-    measured_count = sum(frame.sources.angle == SOURCE_MEASURED
-                         for frame in measured if frame.valid)
-    estimated_count = sum(frame.sources.angle == SOURCE_ESTIMATED
-                          for frame in measured if frame.valid)
-    return SOURCE_MEASURED if measured_count > estimated_count else SOURCE_ESTIMATED
-
-
-def _source_text(source):
-    return "medido (telemetria)" if source == SOURCE_MEASURED else (
-        "estimado (quadros de controle)")
-
-
 class TwinPanel:
-    """Coordena desenho, reprodução e cálculo offline em uma área da bancada."""
+    """Coordena desenho, reprodução e abertura de registros em uma área da bancada."""
 
     def __init__(self):
         self.view = None
-        self.plant = None
-        self.model_path = None
         self.recording = None
         self.replay = None
-        self.simulation = None
-        self.simulation_replay = None
         self.live = TwinLive()
         self.live_frame = None
         self.live_received_s = None
@@ -81,12 +49,12 @@ class TwinPanel:
         self.measured_stops_key = None
 
     def build(self):
-        # Modo, desenho e status ocupam a faixa de cima; o resumo do modelo fica
-        # dentro do cabeçalho recolhível para não disputar altura com a vista.
+        # Modo, desenho e status ocupam a faixa de cima; os controles de
+        # reprodução ficam abaixo do status.
         with dpg.group(tag="twin_panel"):
             with dpg.group(tag="twin_header", horizontal=True):
-                dpg.add_text("Gêmeo digital", tag="twin_title", color=(170, 180, 195))
-                dpg.add_radio_button([MODE_LIVE, MODE_REPLAY, MODE_SIMULATION], tag="twin_mode",
+                dpg.add_text("Gêmeo digital", tag="twin_title", color=SECONDARY)
+                dpg.add_radio_button([MODE_LIVE, MODE_REPLAY], tag="twin_mode",
                                      default_value=MODE_LIVE, horizontal=True,
                                      callback=self.change_mode)
             # Aviso de estado: a linha é reservada (um espaço) para o texto de
@@ -103,20 +71,6 @@ class TwinPanel:
                     pass
             dpg.move_item(self.view.status_tag, parent="twin_status_box")
             dpg.move_item(self.view.warning_tag, parent="twin_status_box")
-            with dpg.collapsing_header(label="Modelo e limites da simulação",
-                                       tag="twin_model_section", default_open=False):
-                dpg.add_text("", tag="twin_model_status", wrap=0)
-                dpg.add_input_text(label="Modelo JSON", tag="twin_model_path", width=260,
-                                   default_value="docs/measurements/lqr_model_2026-11-03.json")
-                dpg.add_button(label="Carregar modelo", tag="twin_load_model", callback=self.load_model)
-                dpg.add_text("Atrito viscoso da roda incluído. Atrito do pivô e Coulomb não identificados; "
-                             "sem dinâmica L/R. Kt e FEM são aproximações. Contato é parada inelástica.",
-                             tag="twin_approximations", wrap=650)
-                dpg.add_checkbox(label="Usar batentes assumidos abaixo (não medidos)", tag="twin_use_stops")
-                dpg.add_input_float(label="Batente inferior (°)", tag="twin_stop_lower",
-                                    default_value=-90, width=100)
-                dpg.add_input_float(label="Batente superior (°)", tag="twin_stop_upper",
-                                    default_value=90, width=100)
             # Cada faixa cabe na coluna do gêmeo; campos largos ficam sozinhos
             # ou com o botão que os usa.
             with dpg.group(tag="twin_replay_controls", show=False):
@@ -137,66 +91,19 @@ class TwinPanel:
                                          callback=self.change_speed)
                     dpg.add_slider_float(label="Posição (s)", tag="twin_seek", default_value=0,
                                          min_value=0, max_value=1, width=100, callback=self.seek)
-                with dpg.group(horizontal=True):
-                    dpg.add_input_float(label="Horizonte da comparação (s)",
-                                        tag="twin_comparison_horizon",
-                                        default_value=DEFAULT_COMPARISON_HORIZON_S,
-                                        width=110, format="%.2f")
-                    dpg.add_button(label="Comparar com modelo", tag="twin_compare",
-                                   callback=self.compare)
-            with dpg.group(tag="twin_simulation_controls", show=False):
-                dpg.add_text("Cálculo offline. Usa limites confirmados da sessão "
-                             "ou do registro aberto.", tag="twin_simulation_notice", wrap=0)
-                with dpg.group(horizontal=True):
-                    dpg.add_input_float(label="Desvio inicial (°)", tag="twin_initial_angle",
-                                        default_value=3, width=90)
-                    dpg.add_input_float(label="Torque (N·m)", tag="twin_torque",
-                                        default_value=0, width=130, format="%.5f")
-                with dpg.group(horizontal=True):
-                    dpg.add_input_float(label="Duração (s)", tag="twin_duration",
-                                        default_value=2, width=90)
-                    dpg.add_button(label="Calcular simulação", tag="twin_simulate",
-                                   callback=self.run_simulation)
-                with dpg.group(horizontal=True):
-                    dpg.add_button(label="Reproduzir / pausar", callback=self.toggle_play)
-                    dpg.add_button(label="Avançar amostra", callback=self.step)
-            dpg.add_button(label="Cancelar cálculo / abertura", tag="twin_cancel",
+            dpg.add_button(label="Cancelar abertura", tag="twin_cancel",
                            callback=self.cancel, enabled=False, show=False)
-            with dpg.child_window(tag="twin_comparison_box", border=False, width=-1,
-                                  height=136, no_scrollbar=True,
-                                  no_scroll_with_mouse=True, show=False):
-                dpg.add_text("", tag="twin_comparison_status", wrap=0)
-            with dpg.collapsing_header(label="Trajetórias e erro angular",
-                                       tag="twin_trajectory_section", show=False):
-                with dpg.plot(label="Medição × simulação", height=160, width=-1):
-                    dpg.add_plot_legend()
-                    dpg.add_plot_axis(dpg.mvXAxis, label="Tempo do registro (s)")
-                    y = dpg.add_plot_axis(dpg.mvYAxis, label="Ângulo (rad)", tag="twin_trajectory_y")
-                    dpg.add_line_series([], [], label="Medido / estimado no registro",
-                                        tag="twin_measured_curve", parent=y)
-                    dpg.add_line_series([], [], label="Simulado", tag="twin_simulated_curve", parent=y)
-                with dpg.plot(label="Erro: medição − simulação", height=130, width=-1):
-                    dpg.add_plot_axis(dpg.mvXAxis, label="Tempo do registro (s)")
-                    y = dpg.add_plot_axis(dpg.mvYAxis, label="Erro (rad)", tag="twin_error_y")
-                    dpg.add_line_series([], [], tag="twin_error_curve", parent=y)
-            # O conteúdo dos toggles acompanha o nível da tag, como na aba 2.
-            for header in ("twin_model_section", "twin_trajectory_section"):
-                for child in dpg.get_item_children(header, 1) or ():
-                    if "indent" in dpg.get_item_configuration(child):
-                        dpg.configure_item(child, indent=18)
 
     def resize(self, width, height):
         """Ajusta desenho, status e quebras de texto à coluna disponível."""
-        dpg.configure_item("twin_content", horizontal=False)
-        # Em coluna estreita o título some para os três modos caberem; o painel
+        # Em coluna estreita o título some para os dois modos caberem; o painel
         # continua identificado pela aba.
-        dpg.configure_item("twin_title", show=width >= 420)
-        drawing_width = 280 if width >= 300 else 240
-        # Cabeçalho do modo, aviso, status (7 linhas) e cabeçalho do modelo
-        # ocupam ~196 px. O aviso, quando aparece, pode quebrar em duas linhas:
-        # a altura medida dele sai do desenho em vez de criar rolagem.
+        dpg.configure_item("twin_title", show=width >= 300)
+        drawing_width = min(320, width - 8)
+        # A faixa fixa reserva cinco leituras e até duas linhas de alerta.
+        # Desconte também o aviso de estado acima do desenho.
         notice_height = dpg.get_item_rect_size("twin_notice")[1]
-        drawing_height = max(180, min(440, height - 196 - notice_height))
+        drawing_height = max(128, min(368, height - 192 - notice_height))
         self.view.width = drawing_width
         self.view.height = drawing_height
         dpg.configure_item(self.view.drawlist, width=drawing_width, height=drawing_height)
@@ -208,11 +115,7 @@ class TwinPanel:
         text_width = max(200, width - 20)
         for tag in (self.view.status_tag, self.view.warning_tag):
             dpg.configure_item(tag, wrap=text_width)
-        for tag in ("twin_model_status", "twin_notice"):
-            dpg.configure_item(tag, wrap=max(200, width - 32))
-        dpg.configure_item("twin_simulation_notice", wrap=max(200, width - 40))
-        dpg.configure_item("twin_approximations", wrap=max(200, width - 48))
-        dpg.configure_item("twin_comparison_status", wrap=max(200, width - 40))
+        dpg.configure_item("twin_notice", wrap=max(200, width - 32))
 
     def set_measured_stops(self, stops_rad, zero_mdeg, reverse):
         """Guarda os batentes medidos no referencial do zero informado."""
@@ -229,7 +132,7 @@ class TwinPanel:
         return self.measured_stops
 
     def reset_live(self):
-        self.live = TwinLive(self.plant)
+        self.live = TwinLive(self.settings)
         self.live_frame = None
         self.live_received_s = None
         self._clear_view()
@@ -257,14 +160,9 @@ class TwinPanel:
         self.cancel()
         if self.replay is not None:
             self.replay.pause()
-        if self.simulation_replay is not None:
-            self.simulation_replay.pause()
         offline = self.mode != MODE_LIVE
         dpg.configure_item("twin_replay_controls", show=self.mode == MODE_REPLAY)
-        dpg.configure_item("twin_simulation_controls", show=self.mode == MODE_SIMULATION)
         dpg.configure_item("twin_cancel", show=offline)
-        dpg.configure_item("twin_trajectory_section", show=offline)
-        self._clear_comparison()
         # Ao vivo o aviso fica limpo; só a análise offline precisa declarar que
         # não envia comandos.
         dpg.set_value("twin_notice", " " if self.mode == MODE_LIVE else
@@ -280,78 +178,10 @@ class TwinPanel:
         dpg.configure_item("twin_cancel", enabled=True, show=True)
         dpg.set_value("twin_notice", "Processando " + job + " em segundo plano...")
 
-    def load_model(self):
-        self._submit("modelo", _read_model, dpg.get_value("twin_model_path"))
-
     def load_recording(self):
         trial = dpg.get_value("twin_trial")
         self._submit("registro", _read_replay, dpg.get_value("twin_record_path"),
-                     self.plant, None if trial < 0 else trial)
-
-    def _simulation_inputs(self):
-        if self.plant is None:
-            raise ValueError("Carregue um modelo identificado antes de simular.")
-        settings = self.recording.settings if self.recording is not None else self.settings
-        if settings is None:
-            raise ValueError("Sem limites confirmados: conecte a placa ou abra um registro com ajustes.")
-        required = {"torque_constant_unm_a", "motor_resistance_mohm", "motor_voltage_limit_mv",
-                    "current_limit_ma", "torque_limit_unm", "control_period_us",
-                    "pendulum_limit_mdeg"}
-        if self.recording is not None and required.intersection(self.recording.settings_missing_fields):
-            raise ValueError("Registro não contém todos os parâmetros necessários "
-                             "(atuador, proteção angular e período).")
-        actuator = ActuatorModel.from_settings(settings)
-        stops = self.measured_stops_for(settings)
-        if stops is None and dpg.get_value("twin_use_stops"):
-            stops = (math.radians(dpg.get_value("twin_stop_lower")), math.radians(dpg.get_value("twin_stop_upper")))
-        return settings, actuator, stops
-
-    def run_simulation(self):
-        try:
-            settings, actuator, stops = self._simulation_inputs()
-            duration = dpg.get_value("twin_duration")
-            if not math.isfinite(duration) or not .01 <= duration <= 10:
-                raise ValueError("Informe duração entre 0,01 e 10 s.")
-            options = dict(torque_nm=dpg.get_value("twin_torque"), stops_rad=stops,
-                           lqr_limit_rad=math.radians(settings.pendulum_limit_mdeg / 1000),
-                           control_period_us=settings.control_period_us)
-            self._submit("simulação", _calculate, self.plant, actuator,
-                         math.radians(dpg.get_value("twin_initial_angle")), duration, options)
-        except (ValueError, TypeError) as error:
-            dpg.set_value("twin_notice", str(error))
-
-    def compare(self):
-        try:
-            settings, actuator, stops = self._simulation_inputs()
-            if self.replay is None or not self.replay.frames:
-                raise ValueError("Abra um registro com amostras para comparar.")
-            frames = self.replay.frames
-            first = next((index for index, frame in enumerate(frames)
-                          if frame.valid and not frame.stale and frame.pendulum_speed_rad_s is not None
-                          and frame.wheel_speed_relative_rad_s is not None), None)
-            if first is None:
-                raise ValueError("Registro sem estado inicial válido com as duas velocidades.")
-            frames = frames[first:]
-            if (self.plant.geometric_zero_mdeg is not None
-                    and self.plant.geometric_zero_mdeg != settings.pendulum_zero_mdeg):
-                raise ValueError("Zero geométrico do modelo difere do registro; use um modelo compatível.")
-            if any(b.time_us <= a.time_us for a, b in zip(frames, frames[1:])):
-                raise ValueError("Escolha um registro sem reinícios para comparar com uma simulação.")
-            commands = [(event.time_us, event.value.torque_unm / 1e6)
-                        for event in self.recording.events if event.kind == "control"]
-            if not commands:
-                raise ValueError("Registro sem torque comandado; comparação exige quadros de controle.")
-            horizon_s = dpg.get_value("twin_comparison_horizon")
-            if not math.isfinite(horizon_s) or not .1 <= horizon_s <= 10:
-                raise ValueError("Informe horizonte de comparação entre 0,1 e 10 s.")
-            end_us = frames[0].time_us + int(round(horizon_s * 1e6))
-            frames = tuple(frame for frame in frames if frame.time_us <= end_us)
-            if len(frames) < 2:
-                raise ValueError("Horizonte curto demais para o registro selecionado.")
-            self._submit("comparação", _compare, self.plant, actuator, frames,
-                         commands, settings.control_period_us, stops)
-        except (ValueError, TypeError) as error:
-            dpg.set_value("twin_notice", str(error))
+                     None if trial < 0 else trial)
 
     def cancel(self):
         if self.future is not None:
@@ -364,7 +194,7 @@ class TwinPanel:
                            show=self.mode != MODE_LIVE)
 
     def _player(self):
-        return self.replay if self.mode == MODE_REPLAY else self.simulation_replay
+        return self.replay
 
     def toggle_play(self):
         player = self._player()
@@ -388,84 +218,13 @@ class TwinPanel:
             self.replay.seek_elapsed(round(dpg.get_value("twin_seek") * 1e6))
             self.last_draw_s = 0
 
-    def _clear_comparison(self):
-        for tag in ("twin_measured_curve", "twin_simulated_curve", "twin_error_curve"):
-            dpg.set_value(tag, [[], []])
-        dpg.configure_item("twin_measured_curve", label="Medido / estimado no registro")
-        dpg.set_value("twin_comparison_status", "")
-        dpg.configure_item("twin_comparison_box", show=False)
-
     def _adopt_result(self, job, result):
-        if job == "modelo":
-            self.plant, self.model_path = result
-            self.reset_live()
-            self.simulation = self.simulation_replay = None
-            self._clear_comparison()
-            self.replay = None
-            dpg.set_value("twin_notice", "Modelo carregado; parâmetros e aproximações disponíveis abaixo.")
-            if self.recording is not None:
-                self._submit("registro", _rebuild_replay, self.recording, self.plant)
-            p = self.plant
-            dpg.set_value("twin_model_status",
-                          f"Modelo: {self.model_path}\n"
-                          f"J haste {p.pendulum_inertia_kg_m2:.6g} kg·m² · "
-                          f"J roda {p.wheel_inertia_kg_m2:.6g} kg·m² · gravidade {p.gravity_torque_nm:.5g} N·m · "
-                          f"atrito roda {p.wheel_damping_nm_s:.5g} N·m·s · sentido {p.direction:+d}. "
-                          f"Equilíbrio {math.degrees(p.equilibrium_offset_rad):+.3f}°. "
-                          + ("Zero geométrico não identificado; a comparação "
-                             "assume a referência do registro."
-                             if p.geometric_zero_mdeg is None
-                             else f"Zero geométrico {p.geometric_zero_mdeg / 1000:g}°."))
-        elif job == "registro":
+        if job == "registro":
             self.recording, self.replay = result
-            self.simulation = self.simulation_replay = None
-            self._clear_comparison()
             self.replay.step()
             dpg.configure_item("twin_seek", max_value=max(.001, self.replay.duration_us / 1e6))
             dpg.set_value("twin_notice", f"Registro: {self.recording.path} · {len(self.replay.frames)} quadros · "
                           + " ".join(self.recording.warnings))
-        elif job == "simulação":
-            self._clear_comparison()
-            self.simulation = result
-            self.simulation_replay = TwinReplay.from_frames(result.frames)
-            self.simulation_replay.step()
-            self.simulation_replay.play()
-            limit_source = (f"registro {self.recording.path}"
-                            if self.recording is not None
-                            else "ajustes confirmados da sessão")
-            dpg.set_value("twin_notice", result.note + " Limites: " + limit_source + "." +
-                          (" Encerrada: " + result.stopped_reason if result.stopped_reason else ""))
-        elif job == "comparação":
-            simulated, comparison, measured, source = result
-            dpg.configure_item("twin_comparison_box", show=True)
-            horizon_s = (measured[-1].time_us - measured[0].time_us) / 1e6
-            dpg.set_value("twin_notice", f"Comparação em malha aberta concluída; horizonte "
-                          f"{horizon_s:.2f} s. Limite LQR não aplicado.")
-            dpg.configure_item("twin_measured_curve", label=_source_text(source).capitalize())
-            dpg.set_value("twin_measured_curve", _curve(measured))
-            dpg.set_value("twin_simulated_curve", _curve(simulated))
-            dpg.set_value("twin_error_curve", _error_curve(comparison))
-            coverage = (f"{comparison.compared_samples} amostras comparadas · "
-                        f"{comparison.invalid_samples} inválidas · "
-                        f"{comparison.stale_samples} antigas · "
-                        f"{comparison.gaps} lacunas · {comparison.resets} reinícios · "
-                        f"{comparison.out_of_range_samples} fora da simulação · "
-                        f"{len(comparison.segments)} segmento(s)")
-            if comparison.compared_samples:
-                metrics = (f"RMSE {comparison.rmse_rad:.5f} rad · "
-                           f"erro máximo {comparison.max_abs_rad:.5f} rad · "
-                           f"viés {comparison.bias_rad:.5f} rad")
-            else:
-                metrics = "nenhuma amostra comparável no horizonte"
-            dpg.set_value("twin_comparison_status",
-                          f"Malha aberta: torque comandado gravado, sem realimentação; "
-                          f"limite LQR não aplicado. Horizonte {horizon_s:.2f} s · "
-                          f"origem {_source_text(source)} · {coverage}. {metrics}. "
-                          "A fase inicial da roda sem medição usa zero arbitrário; "
-                          "não afeta a dinâmica. "
-                          + ("Zero geométrico do modelo não identificado: comparação "
-                             "assume a referência do registro."
-                             if self.plant.geometric_zero_mdeg is None else ""))
 
     def update(self, now_s, state):
         self.settings = state.active_settings
@@ -499,22 +258,14 @@ class TwinPanel:
                                     note=_join_note(frame.note,
                                                     "telemetria antiga ou conexão encerrada"))
         else:
-            player = self._player()
-            frame = player.advance(elapsed_s) if player is not None else None
+            frame = self.replay.advance(elapsed_s) if self.replay is not None else None
         if frame is not None and now_s - self.last_draw_s >= 1 / 30:
             settings = self.settings if self.mode == MODE_LIVE else (
                 self.recording.settings if self.recording is not None else self.settings)
             limit = None if settings is None else math.radians(settings.pendulum_limit_mdeg / 1000)
-            stops = self.measured_stops_for(settings)
-            stops_source = "medidos"
-            if stops is None:
-                stops_source = "hipótese do usuário"
-                if dpg.get_value("twin_use_stops"):
-                    stops = (math.radians(dpg.get_value("twin_stop_lower")),
-                             math.radians(dpg.get_value("twin_stop_upper")))
-            self.view.update(frame, stops_rad=stops, stops_source=stops_source,
-                             lqr_limit_rad=limit,
-                             direction=None if self.plant is None else self.plant.direction,
+            self.view.update(frame, stops_rad=self.measured_stops_for(settings),
+                             stops_source="medidos", lqr_limit_rad=limit,
+                             direction=direction_from_settings(settings),
                              now_s=now_s)
             self.last_draw_s = now_s
 
@@ -522,89 +273,6 @@ class TwinPanel:
         self.executor.shutdown(wait=False, cancel_futures=True)
 
 
-def _read_model(path):
-    path = Path(path)
-    return PlantModel.from_mapping(json.loads(path.read_text(encoding="utf-8"))), path
-
-
-def _read_replay(path, plant, trial):
+def _read_replay(path, trial):
     recording = load_recording(path, trial=trial)
-    return recording, TwinReplay(recording, plant)
-
-
-def _rebuild_replay(recording, plant):
-    return recording, TwinReplay(recording, plant)
-
-
-def _calculate(plant, actuator, angle_rad, duration_s, options):
-    options = dict(options)
-    if options.get("stops_rad") is not None:
-        options["stops_rad"] = tuple(stop - plant.equilibrium_offset_rad for stop in options["stops_rad"])
-    result = simulate(plant, actuator, angle_rad, duration_s, **options)
-    return replace(result, frames=tuple(replace(frame,
-                   pendulum_angle_rad=frame.pendulum_angle_rad + plant.equilibrium_offset_rad,
-                   reference_rad=plant.equilibrium_offset_rad) for frame in result.frames))
-
-
-def _compare(plant, actuator, measured, commands, control_period_us, stops):
-    """Compara em malha aberta reaplicando o torque comandado gravado.
-
-    A simulação não realimenta o estado medido e não aplica a proteção angular
-    do LQR, que pertence ao controlador em execução. O horizonte curto limita a
-    divergência exponencial natural da planta invertida; a origem da trajetória
-    comparada (medida ou estimada) também é devolvida.
-    """
-    start = measured[0]
-    if (not start.valid or start.stale or start.pendulum_speed_rad_s is None
-            or start.wheel_speed_relative_rad_s is None):
-        raise ValueError("Primeira amostra exige ângulo e velocidades válidos; não se assume repouso.")
-    # O último comando anterior ao início precisa existir para não usar o futuro.
-    previous = [value for timestamp, value in commands if timestamp <= start.time_us]
-    if not previous:
-        raise ValueError("Sem comando causal no início do trecho; selecione outro registro.")
-    end_us = measured[-1].time_us
-    sequence = [(0, previous[-1])]
-    sequence.extend((timestamp - start.time_us, value) for timestamp, value in commands
-                    if start.time_us < timestamp <= end_us)
-    result = simulate(plant, actuator, start.pendulum_angle_rad - plant.equilibrium_offset_rad,
-                      (end_us - start.time_us) / 1e6,
-                      control_period_us=control_period_us, torque_sequence=sequence,
-                      initial_pendulum_speed_rad_s=start.pendulum_speed_rad_s,
-                      initial_wheel_speed_rad_s=start.wheel_speed_relative_rad_s,
-                      wheel_angle_rad=start.wheel_angle_rad if start.wheel_angle_rad is not None else 0,
-                      stops_rad=None if stops is None else tuple(
-                          stop - plant.equilibrium_offset_rad for stop in stops))
-    simulated = tuple(replace(frame, time_us=frame.time_us + start.time_us,
-                              pendulum_angle_rad=frame.pendulum_angle_rad + plant.equilibrium_offset_rad,
-                              reference_rad=plant.equilibrium_offset_rad) for frame in result.frames)
-    return simulated, compare_trajectories(measured, simulated), measured, _curve_source(measured)
-
-
-def _error_curve(comparison):
-    """Erro por amostra com NaN entre segmentos; nunca liga trechos distintos."""
-    segment_starts = {segment.start_time_us for segment in comparison.segments}
-    times, errors = [], []
-    previous = None
-    for item in comparison.errors:
-        if previous is not None and item.time_us in segment_starts:
-            times.append(item.time_us / 1e6)
-            errors.append(math.nan)
-        times.append(item.time_us / 1e6)
-        errors.append(item.error_rad)
-        previous = item
-    return [times, errors]
-
-
-def _curve(frames):
-    times, angles = [], []
-    previous = None
-    for frame in frames:
-        if previous is not None and (frame.time_us <= previous.time_us
-                or frame.quality in (QUALITY_GAP, QUALITY_RESET)
-                or abs(frame.pendulum_angle_rad - previous.pendulum_angle_rad) > math.pi):
-            times.append(frame.time_us / 1e6)
-            angles.append(math.nan)
-        times.append(frame.time_us / 1e6)
-        angles.append(frame.pendulum_angle_rad if frame.valid and not frame.stale else math.nan)
-        previous = frame
-    return [times, angles]
+    return recording, TwinReplay(recording)

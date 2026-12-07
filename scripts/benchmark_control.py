@@ -3,7 +3,8 @@
 Mede a taxa real de amostragem, as lacunas, o jitter do ângulo antes/depois do
 filtro, o ruído da velocidade estimada e das correntes/tensões do driver, além
 dos contadores de timing do firmware. Não abre a GUI e não grava a NVS: os
-ajustes comparados são aplicados com SET na sessão e descartados ao encerrar.
+ajustes comparados são aplicados com SET na sessão e permanecem ativos em RAM
+até nova configuração ou reinício.
 
 Uso na bancada (nunca rode com a GUI aberta; feche outros monitores seriais):
 
@@ -64,8 +65,7 @@ from pendulum_bench.protocol import (
     COMMAND, CONTROL, CURRENT_SENSE, DEFAULT_BAUD, FrameDecoder, MOTOR_COMMAND,
     MOTOR_DIAGNOSTIC, MOTOR_DRIVE, MSG_COMMAND, MSG_CONTROL, MSG_CURRENT_SENSE,
     MSG_MOTOR_DIAGNOSTIC, MSG_MOTOR_DRIVE, MSG_SETTINGS, MSG_SYSTEM_DIAGNOSTIC,
-    MSG_TELEMETRY, SET_COMMAND, SNAPSHOT, SYSTEM_DIAGNOSTIC, TELEMETRY, BURST, MSG_BURST,
-    frame_message,
+    MSG_TELEMETRY, SET_COMMAND, SNAPSHOT, SYSTEM_DIAGNOSTIC, MSG_BURST, frame_message,
 )
 from pendulum_bench.serial_io import open_serial
 from pendulum_bench.session import CONNECTION_CONNECTED, BenchSession
@@ -74,6 +74,7 @@ from pendulum_bench.settings import (
     validate_settings,
 )
 from pendulum_bench.telemetry import CSV_COLUMNS, TelemetrySample
+from pendulum_bench.telemetry_bp import BurstTelemetry, EncoderTelemetry
 
 
 SCHEMA = "benchmark_control/1"
@@ -96,9 +97,8 @@ STATE_FRAME_ATTRS = {
 PRESETS = {
     "filters": (
         {"label": "IIR 1 (padrão)", "settings": {"filter_type": 0, "filter_order": 1}},
+        {"label": "IIR 2", "settings": {"filter_type": 0, "filter_order": 2}},
         {"label": "IIR 3", "settings": {"filter_type": 0, "filter_order": 3}},
-        {"label": "IIR 6", "settings": {"filter_type": 0, "filter_order": 6}},
-        {"label": "IIR 10", "settings": {"filter_type": 0, "filter_order": 10}},
         {"label": "FIR 16", "settings": {"filter_type": 1, "filter_order": 16}},
         {"label": "FIR 64", "settings": {"filter_type": 1, "filter_order": 64}},
     ),
@@ -116,10 +116,10 @@ PRESETS = {
         {"label": "controle 2 kHz", "settings": {"control_period_us": 500}},
         {"label": "controle 4 kHz (mínimo do ajuste)", "settings": {"control_period_us": 250}},
     ),
-    # Ganhos recalculados para cada período com o modelo identificado e os pesos
-    # validados em docs/measurements/lqr_model_2026-11-03.json (latest_validated_analog:
-    # state [131.312, 0.5, 0.000625], R 711.111). A 5 ms eles reproduzem os ganhos
-    # em uso na placa. A proporção muda pouco com o período; o que muda é a
+    # Ganhos calculados para cada período com o modelo identificado e os pesos
+    # de docs/measurements/lqr_model_2026-11-03.json (latest_validated_analog:
+    # state [131.312, 0.5, 0.000625], R 711.111). A 5 ms reproduzem o conjunto
+    # padrão de 200 Hz. A proporção muda pouco com o período; o que muda é a
     # estabilidade discretizada. Até 4 kHz (250 us) o Riccati converge e certifica
     # a estabilidade discreta com esses pesos (2 kHz ~27 mil iterações, 4 kHz
     # ~42 mil); o menor período aceito pelo ajuste é 250 us.
@@ -154,11 +154,10 @@ PRESETS = {
         {"label": "motor 1 ms / haste 1 ms (1 kHz)",
          "settings": {"motor_period_us": 1000, "pendulum_period_us": 1000}},
     ),
-    # Candidatos do ensaio de taxa (simulação .cache/jitter/sim_control_rate.md):
-    # filtro da haste em 10 Hz (rate 10), aquisição 2 ms e controle em 500 Hz/1 kHz
-    # com os ganhos recalculados para cada período (mesmo modelo e pesos de
-    # "lqr-rates"). O envio de telemetria acompanha a aquisição de 2 ms para a
-    # captura enxergar a taxa real.
+    # Candidatos do ensaio de taxa: filtro da haste em 10 Hz (rate 10),
+    # aquisição 2 ms e controle em 500 Hz/1 kHz com os ganhos calculados para
+    # cada período (mesmo modelo e pesos de "lqr-rates"). O envio de telemetria
+    # acompanha a aquisição de 2 ms para a captura enxergar a taxa real.
     "candidatos": (
         {"label": "A atual (NVS)", "settings": {}},
         {"label": "B controle 500 Hz",
@@ -229,31 +228,36 @@ class Capture:
             frames = getattr(self, kind)
             if not frames or frames[-1].time_us != value.time_us:
                 frames.append(value)
-        # ''dropped_samples'' da sessão é o contador cumulativo desde a conexão:
-        # somá-lo a cada poll multiplicava o número. Manter o maior valor lido.
+        # ''dropped_samples'' da sessão é cumulativo desde a conexão; manter o
+        # maior valor lido em vez de somar a cada poll.
         self.dropped_samples = max(self.dropped_samples, state.dropped_samples)
+
+
+def _fill_encoder_reading(reading, sample, name):
+    """Preenche a leitura gerada com os campos da amostra do encoder."""
+    reading.time_us = getattr(sample, f"{name}_time_us")
+    reading.angle_urad = round(getattr(sample, f"{name}_angle_rad") * 1e6)
+    reading.raw_angle_urad = round(getattr(sample, f"{name}_raw_angle_rad") * 1e6)
+    reading.error = getattr(sample, f"{name}_error")
+    reading.voltage_mv = getattr(sample, f"{name}_voltage_mv")
+    reading.reference.time_us = getattr(sample, f"{name}_i2c_time_us")
+    reading.reference.angle_urad = round(getattr(sample, f"{name}_i2c_angle_rad") * 1e6)
+    reading.reference.error = getattr(sample, f"{name}_i2c_error")
+    reading.reference.magnet_status = getattr(sample, f"{name}_i2c_magnet_status")
 
 
 def telemetry_frame(sample):
     """Quadro binário de telemetria a partir de uma amostra."""
-    readings = []
-    for name in ("pendulum", "motor"):
-        readings.extend((
-            getattr(sample, f"{name}_time_us"),
-            round(getattr(sample, f"{name}_angle_rad") * 1e6),
-            round(getattr(sample, f"{name}_raw_angle_rad") * 1e6),
-            getattr(sample, f"{name}_error"),
-            getattr(sample, f"{name}_voltage_mv"),
-            getattr(sample, f"{name}_i2c_time_us"),
-            round(getattr(sample, f"{name}_i2c_angle_rad") * 1e6),
-            getattr(sample, f"{name}_i2c_error"),
-            getattr(sample, f"{name}_i2c_magnet_status"),
-        ))
-    return frame_message(MSG_TELEMETRY, TELEMETRY.pack(
-        sample.sequence, sample.sample_sequence, sample.time_us,
-        int(sample.read_mode == "I2C"), *readings,
-        sample.pendulum_missed_periods, sample.motor_missed_periods,
-    ))
+    message = EncoderTelemetry()
+    message.sequence = sample.sequence
+    message.sample_sequence = sample.sample_sequence
+    message.time_us = sample.time_us
+    message.read_mode = int(sample.read_mode == "I2C")
+    _fill_encoder_reading(message.pendulum, sample, "pendulum")
+    _fill_encoder_reading(message.motor, sample, "motor")
+    message.pendulum_missed_periods = sample.pendulum_missed_periods
+    message.motor_missed_periods = sample.motor_missed_periods
+    return frame_message(MSG_TELEMETRY, message.encode())
 
 
 class SyntheticBoard:
@@ -525,9 +529,13 @@ class SyntheticBoard:
             self._current_q_ma + self._random.gauss(0.0, self._current_noise_ma))))
         speed_mrad_s = round(max(-32767.0, min(32767.0, self._wheel_speed_rad_s * 1000)))
         torque_unm = round(max(-32767.0, min(32767.0, 125.737 * current_q_ma)))
-        self._buffer.extend(frame_message(MSG_BURST, BURST.pack(
-            self._burst_sequence, time_us & 0xFFFFFFFF,
-            current_q_ma, speed_mrad_s, torque_unm)))
+        message = BurstTelemetry()
+        message.sequence = self._burst_sequence
+        message.time_us = time_us & 0xFFFFFFFF
+        message.current_q_ma = current_q_ma
+        message.speed_mrad_s = speed_mrad_s
+        message.torque_unm = torque_unm
+        self._buffer.extend(frame_message(MSG_BURST, message.encode()))
 
     def _emit_system_diagnostic(self, time_us):
         diagnostic = SystemDiagnostic(
@@ -621,11 +629,10 @@ def _validate_overrides(overrides):
     if unknown:
         raise ValueError(f"ajuste desconhecido: {', '.join(unknown)}")
     for name, value in overrides.items():
-        if name == "read_mode":
-            if value not in ("ANALOG", "I2C"):
-                raise ValueError("read_mode deve ser ANALOG ou I2C")
-        elif type(value) is not int:
+        if name != "read_mode" and type(value) is not int:
             raise ValueError(f"{name}: use um inteiro")
+        if name == "read_mode" and value not in ("ANALOG", "I2C"):
+            raise ValueError("read_mode deve ser ANALOG ou I2C")
     # Confere cedo contra os padrões para não abrir a serial com ajuste óbvio
     # inválido; a validação definitiva usa o conjunto ativo da placa no SET.
     try:

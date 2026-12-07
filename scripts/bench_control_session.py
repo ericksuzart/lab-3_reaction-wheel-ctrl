@@ -6,9 +6,9 @@ a GUI e não grava a NVS: os ajustes comparados vão por SET e são restaurados 
 final, junto com um DISABLE.
 
 Passos (--steps, padrão all):
-    verify      conecta, faz GET, confere o diagnóstico do sistema (P7:
-                control_work/foc_work, reset, heap/stack) e a telemetria;
-                falha com mensagem clara se o protocolo/versão não bater.
+    verify      conecta, faz GET, confere o diagnóstico do sistema
+                (control_work/foc_work, reset, heap/stack) e a telemetria,
+                relatando avisos quando algum quadro esperado não chega.
     baseline    captura idle nos ajustes atuais; com --spin, também captura com
                 a roda girando (MOTOR de velocidade conservador; exige Kt > 0).
     candidates  roda o preset candidatos (A atual, B/C 500 Hz/1 kHz, D/E
@@ -17,9 +17,11 @@ Passos (--steps, padrão all):
                 com os ganhos correspondentes) por SET, sem recompilar o
                 firmware; captura curta por taxa e grava rates/table.md com
                 jitter, intervalos do tick, períodos perdidos e trabalho no alvo.
-    burst       rajada de 2 kHz por config escolhida (--burst-configs), com a
-                telemetria de ângulos suspensa, e análise por bandas
-                (0-100/150-250/350-450/550-650 Hz).
+    burst       rajada de 2 kHz por config escolhida (--burst-configs), com
+                captura bruta em porta exclusiva (telemetria ligada) e análise
+                por bandas (0-100/150-250/350-450/550-650 Hz) em um único
+                trecho contínuo; lacunas ou saltos de timestamp dividem o
+                trecho e nunca são concatenados na FFT.
     report      grava RELATORIO.md + results.json.
 
 Uso na bancada (após gravar o firmware; GUI e outros monitores seriais fechados;
@@ -29,7 +31,7 @@ haste presa nos passos que acionam o motor):
     python3 -m scripts.bench_control_session --port /dev/ttyUSB0 \
         --output .cache/bench_control/sessao_pos_flash
 
-    # Só a verificação de boot/protocolo/P7 (rápido, motor parado)
+    # Só a verificação de boot/protocolo/diagnóstico (rápido, motor parado)
     python3 -m scripts.bench_control_session --port /dev/ttyUSB0 --steps verify
 
     # Baseline idle + spin (precisa de Kt > 0; haste presa)
@@ -56,8 +58,8 @@ haste presa nos passos que acionam o motor):
 
 Durações: --baseline-duration (padrão 30 s), --candidates-duration (20 s),
 --rates-duration (10 s por taxa do LQR), --burst-duration (2 s, a janela do
-firmware) e --settle (0,5 s). O relatório final tem as seções de verificação
-(P7), baseline, candidatos, rajada, taxa do LQR, trabalho no alvo e avisos de
+firmware) e --settle (0,5 s). O relatório final tem as seções de verificação,
+baseline, candidatos, rajada, taxa do LQR, trabalho no alvo e avisos de
 segurança.
 """
 
@@ -72,14 +74,17 @@ import sys
 import time
 
 from pendulum_bench.bench_metrics import comparison_table, markdown_tables, percentile
+from pendulum_bench.control import parse_burst
 from pendulum_bench.diagnostics import RESET_REASONS
-from pendulum_bench.protocol import DEFAULT_BAUD, VERSION
+from pendulum_bench.protocol import DEFAULT_BAUD, FrameDecoder, MSG_BURST
+from pendulum_bench.serial_io import open_serial
 from pendulum_bench.session import CONNECTION_CONNECTED
-from pendulum_bench.settings import validate_settings
+from pendulum_bench.settings import settings_command, validate_settings
 from scripts.benchmark_control import (
-    BURST_DURATION_S, POLL_INTERVAL_S, PRESETS, SCENARIOS,
+    BURST_DURATION_S, Capture, POLL_INTERVAL_S, PRESETS, SCENARIOS,
     _build_payload, _capture_window, _comparison_markdown, _connect, _drain,
-    _run_scenario, _send, _set_settings, _slug, _stop_motor, _write_capture,
+    _run_scenario, _send, _set_settings, _slug, _stop_motor, _wait_connected,
+    _write_capture,
 )
 
 
@@ -95,9 +100,22 @@ BURST_SERIES = (
     ("speed_mrad_s", "ω roda", "mrad/s", 1.0),
     ("torque_unm", "Torque", "mN·m", 0.001),
 )
+# Cadência da rajada do firmware: uma amostra a cada 500 us (2 kHz) durante a
+# janela de 2 s, independente do tick do FOC. O time_us é o relógio de
+# esp_timer truncado em 32 bits e a sequência avança mesmo quando a fila
+# descarta a amostra, então lacunas aparecem na sequência e nos timestamps.
+BURST_SAMPLE_PERIOD_US = 500.0
+BURST_CLOCK_WRAP = 1 << 32
+BURST_SEQUENCE_WRAP = 1 << 32
+# Tolerância temporal para manter duas amostras no mesmo trecho contínuo: o
+# intervalo precisa ficar dentro de 1,5 período do anterior.
+BURST_CONTINUITY_FACTOR = 1.5
+# Duração mínima de um trecho para a FFT: 0,25 s (500 amostras a 2 kHz) dá
+# resolução de 4 Hz e 137 ciclos na banda mais alta analisada (650 Hz).
+BURST_MIN_SEGMENT_S = 0.25
 CONNECT_HINT = (
-    "Confirme o firmware gravado (protocolo v{VERSION}), a porta serial e que a GUI "
-    "ou outro monitor não estão abertos."
+    "Confirme o firmware gravado, a porta serial e que a GUI ou outro monitor "
+    "não estão abertos."
 )
 
 
@@ -194,7 +212,7 @@ def _connect_with_hint(port, baud, synthetic, board):
     try:
         return _connect(port, baud, synthetic, board)
     except (RuntimeError, OSError) as error:
-        raise RuntimeError(f"{error}. {CONNECT_HINT.format(VERSION=VERSION)}") from error
+        raise RuntimeError(f"{error}. {CONNECT_HINT}") from error
 
 
 def _reset_reason(code):
@@ -206,7 +224,12 @@ def _reset_reason(code):
 
 
 def _i2c_cadence(samples, name):
-    """Repetições da referência I2C por aquisição; ~4 no modo analógico (P3)."""
+    """Repetições da referência I2C por aquisição.
+
+    No modo analógico com período >= 2 ms, a referência atualiza no passe a cada
+    quatro amostras (fora da conferência de CONF); abaixo de 2 ms, segue a grade
+    de 100 ms quando há folga.
+    """
     seen, stamps = set(), []
     for sample in samples:
         stamp = getattr(sample, f"{name}_time_us")
@@ -238,7 +261,7 @@ def _i2c_cadence_all(samples):
 
 
 def run_verify(session, settings, *, port, synthetic, timeout_s=4.0):
-    """Lê GET, telemetria e diagnóstico do sistema; falha clara sem protocolo."""
+    """Aguarda telemetria e diagnóstico do sistema e relata avisos de ausência."""
     deadline_s = time.monotonic() + timeout_s
     state = session.state
     while time.monotonic() < deadline_s:
@@ -255,12 +278,11 @@ def run_verify(session, settings, *, port, synthetic, timeout_s=4.0):
         warnings.append("Nenhuma amostra de telemetria recebida; confira o envio de ângulos.")
     if system is None:
         warnings.append(
-            "Diagnóstico do sistema (P7) não chegou; firmware anterior ao P7 ou incompatível "
-            "com o protocolo v" + str(VERSION) + ".")
+            "Diagnóstico do sistema não chegou; firmware incompatível.")
     else:
         if system.control_work_max_us == 0 or system.foc_work_max_us == 0:
             warnings.append(
-                "control_work_max_us/foc_work_max_us zerados no diagnóstico; confira o P7 no firmware.")
+                "control_work_max_us/foc_work_max_us zerados no diagnóstico do sistema.")
         if system.reset_reason not in (1,):
             warnings.append(
                 f"Último reset: {_reset_reason(system.reset_reason)}; esperado energização após o flash.")
@@ -270,7 +292,6 @@ def run_verify(session, settings, *, port, synthetic, timeout_s=4.0):
         warnings.append(
             "torque_constant_unm_a = 0; cenários spin/rajada não podem acionar o motor.")
     return {
-        "protocol_version": VERSION,
         "port": "sintetica" if synthetic else port,
         "connected": state.connection == CONNECTION_CONNECTED,
         "board_reset_count": state.board_reset_count,
@@ -701,10 +722,10 @@ def _fft_in_place(real, imag):
 
 
 def _windowed_spectrum(values, rate_hz):
-    """Espectro de amplitudes de pico, contagem e dados da janela Hann."""
+    """Espectro de amplitudes de pico, tamanho da FFT e dados da janela Hann."""
     count = len(values)
     if count < 4 or rate_hz <= 0:
-        return [], count, 0.0, 0.0
+        return [], 0, 0.0, 0.0
     window = _hann_window(count)
     window_sum = sum(window)
     window_energy = sum(value * value for value in window)
@@ -718,19 +739,21 @@ def _windowed_spectrum(values, rate_hz):
     scale = 2.0 / window_sum if window_sum else 0.0
     spectrum = [(index * rate_hz / size, scale * math.hypot(real[index], imag[index]))
                 for index in range(1, size // 2 + 1)]
-    return spectrum, count, window_sum, window_energy
+    return spectrum, size, window_sum, window_energy
 
 
-def band_rms(spectrum, low_hz, high_hz, *, count, window_sum, window_energy):
+def band_rms(spectrum, low_hz, high_hz, *, size, window_sum, window_energy):
     """RMS na banda a partir do espectro janelado (potência da janela Hann)."""
-    if not count or not window_energy:
+    if not size or not window_energy:
         return 0.0
     total = 0.0
     for frequency, amplitude in spectrum:
         if low_hz <= frequency < high_hz:
             total += amplitude * amplitude
-    # amplitude = 2|X|/soma_janela; a potência média usa a energia da janela.
-    return math.sqrt(total * window_sum * window_sum / (2.0 * count * window_energy))
+    # amplitude = 2|X|/soma_janela; a potência média usa a energia da janela e o
+    # tamanho real da FFT. Dividir pela contagem subestimaria o divisor quando
+    # o trecho é menor que a potência de dois seguinte (zero-padding).
+    return math.sqrt(total * window_sum * window_sum / (2.0 * size * window_energy))
 
 
 def _top_peaks(spectrum, count=4, min_hz=20.0, spacing_hz=5.0):
@@ -751,13 +774,13 @@ def _analyze_series(values, rate_hz):
         return None
     average = statistics.fmean(values)
     centered = [value - average for value in values]
-    spectrum, count, window_sum, window_energy = _windowed_spectrum(centered, rate_hz)
+    spectrum, size, window_sum, window_energy = _windowed_spectrum(centered, rate_hz)
     bands = {}
     for low_hz, high_hz in BURST_BANDS:
         if low_hz < rate_hz / 2.0:
             bands[f"{low_hz:g}-{high_hz:g}"] = band_rms(
                 spectrum, low_hz, min(high_hz, rate_hz / 2.0),
-                count=count, window_sum=window_sum, window_energy=window_energy)
+                size=size, window_sum=window_sum, window_energy=window_energy)
     return {
         "count": len(values),
         "mean": average,
@@ -768,49 +791,156 @@ def _analyze_series(values, rate_hz):
     }
 
 
-def _burst_rate(frames):
+def _burst_intervals_us(frames):
+    """Intervalos desembrulhados entre quadros consecutivos da rajada."""
     intervals = []
     for before, after in zip(frames, frames[1:]):
-        interval = (after.time_us - before.time_us) % 2**32
-        if 0 < interval < 1_000_000:
-            intervals.append(interval)
+        delta = (after.time_us - before.time_us) % BURST_CLOCK_WRAP
+        # Um salto para trás não é volta válida do relógio: o trecho é cortado
+        # como descontinuidade temporal.
+        if 0 < delta <= BURST_CLOCK_WRAP // 2:
+            intervals.append(delta)
+    return intervals
+
+
+def _burst_elapsed_us(frames):
+    """Instantes relativos ao primeiro quadro, desfazendo a volta do relógio."""
+    times = [0]
+    for before, after in zip(frames, frames[1:]):
+        delta = (after.time_us - before.time_us) % BURST_CLOCK_WRAP
+        if delta > BURST_CLOCK_WRAP // 2:
+            delta = 0
+        times.append(times[-1] + delta)
+    return times
+
+
+def _burst_rate(frames):
+    """Taxa média pelos intervalos entre quadros, desfazendo o wrap de 32 bits.
+
+    A média preserva a cadência quando o tick do FOC quantiza os timestamps em
+    dois valores simétricos (por exemplo, 429 e 571 us em torno de 500 us); a
+    mediana cairia em um dos lados e inventaria uma taxa menor. Lacunas
+    continuam contadas pela sequência em _burst_sequence_gaps().
+    """
+    intervals = _burst_intervals_us(frames)
     if not intervals:
         return None, None
-    median_us = statistics.median(intervals)
-    return (1e6 / median_us if median_us else None), median_us
+    mean_us = statistics.mean(intervals)
+    return (1e6 / mean_us if mean_us else None), mean_us
+
+
+def _burst_sequence_gaps(frames):
+    """Períodos perdidos informados pela sequência, desfazendo o wrap de 32 bits."""
+    gaps = 0
+    for before, after in zip(frames, frames[1:]):
+        step = (after.sequence - before.sequence) % BURST_SEQUENCE_WRAP
+        if 1 < step <= BURST_SEQUENCE_WRAP // 2:
+            gaps += step - 1
+    return gaps
+
+
+def _burst_segment_ranges(frames, times_us):
+    """Faixas de índices em que sequência e timestamp são contínuos."""
+    max_step_us = BURST_CONTINUITY_FACTOR * BURST_SAMPLE_PERIOD_US
+    ranges = [[0]]
+    for index in range(1, len(frames)):
+        step = (frames[index].sequence - frames[index - 1].sequence) % BURST_SEQUENCE_WRAP
+        delta_us = times_us[index] - times_us[index - 1]
+        if step == 1 and 0 < delta_us <= max_step_us:
+            ranges[-1].append(index)
+            continue
+        ranges.append([index])
+    return ranges
+
+
+def _burst_segment_entry(number, indices, frames, times_us):
+    """Resumo de um trecho contínuo da rajada para o relatório."""
+    first, last = indices[0], indices[-1]
+    intervals = [times_us[index + 1] - times_us[index] for index in range(first, last)]
+    duration_s = (times_us[last] - times_us[first] + BURST_SAMPLE_PERIOD_US) / 1e6
+    return {
+        "index": number,
+        "first_sequence": frames[first].sequence,
+        "last_sequence": frames[last].sequence,
+        "count": len(indices),
+        "duration_s": duration_s,
+        "rate_hz": (1e6 / statistics.median(intervals)) if intervals else None,
+        "usable": duration_s >= BURST_MIN_SEGMENT_S,
+    }
 
 
 def analyze_burst(frames, *, control_period_us=5000.0):
-    """Resumo, lacunas e bandas espectrais da rajada de 2 kHz."""
+    """Resumo, trechos contínuos e bandas espectrais da rajada de 2 kHz.
+
+    A captura é dividida em trechos contínuos por lacuna de sequência ou
+    descontinuidade de timestamp (a volta do relógio de 32 bits é desfeita). O
+    espectro usa apenas o trecho contínuo mais longo com duração suficiente;
+    trechos distintos nunca são concatenados. Contagem e duração da captura
+    completa são mantidas mesmo quando nenhum trecho serve para análise.
+    """
     frames = list(frames)
+    expected_rate_hz = 1e6 / BURST_SAMPLE_PERIOD_US
+    control_hz = (1e6 / control_period_us) if control_period_us else None
     if not frames:
         return {"count": 0, "rate_hz": None, "duration_s": 0.0, "sequence_gaps": 0,
-                "gap_fraction": 0.0, "series": {}, "control_hz": None,
+                "gap_fraction": 0.0, "expected_rate_hz": expected_rate_hz,
+                "segments": [], "spectrum": None, "series": {},
+                "control_hz": control_hz,
                 "warnings": ["Nenhum quadro de rajada recebido."]}
-    rate_hz, median_us = _burst_rate(frames)
-    sequences = [frame.sequence for frame in frames]
-    gaps = sum(max(0, after - before - 1) for before, after in zip(sequences, sequences[1:]))
+    times_us = _burst_elapsed_us(frames)
+    rate_hz, _median_us = _burst_rate(frames)
+    gaps = _burst_sequence_gaps(frames)
     expected = len(frames) + gaps
-    duration_s = ((len(frames) - 1) * median_us / 1e6) if median_us else 0.0
+    duration_s = (times_us[-1] - times_us[0] + BURST_SAMPLE_PERIOD_US) / 1e6
+    ranges = _burst_segment_ranges(frames, times_us)
+    segments = [_burst_segment_entry(number + 1, indices, frames, times_us)
+                for number, indices in enumerate(ranges)]
+
     warnings = []
     if rate_hz is None:
         warnings.append("Timestamps da rajada sem intervalo positivo; espectro não calculado.")
+    elif abs(rate_hz - expected_rate_hz) > 0.1 * expected_rate_hz:
+        warnings.append(f"Cadência medida {rate_hz:.0f} Hz difere da esperada "
+                        f"{expected_rate_hz:.0f} Hz (2 kHz); confira o firmware gravado.")
     if expected and gaps / expected > 0.01:
         warnings.append(f"Lacunas de sequência na rajada: {gaps} de {expected} quadros (> 1%).")
-    series = {}
-    if rate_hz:
+
+    usable = [segment for segment in segments if segment["usable"]]
+    series, spectrum = {}, None
+    if usable:
+        selected = max(usable, key=lambda segment: (segment["duration_s"], segment["count"]))
+        indices = ranges[selected["index"] - 1]
+        spectrum = {
+            "segment": selected["index"],
+            "first_sequence": selected["first_sequence"],
+            "last_sequence": selected["last_sequence"],
+            "count": selected["count"],
+            "duration_s": selected["duration_s"],
+            "rate_hz": selected["rate_hz"] or expected_rate_hz,
+        }
         for name, _label, _unit, _scale in BURST_SERIES:
-            analyzed = _analyze_series([getattr(frame, name) for frame in frames], rate_hz)
+            analyzed = _analyze_series([getattr(frames[index], name) for index in indices],
+                                       spectrum["rate_hz"])
             if analyzed is not None:
                 series[name] = analyzed
+    else:
+        warnings.append(f"Nenhum trecho contínuo de {BURST_MIN_SEGMENT_S:g} s; espectro não "
+                        "calculado (contagem e duração da captura preservadas).")
+    if len(segments) > 1:
+        used = (f"espectro no trecho {spectrum['segment']}" if spectrum
+                else "nenhum trecho serve para o espectro")
+        warnings.append(f"Captura dividida em {len(segments)} trechos contínuos; {used}.")
     return {
         "count": len(frames),
         "rate_hz": rate_hz,
         "duration_s": duration_s,
         "sequence_gaps": gaps,
         "gap_fraction": (gaps / expected) if expected else 0.0,
+        "expected_rate_hz": expected_rate_hz,
+        "segments": segments,
+        "spectrum": spectrum,
         "series": series,
-        "control_hz": (1e6 / control_period_us) if control_period_us else None,
+        "control_hz": control_hz,
         "warnings": warnings,
     }
 
@@ -841,23 +971,100 @@ def burst_band_deltas(runs, reference_label):
     return deltas
 
 
+def _raw_burst_capture(port, *, duration_s, baud=DEFAULT_BAUD, open_connection=open_serial):
+    """Dispara BURST numa porta exclusiva e devolve os bytes crus da janela.
+
+    A sessão em tempo real decodifica cada quadro e compete com a interface;
+    na rajada de 2 kHz ela perde parte dos quadros. A captura exclusiva lê
+    blocos grandes e deixa a decodificação para depois. O pacote BURST é
+    escrito antes da primeira leitura, então os primeiros quadros ficam no
+    buffer do sistema e entram na captura.
+    """
+    connection = open_connection(port, baud)
+    try:
+        # Um timeout curto devolve o controle ao Python a cada milissegundo,
+        # antes de o buffer do sistema encher durante a rajada de 2 kHz.
+        connection.timeout = 0.001
+        packet = settings_command(1, "BURST")
+        if connection.write(packet) != len(packet):
+            raise OSError("O comando BURST não foi transmitido por completo")
+        data = bytearray()
+        deadline_s = time.monotonic() + duration_s
+        while time.monotonic() < deadline_s:
+            chunk = connection.read(65536)
+            if chunk:
+                data.extend(chunk)
+        return bytes(data)
+    finally:
+        connection.close()
+
+
+def _parse_raw_burst(raw):
+    """Decodifica somente os quadros de rajada de uma captura serial crua."""
+    decoder = FrameDecoder()
+    samples = []
+    for kind, payload in decoder.feed(raw):
+        if kind != MSG_BURST:
+            continue
+        sample = parse_burst(payload)
+        if sample is not None:
+            samples.append(sample)
+    return samples
+
+
 def _capture_burst(session, *, label, settings, speed_rad_s, settle_s, duration_s,
                    synthetic, port, overrides, output_dir):
-    """Suspende a telemetria, gira a roda, dispara BURST e captura a janela."""
-    burst_settings = _set_settings(session, replace(settings, telemetry_enabled=0))
+    """Gira a roda, dispara BURST e captura a janela da rajada.
+
+    Na placa real a janela é lida numa porta exclusiva, em blocos grandes, e
+    decodificada depois; a sessão em tempo real não acompanha 2 kHz sem perder
+    quadros. A placa sintética usa o caminho em memória com a telemetria de
+    ângulos desligada.
+    """
     actions = []
-    try:
-        actions = _run_scenario(session, "spin", burst_settings, speed_rad_s, 0.5)
-        _drain(session, settle_s)
-        actions.append(_send(session, "BURST"))
-        stats_start = session.poll().stats
-        capture = _capture_window(session, duration_s)
-        stats_end = session.poll().stats
-    finally:
+    capture = Capture()
+    stats_start = session.poll().stats
+    if synthetic:
+        burst_settings = _set_settings(session, replace(settings, telemetry_enabled=0))
         try:
-            _set_settings(session, settings)
-        except (OSError, RuntimeError, ValueError):
-            pass
+            actions = _run_scenario(session, "spin", burst_settings, speed_rad_s, 0.5)
+            _drain(session, settle_s)
+            actions.append(_send(session, "BURST"))
+            capture = _capture_window(session, duration_s)
+        finally:
+            try:
+                _set_settings(session, settings)
+            except (OSError, RuntimeError, ValueError):
+                pass
+    else:
+        port_name = port or session.port
+        if not port_name:
+            raise RuntimeError("Porta serial desconhecida; use --port para a captura da rajada")
+        try:
+            # Mantém a telemetria ligada na captura bruta em porta exclusiva
+            # para evitar perda de quadros da rajada no enlace.
+            actions = _run_scenario(session, "spin", settings, speed_rad_s, 0.5)
+            _drain(session, settle_s)
+        finally:
+            session.close()
+        try:
+            raw = _raw_burst_capture(port_name, duration_s=duration_s + 0.2)
+        finally:
+            try:
+                session.start()
+                _wait_connected(session)
+                _set_settings(session, settings)
+                _stop_motor(session)
+            except (OSError, RuntimeError, ValueError):
+                pass
+        samples = _parse_raw_burst(raw)
+        capture = Capture(burst=samples)
+        actions.append({
+            "action": "BURST",
+            "status": "enviado",
+            "message": "Captura bruta de 2 kHz na porta exclusiva.",
+        })
+    stats_end = session.poll().stats
     payload = _build_payload(
         label=label, scenario="spin", synthetic=synthetic, port=port,
         duration_s=duration_s, settle_s=settle_s, overrides=overrides,
@@ -934,7 +1141,6 @@ def _verify_markdown(verify):
     filter_label = (f"{'IIR' if filter_type == 0 else 'FIR'} {settings.get('filter_order')}"
                     if filter_type is not None else "—")
     rows = [
-        ["Versão do protocolo", f"v{verify.get('protocol_version')}"],
         ["Porta", verify.get("port") or "—"],
         ["Telemetria recebida", "sim" if verify.get("telemetry_ok") else "NÃO"],
         ["Último reset", verify.get("reset_reason") or "—"],
@@ -1049,15 +1255,40 @@ def _burst_summary_rows(burst):
     rows = []
     for run in burst.get("runs") or []:
         analysis = run.get("analysis") or {}
+        spectrum = analysis.get("spectrum") or {}
         rows.append([
             run.get("label"),
             _number(analysis.get("count"), 0),
             _number(analysis.get("rate_hz"), 1),
             _number(analysis.get("duration_s"), 2),
             _number(analysis.get("control_hz"), 1),
+            _number(len(analysis.get("segments") or []), 0),
+            _number(spectrum.get("segment"), 0),
+            _number(spectrum.get("count"), 0),
+            _number(spectrum.get("duration_s"), 2),
             _number(analysis.get("sequence_gaps"), 0),
             _number((analysis.get("gap_fraction") or 0.0) * 100, 2),
         ])
+    return rows
+
+
+def _burst_segment_rows(runs):
+    rows = []
+    for run in runs:
+        spectrum = _get(run, "analysis", "spectrum") or {}
+        for segment in _get(run, "analysis", "segments") or []:
+            used = spectrum.get("segment") == segment.get("index")
+            rows.append([
+                run.get("label"),
+                segment.get("index"),
+                segment.get("first_sequence"),
+                segment.get("last_sequence"),
+                segment.get("count"),
+                _number(segment.get("duration_s"), 2),
+                _number(segment.get("rate_hz"), 1),
+                "sim" if segment.get("usable") else "não",
+                "FFT" if used else "",
+            ])
     return rows
 
 
@@ -1092,7 +1323,18 @@ def _burst_markdown(burst):
     lines += ["### Resumo da rajada", ""]
     lines += [_table(
         ["Configuração", "Quadros", "Taxa (Hz)", "Duração (s)", "Controle (Hz)",
+         "Trechos", "Trecho FFT", "Quadros trecho", "Trecho (s)",
          "Lacunas seq.", "Lacunas (%)"], _burst_summary_rows(burst)), ""]
+    segment_rows = _burst_segment_rows(burst.get("runs") or [])
+    if segment_rows:
+        lines += ["### Trechos contínuos da rajada", "",
+                  "O espectro usa apenas o trecho contínuo mais longo com duração de pelo "
+                  f"menos {BURST_MIN_SEGMENT_S:g} s. Trechos separados por lacuna de sequência "
+                  "ou por descontinuidade de timestamp não são concatenados; a volta do "
+                  "relógio de 32 bits é desfeita antes da checagem.", ""]
+        lines += [_table(["Configuração", "Trecho", "Seq. inicial", "Seq. final", "Quadros",
+                          "Duração (s)", "Taxa (Hz)", "Usável", "Espectro"],
+                         segment_rows), ""]
     for series, label, unit, scale in BURST_SERIES:
         lines += [f"### Bandas de {label} ({unit})", ""]
         lines += [_table(["Configuração"] + [f"{band} Hz" for band in BAND_KEYS],
@@ -1153,12 +1395,11 @@ def build_report_markdown(results):
         "# Sessão de bancada pós-flash",
         "",
         f"- Fonte: {source}",
-        f"- Protocolo: v{results.get('protocol_version')}",
         f"- Gerado: {results.get('generated_utc')}",
         f"- Passos: {', '.join(results.get('steps') or [])}",
         f"- Saída: {results.get('output_dir') or '—'}",
         "",
-        "## 1. Verificação de boot, protocolo e diagnóstico (P7)",
+        "## 1. Verificação de boot, protocolo e diagnóstico do sistema",
         "",
     ]
     verify = results.get("verify")
@@ -1173,7 +1414,8 @@ def build_report_markdown(results):
         lines += [
             "Nota: a taxa efetiva dos encoders é limitada pela cadência da telemetria; "
             "a aquisição real aparece nos contadores de períodos perdidos do firmware. "
-            "No modo analógico, a cadência I2C esperada é ~4,00 amostras por leitura (P3).",
+            "No modo analógico com período >= 2 ms, a cadência I2C esperada é ~4,00 amostras por leitura "
+            "(abaixo de 2 ms, a referência segue a grade de 100 ms).",
             "",
         ]
     else:
@@ -1188,7 +1430,7 @@ def build_report_markdown(results):
     lines += _burst_markdown(results.get("burst"))
     lines += ["## 5. Taxa do LQR", ""]
     lines += _rates_markdown(results.get("rates"))
-    lines += ["## 6. Trabalho no alvo (P7) e taxas", ""]
+    lines += ["## 6. Trabalho no alvo e taxas", ""]
     work_rows = _work_rows(results)
     if work_rows:
         lines += _work_markdown(results)
@@ -1255,7 +1497,7 @@ def _baseline_checks(entry):
         repeats = cadence.get("median_repeats")
         if repeats is not None and not 3.5 <= repeats <= 4.5:
             warnings.append(f"{entry.get('label')}: cadência I2C da haste {repeats:.2f} "
-                            "(esperado ~4,00 no modo analógico; confira o P3).")
+                            "(esperado ~4,00 no modo analógico com período >= 2 ms; confira a referência I2C).")
     return warnings
 
 
@@ -1268,12 +1510,16 @@ def _burst_checks(run):
         warnings.append(f"rajada {run.get('label')}: poucos quadros "
                         f"({analysis.get('count')}) para o espectro.")
     rate = analysis.get("rate_hz")
-    if rate is not None and rate < 500:
-        warnings.append(f"rajada {run.get('label')}: taxa {rate:.0f} Hz abaixo do esperado "
-                        "para o tick do FOC.")
+    expected = analysis.get("expected_rate_hz") or 2000.0
+    if rate is not None and abs(rate - expected) > 0.1 * expected:
+        warnings.append(f"rajada {run.get('label')}: taxa medida {rate:.0f} Hz diferente da "
+                        f"esperada {expected:.0f} Hz (2 kHz); confira o firmware gravado.")
     if (analysis.get("gap_fraction") or 0.0) > 0.01:
         warnings.append(f"rajada {run.get('label')}: {analysis['gap_fraction'] * 100:.2f}% "
                         "de lacunas de sequência.")
+    if not analysis.get("spectrum"):
+        warnings.append(f"rajada {run.get('label')}: espectro não calculado; nenhum trecho "
+                        f"contínuo de {BURST_MIN_SEGMENT_S:g} s.")
     duration = analysis.get("duration_s") or 0.0
     if 0 < duration < BURST_DURATION_S * 0.9:
         warnings.append(f"rajada {run.get('label')}: captura de {duration:.2f} s menor que "
@@ -1330,7 +1576,6 @@ def run_session(*, port=None, baud=DEFAULT_BAUD, synthetic=False, steps=None,
     results = {
         "schema": SCHEMA,
         "synthetic": synthetic,
-        "protocol_version": VERSION,
         "steps": list(steps),
         "generated_utc": _utc_now(),
         "port": "sintetica" if synthetic else port,
@@ -1343,8 +1588,7 @@ def run_session(*, port=None, baud=DEFAULT_BAUD, synthetic=False, steps=None,
         initial_settings = session.state.active_settings
         results["initial_settings"] = asdict(initial_settings)
         if progress:
-            progress(f"conectado em {results['port'] or 'porta detectada'}; "
-                     f"protocolo v{VERSION}")
+            progress(f"conectado em {results['port'] or 'porta detectada'}")
         if "verify" in steps:
             results["verify"] = run_verify(session, initial_settings,
                                            port=results["port"], synthetic=synthetic)
@@ -1365,58 +1609,55 @@ def run_session(*, port=None, baud=DEFAULT_BAUD, synthetic=False, steps=None,
                     speed_rad_s=spin_speed_rad_s, spin=spin, synthetic=synthetic,
                     port=results["port"], output_dir=output_dir, progress=progress),
                 progress)
-        if "candidates" in steps:
-            if candidates:
-                results["candidates"] = _run_step(
-                    "candidates", errors,
-                    lambda: run_candidates(
-                        session, initial_settings=initial_settings, configs=candidates,
-                        scenario=candidates_scenario, duration_s=candidates_duration_s,
-                        settle_s=settle_s, speed_rad_s=spin_speed_rad_s,
-                        synthetic=synthetic, port=results["port"],
-                        output_dir=output_dir, progress=progress),
-                    progress)
-            else:
-                results["candidates"] = {"sort_by": "label", "rows": [], "runs": [],
-                                         "errors": [], "directory": None}
-        if "rates" in steps:
-            if rates:
-                results["rates"] = _run_step(
-                    "rates", errors,
-                    lambda: run_rates(
-                        session, initial_settings=initial_settings, configs=rates,
-                        scenario=rates_scenario, duration_s=rates_duration_s,
-                        settle_s=settle_s, speed_rad_s=spin_speed_rad_s,
-                        synthetic=synthetic, port=results["port"],
-                        output_dir=output_dir, progress=progress),
-                    progress)
-            else:
-                results["rates"] = {"scenario": rates_scenario,
-                                    "duration_s": rates_duration_s,
-                                    "settle_s": settle_s, "rows": [], "runs": [],
-                                    "errors": [], "directory": None}
-        if "burst" in steps:
-            if not bursts:
-                results["burst"] = {"reference": None, "runs": [], "deltas": {},
-                                    "errors": [], "directory": None}
-            elif initial_settings.torque_constant_unm_a <= 0:
-                results["burst"] = {
-                    "reference": None, "runs": [], "deltas": {}, "directory": None,
-                    "errors": [{"step": "burst",
-                                "error": "a rajada gira a roda e exige "
-                                         "torque_constant_unm_a > 0; identifique o motor "
-                                         "e alinhe antes de rodar"}],
-                }
-            else:
-                results["burst"] = _run_step(
-                    "burst", errors,
-                    lambda: run_burst(
-                        session, initial_settings=initial_settings, configs=bursts,
-                        speed_rad_s=spin_speed_rad_s, settle_s=settle_s,
-                        duration_s=burst_duration_s, synthetic=synthetic,
-                        port=results["port"], output_dir=output_dir,
-                        reference=burst_reference, progress=progress),
-                    progress)
+        if "candidates" in steps and candidates:
+            results["candidates"] = _run_step(
+                "candidates", errors,
+                lambda: run_candidates(
+                    session, initial_settings=initial_settings, configs=candidates,
+                    scenario=candidates_scenario, duration_s=candidates_duration_s,
+                    settle_s=settle_s, speed_rad_s=spin_speed_rad_s,
+                    synthetic=synthetic, port=results["port"],
+                    output_dir=output_dir, progress=progress),
+                progress)
+        elif "candidates" in steps:
+            results["candidates"] = {"sort_by": "label", "rows": [], "runs": [],
+                                     "errors": [], "directory": None}
+        if "rates" in steps and rates:
+            results["rates"] = _run_step(
+                "rates", errors,
+                lambda: run_rates(
+                    session, initial_settings=initial_settings, configs=rates,
+                    scenario=rates_scenario, duration_s=rates_duration_s,
+                    settle_s=settle_s, speed_rad_s=spin_speed_rad_s,
+                    synthetic=synthetic, port=results["port"],
+                    output_dir=output_dir, progress=progress),
+                progress)
+        elif "rates" in steps:
+            results["rates"] = {"scenario": rates_scenario,
+                                "duration_s": rates_duration_s,
+                                "settle_s": settle_s, "rows": [], "runs": [],
+                                "errors": [], "directory": None}
+        if "burst" in steps and not bursts:
+            results["burst"] = {"reference": None, "runs": [], "deltas": {},
+                                "errors": [], "directory": None}
+        elif "burst" in steps and initial_settings.torque_constant_unm_a <= 0:
+            results["burst"] = {
+                "reference": None, "runs": [], "deltas": {}, "directory": None,
+                "errors": [{"step": "burst",
+                            "error": "a rajada gira a roda e exige "
+                                     "torque_constant_unm_a > 0; identifique o motor "
+                                     "e alinhe antes de rodar"}],
+            }
+        elif "burst" in steps:
+            results["burst"] = _run_step(
+                "burst", errors,
+                lambda: run_burst(
+                    session, initial_settings=initial_settings, configs=bursts,
+                    speed_rad_s=spin_speed_rad_s, settle_s=settle_s,
+                    duration_s=burst_duration_s, synthetic=synthetic,
+                    port=results["port"], output_dir=output_dir,
+                    reference=burst_reference, progress=progress),
+                progress)
     finally:
         _restore_session(session, initial_settings)
         session.close()
@@ -1446,7 +1687,6 @@ def _summary(results):
         "schema": results.get("schema"),
         "output_dir": results.get("output_dir"),
         "steps": results.get("steps"),
-        "protocol_version": results.get("protocol_version"),
         "verify": {
             "telemetry_ok": verify.get("telemetry_ok"),
             "reset_reason": verify.get("reset_reason"),
@@ -1464,7 +1704,9 @@ def _summary(results):
                   for run in (results.get("rates") or {}).get("runs") or []],
         "burst": [{"label": run.get("label"),
                    "frames": _get(run, "analysis", "count"),
-                   "rate_hz": _get(run, "analysis", "rate_hz")}
+                   "rate_hz": _get(run, "analysis", "rate_hz"),
+                   "segments": len(_get(run, "analysis", "segments") or []),
+                   "spectrum_segment": _get(run, "analysis", "spectrum", "segment")}
                   for run in burst.get("runs") or []],
         "warnings": results.get("warnings") or [],
         "errors": results.get("errors") or [],

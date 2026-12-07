@@ -1,4 +1,4 @@
-"""Gêmeo digital: quadros, ao vivo, replay, simulação e comparação."""
+"""Gêmeo digital: quadros, ao vivo, replay e vista."""
 
 import json
 import math
@@ -12,7 +12,7 @@ import dearpygui.dearpygui as dpg
 
 from pendulum_bench import TelemetrySample
 from pendulum_bench.control import BalanceStatus, ControlStatus
-from pendulum_bench.model import ActuatorModel, PlantModel
+from pendulum_bench.model import ActuatorModel
 from pendulum_bench.recording import Recording, RecordingEvent, load_recording
 from pendulum_bench.settings import BenchSettings, SettingsReply
 from pendulum_bench.twin import (
@@ -23,16 +23,13 @@ from pendulum_bench.twin import (
     QUALITY_STALE,
     SOURCE_COMMANDED,
     SOURCE_ESTIMATED,
-    SOURCE_HYPOTHESIS,
     SOURCE_MEASURED,
-    SOURCE_SIMULATED,
     FrameBuilder,
     FrameSources,
     TwinFrame,
     TwinLive,
     TwinReplay,
-    compare_trajectories,
-    simulate,
+    direction_from_settings,
 )
 from pendulum_bench.twin_panel import TwinPanel
 from pendulum_bench.twin_view import TwinView, _layout, _mirrored_point
@@ -58,11 +55,10 @@ dpg.destroy_context()
 
 
 def measure_text_sizes(texts):
-    """Mede o texto com a fonte do Dear PyGui em um processo isolado.
+    """Mede o texto com a fonte do Dear PyGui em um subprocesso próprio.
 
-    O discover completo acumula contextos DPG; renderizar um frame no contexto
-    corrente causa segfault (DPG 2.3). A medição real da fonte roda em um
-    processo próprio, sem reduzir a verificação de largura/altura dos rótulos.
+    Executa a renderização em um contexto Dear PyGui isolado do processo de
+    testes, mantendo a verificação real de largura e altura dos rótulos.
     """
     result = subprocess.run(
         [sys.executable, "-c", _TEXT_MEASURE_CODE],
@@ -74,15 +70,6 @@ def measure_text_sizes(texts):
     )
     return json.loads(result.stdout)
 
-
-def make_plant(direction=1):
-    return PlantModel.from_measurements(
-        pendulum_inertia_kg_m2=0.005,
-        wheel_inertia_kg_m2=0.001,
-        gravity_torque_nm=0.3,
-        wheel_damping_nm_s=0.0004,
-        direction=direction,
-    )
 
 
 def make_actuator():
@@ -144,10 +131,10 @@ def control(
 
 
 class FrameBuilderTests(unittest.TestCase):
-    def test_relative_and_absolute_speeds_follow_model_direction(self):
+    def test_relative_and_absolute_speeds_follow_explicit_direction(self):
         for direction, expected in ((1, 6.0), (-1, 4.0)):
             with self.subTest(direction=direction):
-                builder = FrameBuilder(make_plant(direction))
+                builder = FrameBuilder(direction=direction)
                 frame = builder.build(
                     time_us=1000,
                     pendulum_angle_rad=0.01,
@@ -159,8 +146,25 @@ class FrameBuilderTests(unittest.TestCase):
                 self.assertAlmostEqual(frame.wheel_speed_absolute_rad_s, expected)
                 self.assertEqual(frame.sources.speed, SOURCE_ESTIMATED)
 
+    def test_absolute_speed_is_unknown_without_direction(self):
+        frame = FrameBuilder().build(
+            time_us=1000,
+            pendulum_angle_rad=0.01,
+            wheel_angle_rad=0.02,
+            pendulum_speed_rad_s=1.0,
+            wheel_speed_relative_rad_s=5.0,
+        )
+        self.assertIsNone(frame.wheel_speed_absolute_rad_s)
+
+    def test_direction_comes_from_the_active_lqr_angle_gain(self):
+        for gain, expected in ((-1, 1), (0, -1), (1000, -1)):
+            with self.subTest(gain=gain):
+                settings = replace(BenchSettings(), lqr_angle_gain_micro=gain)
+                self.assertEqual(direction_from_settings(settings), expected)
+        self.assertIsNone(direction_from_settings(None))
+
     def test_unwrap_across_zero_does_not_produce_a_fake_turn(self):
-        builder = FrameBuilder(make_plant())
+        builder = FrameBuilder(direction=1)
         first = builder.build(time_us=0, pendulum_angle_rad=6.28, wheel_angle_rad=6.28)
         second = builder.build(time_us=10000, pendulum_angle_rad=0.01, wheel_angle_rad=0.02)
         self.assertAlmostEqual(first.pendulum_angle_rad, -0.0031853, places=6)
@@ -169,7 +173,7 @@ class FrameBuilderTests(unittest.TestCase):
         self.assertGreater(second.wheel_speed_relative_rad_s, 0)
 
     def test_quality_marks_stale_invalid_gap_and_reset(self):
-        builder = FrameBuilder(make_plant(), stale_after_us=30000, max_gap_us=15000)
+        builder = FrameBuilder(direction=1, stale_after_us=30000, max_gap_us=15000)
         fresh = builder.build(time_us=0, pendulum_angle_rad=0.01)
         stale = builder.build(time_us=10000, pendulum_angle_rad=0.02, age_us=40000)
         gap = builder.build(time_us=30000, pendulum_angle_rad=0.03)
@@ -184,14 +188,14 @@ class FrameBuilderTests(unittest.TestCase):
         self.assertEqual(reset.quality, QUALITY_RESET)
 
     def test_frame_carries_the_equilibrium_reference_when_available(self):
-        builder = FrameBuilder(make_plant())
+        builder = FrameBuilder(direction=1)
         frame = builder.build(time_us=1000, pendulum_angle_rad=0.01, wheel_angle_rad=0, reference_rad=0.005)
         self.assertAlmostEqual(frame.reference_rad, 0.005)
         without = builder.build(time_us=2000, pendulum_angle_rad=0.01)
         self.assertIsNone(without.reference_rad)
 
     def test_invalid_or_none_inputs_raise_value_error_or_invalid_frame(self):
-        builder = FrameBuilder(make_plant())
+        builder = FrameBuilder(direction=1)
         frame = builder.build(time_us=1000, pendulum_angle_rad=None)
         self.assertFalse(frame.valid)
         self.assertEqual(frame.quality, QUALITY_INVALID)
@@ -201,7 +205,7 @@ class FrameBuilderTests(unittest.TestCase):
             builder.build(time_us=3000, pendulum_angle_rad=0.01, wheel_speed_relative_rad_s="inválido")
 
     def test_current_estimate_is_kept_separate_from_commanded_torque(self):
-        builder = FrameBuilder(make_plant())
+        builder = FrameBuilder(direction=1)
         actuator = make_actuator()
         frame = builder.build(
             time_us=1000,
@@ -221,7 +225,7 @@ class FrameBuilderTests(unittest.TestCase):
         self.assertNotEqual(frame.torque_command_nm, frame.torque_current_nm)
 
 
-class AcquisitionTimestampTests(unittest.TestCase):
+class LiveTwinTests(unittest.TestCase):
     def test_each_velocity_uses_its_encoder_timestamp_and_repetition_is_unknown(self):
         live = TwinLive()
         live.feed(replace(sample(10000, 0.1, 0.2), pendulum_time_us=8000, motor_time_us=9000))
@@ -239,36 +243,8 @@ class AcquisitionTimestampTests(unittest.TestCase):
         self.assertAlmostEqual(frame.pendulum_angle_rad, 0.01)
         self.assertIsNone(frame.wheel_speed_absolute_rad_s)
 
-    def test_replay_clock_preserves_acquisition_reset_order(self):
-        builder = FrameBuilder()
-        frames = [builder.build(time_us=t, pendulum_angle_rad=0.1) for t in (100000, 200000, 10000, 20000)]
-        replay = TwinReplay.from_frames(frames)
-        self.assertEqual(replay.step().time_us, 100000)
-        replay.play()
-        self.assertEqual(replay.advance(0.1).time_us, 200000)
-        self.assertEqual(replay.advance(0.000001).time_us, 10000)
-        self.assertEqual(replay.current_frame.quality, QUALITY_RESET)
-        self.assertEqual(replay.advance(0.01).time_us, 20000)
-        replay.seek_elapsed(100001)
-        self.assertEqual(replay.current_frame.time_us, 10000)
-
-    def test_comparison_excludes_extrapolation_and_invalid_simulation(self):
-        builder = FrameBuilder()
-        first = builder.build(time_us=0, pendulum_angle_rad=0.1)
-        last = replace(first, time_us=1000)
-        beyond = replace(first, time_us=2000)
-        extrapolated = compare_trajectories((first, beyond), (first, last))
-        self.assertEqual(extrapolated.compared_samples, 1)
-        self.assertEqual(extrapolated.out_of_range_samples, 1)
-        invalid = replace(first, valid=False, quality=QUALITY_INVALID)
-        self.assertEqual(compare_trajectories((first,), (invalid, last)).compared_samples, 0)
-        with self.assertRaises(ValueError):
-            compare_trajectories((first,), (last, first))
-
-
-class LiveTwinTests(unittest.TestCase):
     def test_live_uses_latest_control_and_labels_measured_and_estimated_values(self):
-        live = TwinLive(make_plant(), BenchSettings(), make_actuator())
+        live = TwinLive(BenchSettings(), make_actuator(), direction=1)
         self.assertIsNone(live.feed(control(1000, torque_unm=2000, current_q_ma=300)))
         frame = live.feed(sample(1000, angle_rad=0.01))
         self.assertEqual(frame.time_us, 1000)
@@ -284,7 +260,7 @@ class LiveTwinTests(unittest.TestCase):
 
     def test_old_or_future_control_is_not_attached_to_telemetry(self):
         settings = replace(BenchSettings(), sample_timeout_us=80000)
-        live = TwinLive(make_plant(), settings, make_actuator())
+        live = TwinLive(settings, make_actuator(), direction=1)
         self.assertIsNone(live.feed(control(0, torque_unm=2000, current_q_ma=300)))
         recent = live.feed(sample(60000))
         self.assertEqual(recent.torque_command_nm, 0.002)
@@ -293,21 +269,21 @@ class LiveTwinTests(unittest.TestCase):
         self.assertIsNone(old.current_q_a)
         self.assertIn("antigo", old.note)
 
-        future = TwinLive(make_plant(), settings, make_actuator())
+        future = TwinLive(settings, make_actuator(), direction=1)
         future.feed(control(5000, torque_unm=2000, current_q_ma=300))
         frame = future.feed(sample(1000))
         self.assertIsNone(frame.torque_command_nm)
         self.assertIn("futuro", frame.note)
 
         # A tolerância segue o ajuste, não um valor fixo maior que ele.
-        strict = TwinLive(make_plant(), replace(BenchSettings(), sample_timeout_us=15000), make_actuator())
+        strict = TwinLive(replace(BenchSettings(), sample_timeout_us=15000), make_actuator(), direction=1)
         strict.feed(control(0, torque_unm=2000, current_q_ma=300))
         frame = strict.feed(sample(20000))
         self.assertIsNone(frame.torque_command_nm)
         self.assertIn("antigo", frame.note)
 
     def test_unready_control_preserves_measurement_and_uses_encoder_derivatives(self):
-        live = TwinLive(make_plant(), BenchSettings(), make_actuator())
+        live = TwinLive(BenchSettings(), make_actuator(), direction=1)
         live.feed(replace(control(10000, pendulum_speed_urad_s=9000000, wheel_speed_urad_s=8000000), state_ready=0))
         first = live.feed(sample(10000, angle_rad=0.1, motor_angle_rad=0.2))
         self.assertTrue(first.valid)
@@ -330,7 +306,7 @@ class LiveTwinTests(unittest.TestCase):
             current_limit_ma=2000,
             torque_limit_unm=75000,
         )
-        live = TwinLive(make_plant(), settings, make_actuator())
+        live = TwinLive(settings, make_actuator(), direction=1)
         live.feed(control(1000, current_q_ma=100))
         updated = replace(settings, torque_constant_unm_a=200000)
         self.assertIsNone(live.feed(SettingsReply("STATUS", None, "OK", updated)))
@@ -342,38 +318,52 @@ class LiveTwinTests(unittest.TestCase):
         frame = live.feed(sample(1100))
         self.assertIsNone(frame.torque_current_nm)
 
+    def test_live_settings_reply_updates_the_absolute_speed_direction(self):
+        settings = replace(BenchSettings(), lqr_angle_gain_micro=0)
+        live = TwinLive(settings, make_actuator())
+        live.feed(control(1000, pendulum_speed_urad_s=1000000, wheel_speed_urad_s=5000000))
+        frame = live.feed(sample(1000))
+        self.assertAlmostEqual(frame.pendulum_speed_rad_s, 1.0)
+        self.assertAlmostEqual(frame.wheel_speed_relative_rad_s, 5.0)
+        self.assertAlmostEqual(frame.wheel_speed_absolute_rad_s, 4.0)
+        live.feed(SettingsReply("STATUS", None, "OK",
+                                replace(settings, lqr_angle_gain_micro=-1)))
+        frame = live.feed(sample(2000))
+        self.assertAlmostEqual(frame.wheel_speed_absolute_rad_s, 6.0)
+
     def test_live_consumes_balance_reference(self):
-        live = TwinLive(make_plant(), BenchSettings(), make_actuator())
+        live = TwinLive(BenchSettings(), make_actuator(), direction=1)
         balance = BalanceStatus(900, 5000, 4000, 0, 0, 1, 0, 0)
         self.assertIsNone(live.feed(balance))
         frame = live.feed(sample(1000))
         self.assertAlmostEqual(frame.reference_rad, 0.005)
 
     def test_estimated_torque_follows_the_motor_direction_reported_by_control(self):
-        live = TwinLive(make_plant(), BenchSettings(), make_actuator())
-        # target_current = sensor_direction * torque / Kt: sinais opostos => sinal −1.
-        live.feed(control(1000, torque_unm=2000, current_q_ma=-300, target_current_ma=-200))
-        frame = live.feed(sample(1000))
-        self.assertEqual(frame.torque_command_nm, 0.002)
-        self.assertGreater(frame.torque_current_nm, 0)
-        self.assertAlmostEqual(frame.torque_current_nm, 0.125737 * 0.3)
-        self.assertEqual(frame.sources.torque_current, SOURCE_ESTIMATED)
-
-    def test_same_sign_target_current_keeps_the_direct_estimate(self):
-        live = TwinLive(make_plant(), BenchSettings(), make_actuator())
-        live.feed(control(1000, torque_unm=2000, current_q_ma=-300, target_current_ma=200))
-        frame = live.feed(sample(1000))
-        self.assertLess(frame.torque_current_nm, 0)
-        self.assertAlmostEqual(frame.torque_current_nm, -0.125737 * 0.3)
-
-    def test_live_accepts_settings_reply(self):
-        live = TwinLive(make_plant(), BenchSettings())
-        self.assertIsNone(live.feed(SettingsReply("STATUS", None, "OK", BenchSettings())))
-        frame = live.feed(sample(1000))
-        self.assertIsNotNone(frame)
+        # Corrente alvo de sinal oposto ao torque indica o sentido −1.
+        for target_ma, expected_torque_nm in ((-200, 0.125737 * 0.3), (200, -0.125737 * 0.3)):
+            with self.subTest(target_ma=target_ma):
+                live = TwinLive(BenchSettings(), make_actuator(), direction=1)
+                live.feed(control(1000, torque_unm=2000, current_q_ma=-300, target_current_ma=target_ma))
+                frame = live.feed(sample(1000))
+                self.assertEqual(frame.torque_command_nm, 0.002)
+                self.assertAlmostEqual(frame.torque_current_nm, expected_torque_nm)
+                self.assertEqual(frame.sources.torque_current, SOURCE_ESTIMATED)
 
 
 class ReplayTests(unittest.TestCase):
+    def test_replay_clock_preserves_acquisition_reset_order(self):
+        builder = FrameBuilder()
+        frames = [builder.build(time_us=t, pendulum_angle_rad=0.1) for t in (100000, 200000, 10000, 20000)]
+        replay = TwinReplay.from_frames(frames)
+        self.assertEqual(replay.step().time_us, 100000)
+        replay.play()
+        self.assertEqual(replay.advance(0.1).time_us, 200000)
+        self.assertEqual(replay.advance(0.000001).time_us, 10000)
+        self.assertEqual(replay.current_frame.quality, QUALITY_RESET)
+        self.assertEqual(replay.advance(0.01).time_us, 20000)
+        replay.seek_elapsed(100001)
+        self.assertEqual(replay.current_frame.time_us, 10000)
+
     def make_recording(self, path, telemetry):
         events = tuple(RecordingEvent(item.time_us, "telemetry", item) for item in telemetry)
         return Recording(
@@ -390,7 +380,7 @@ class ReplayTests(unittest.TestCase):
     def test_pause_step_speed_seek_and_all_frames(self):
         telemetry = [sample(time_us) for time_us in (0, 10000, 20000, 30000, 40000)]
         recording = self.make_recording(Path("fixture.csv"), telemetry)
-        replay = TwinReplay(recording, make_plant())
+        replay = TwinReplay(recording)
         self.assertTrue(replay.paused)
         self.assertEqual(replay.step().time_us, 0)
         replay.play()
@@ -426,7 +416,7 @@ class ReplayTests(unittest.TestCase):
             invalid_frames=0,
             trial_count=1,
         )
-        replay = TwinReplay(recording, make_plant())
+        replay = TwinReplay(recording)
         frame = replay.step()
         self.assertEqual(frame.time_us, 5000)
         self.assertAlmostEqual(frame.pendulum_angle_rad, 0.02)
@@ -449,7 +439,7 @@ class ReplayTests(unittest.TestCase):
                     events=(event,),
                     invalid_frames=0,
                 )
-                frame = TwinReplay(recording, make_plant()).step()
+                frame = TwinReplay(recording).step()
                 self.assertEqual(frame.valid, bool(ready))
                 self.assertEqual(frame.quality, QUALITY_OK if ready else QUALITY_INVALID)
                 if not ready:
@@ -474,7 +464,7 @@ class ReplayTests(unittest.TestCase):
             invalid_frames=0,
             selected_trial=0,
         )
-        frame = TwinReplay(recording, make_plant()).step()
+        frame = TwinReplay(recording).step()
         self.assertAlmostEqual(frame.reference_rad, 0.005)
 
     def test_replay_applies_the_same_control_tolerance_as_live(self):
@@ -492,7 +482,7 @@ class ReplayTests(unittest.TestCase):
             invalid_frames=0,
             selected_trial=0,
         )
-        frame = TwinReplay(recording, make_plant()).step()
+        frame = TwinReplay(recording).step()
         self.assertIsNone(frame.torque_command_nm)
         self.assertIsNone(frame.current_q_a)
         self.assertIn("antigo", frame.note)
@@ -512,7 +502,7 @@ class ReplayTests(unittest.TestCase):
             events=events,
             invalid_frames=2,
         )
-        replay = TwinReplay(recording, make_plant())
+        replay = TwinReplay(recording)
         for frame in (replay.step(), replay.step()):
             self.assertFalse(frame.valid)
             self.assertEqual(frame.quality, QUALITY_INVALID)
@@ -539,14 +529,14 @@ class ReplayTests(unittest.TestCase):
             events=(event,),
             invalid_frames=0,
         )
-        frame = TwinReplay(recording, make_plant()).step()
+        frame = TwinReplay(recording).step()
         self.assertGreater(frame.torque_current_nm, 0)
         self.assertAlmostEqual(frame.torque_current_nm, 0.125737 * 0.1)
 
     def test_non_finite_telemetry_angle_becomes_invalid_frame(self):
         bad = replace(sample(1000), pendulum_angle_rad=math.nan)
         recording = self.make_recording(Path("nan.csv"), (bad,))
-        frame = TwinReplay(recording, make_plant()).step()
+        frame = TwinReplay(recording).step()
         self.assertFalse(frame.valid)
         self.assertEqual(frame.quality, QUALITY_INVALID)
         self.assertIn("não finito", frame.note)
@@ -554,7 +544,7 @@ class ReplayTests(unittest.TestCase):
 
     def test_real_recording_replays_without_serial(self):
         recording = load_recording(ROOT / "docs/measurements/current_stop_lift_2026-11-04.json")
-        replay = TwinReplay(recording, make_plant())
+        replay = TwinReplay(recording)
         frame = replay.step()
         self.assertIsInstance(frame, TwinFrame)
         self.assertEqual(frame.time_us, recording.telemetry[0].time_us)
@@ -562,89 +552,11 @@ class ReplayTests(unittest.TestCase):
 
     def test_real_gzip_balance_frames_supply_the_equilibrium_reference(self):
         recording = load_recording(ROOT / "docs/measurements/balance_adaptation_2026-11-03.json.gz")
-        replay = TwinReplay(recording, make_plant())
+        replay = TwinReplay(recording)
         with_reference = [frame for frame in replay.frames if frame.reference_rad is not None]
         self.assertGreater(len(with_reference), 100)
         self.assertTrue(all(math.isfinite(frame.reference_rad) for frame in with_reference))
 
-
-class SimulationTests(unittest.TestCase):
-    def test_simulation_is_deterministic_and_uses_fixed_step_not_larger_than_control_over_ten(self):
-        plant, actuator = make_plant(), make_actuator()
-        first = simulate(plant, actuator, 0.05, 0.02, control_period_us=5000, torque_nm=0.01)
-        second = simulate(plant, actuator, 0.05, 0.02, control_period_us=5000, torque_nm=0.01)
-        self.assertEqual(first.frames, second.frames)
-        self.assertLessEqual(first.dt_s, 0.0005)
-        self.assertEqual(first.frames[0].time_us, 0)
-        self.assertEqual(first.frames[-1].time_us, 20000)
-
-    def test_commands_are_held_by_zoh_and_hypothesis_is_explicit(self):
-        plant, actuator = make_plant(), make_actuator()
-        result = simulate(plant, actuator, 0.01, 0.02, torque_sequence=[(0, 0.01), (10000, -0.01)])
-        commands = {frame.time_us: frame.torque_command_nm for frame in result.frames}
-        self.assertEqual(commands[0], 0.01)
-        self.assertEqual(commands[5000], 0.01)
-        self.assertEqual(commands[10000], -0.01)
-        self.assertEqual(result.torque_source, SOURCE_COMMANDED)
-        hypothesis = simulate(plant, actuator, 0.01, 0.01, torque_nm=0.02)
-        self.assertEqual(hypothesis.torque_source, SOURCE_HYPOTHESIS)
-        self.assertTrue(all(frame.sources.torque_command == SOURCE_HYPOTHESIS for frame in hypothesis.frames))
-        self.assertIn("hipótese", hypothesis.note)
-        with self.assertRaises(ValueError):
-            simulate(plant, actuator, 0.01, 0.01)
-
-    def test_envelope_stops_and_delivered_torque_are_explicit(self):
-        plant = make_plant()
-        actuator = ActuatorModel(
-            torque_constant_nm_a=0.01, resistance_ohm=10, voltage_limit_v=0.1, current_limit_a=1, torque_limit_nm=1
-        )
-        result = simulate(plant, actuator, 0.0, 0.01, torque_nm=0.5)
-        envelope_upper = actuator.envelope(0)[1]
-        self.assertLessEqual(max(frame.torque_delivered_nm for frame in result.frames), envelope_upper)
-        self.assertTrue(all(frame.sources.angle == SOURCE_SIMULATED for frame in result.frames))
-        self.assertTrue(all(frame.sources.torque_delivered == SOURCE_SIMULATED for frame in result.frames))
-        stopped = simulate(plant, make_actuator(), 0.09, 0.2, torque_nm=1.0, stops_rad=(-0.1, 0.1))
-        self.assertEqual(stopped.stopped_reason, "stop")
-        self.assertLessEqual(stopped.final_frame.pendulum_angle_rad, 0.1 + 1e-12)
-        limited = simulate(plant, make_actuator(), 0.01, 0.2, torque_nm=1.0, lqr_limit_rad=0.02)
-        self.assertEqual(limited.stopped_reason, "lqr_limit")
-
-    def test_lqr_limit_is_controller_protection_not_a_physical_stop(self):
-        result = simulate(make_plant(), make_actuator(), 0.01, 0.2, torque_nm=1.0, lqr_limit_rad=0.02)
-        final = result.final_frame
-        self.assertEqual(result.stopped_reason, "lqr_limit")
-        self.assertEqual(final.stopped_reason, "lqr_limit")
-        self.assertGreater(abs(final.pendulum_angle_rad), 0.02)
-        self.assertNotEqual(final.pendulum_speed_rad_s, 0.0)
-        self.assertNotEqual(final.wheel_speed_relative_rad_s, 0.0)
-        self.assertIn("proteção", final.note.lower())
-        self.assertNotIn("contato físico no batente", final.note.lower())
-
-    def test_lqr_limit_uses_the_acquisition_angle_like_the_firmware(self):
-        plant = PlantModel.from_measurements(
-            pendulum_inertia_kg_m2=0.005,
-            wheel_inertia_kg_m2=0.001,
-            gravity_torque_nm=0.3,
-            wheel_damping_nm_s=0.0004,
-            equilibrium_offset_rad=0.01,
-        )
-        outside = simulate(plant, make_actuator(), 0.011, 0.05, torque_nm=0, lqr_limit_rad=0.02)
-        self.assertEqual(outside.stopped_reason, "lqr_limit")
-        self.assertGreater(abs(outside.final_frame.pendulum_angle_rad + plant.equilibrium_offset_rad), 0.02)
-        inside = simulate(plant, make_actuator(), -0.011, 0.01, torque_nm=0, lqr_limit_rad=0.02)
-        self.assertIsNone(inside.stopped_reason)
-
-    def test_gravity_and_coupling_are_used(self):
-        result = simulate(make_plant(), make_actuator(), 0.1, 0.01, torque_nm=0)
-        self.assertGreater(result.final_frame.pendulum_speed_rad_s, 0)
-        self.assertLess(result.final_frame.wheel_speed_relative_rad_s, 0)
-        self.assertLess(result.final_frame.pendulum_angle_rad, 0.2)
-
-    def test_simulation_rejects_none_initial_state_with_a_clear_error(self):
-        with self.assertRaises(ValueError):
-            simulate(make_plant(), make_actuator(), None, 0.01, torque_nm=0.01)
-        with self.assertRaises(ValueError):
-            simulate(make_plant(), make_actuator(), 0.01, 0.01, torque_nm=None, torque_sequence=None)
 
 
 class TwinPanelStopsTests(unittest.TestCase):
@@ -660,67 +572,6 @@ class TwinPanelStopsTests(unittest.TestCase):
         panel.set_measured_stops(None, 0, 0)
         self.assertIsNone(panel.measured_stops_for(measured))
 
-
-class ComparisonTests(unittest.TestCase):
-    def frame(self, builder, time_us, angle):
-        return builder.build(time_us=time_us, pendulum_angle_rad=angle, wheel_angle_rad=0)
-
-    def test_comparison_uses_zoh_and_never_interpolates(self):
-        plant = make_plant()
-        measured = [self.frame(FrameBuilder(plant), 10000, 0.1)]
-        simulated = [self.frame(FrameBuilder(plant), 0, 0.0), self.frame(FrameBuilder(plant), 20000, 1.0)]
-        result = compare_trajectories(measured, simulated, max_gap_us=100000)
-        self.assertAlmostEqual(result.bias_rad, 0.1)
-        self.assertAlmostEqual(result.rmse_rad, 0.1)
-        self.assertAlmostEqual(result.max_abs_rad, 0.1)
-        self.assertEqual(result.compared_samples, 1)
-
-    def test_invalid_gap_and_reset_segments_are_reported(self):
-        plant = make_plant()
-        measured_builder = FrameBuilder(plant, max_gap_us=15000)
-        measured = [
-            self.frame(measured_builder, 0, 0.0),
-            self.frame(measured_builder, 10000, 0.02),
-            measured_builder.build(time_us=20000, pendulum_angle_rad=0.03, wheel_angle_rad=0, pendulum_valid=False),
-            self.frame(measured_builder, 30000, 0.04),
-            self.frame(measured_builder, 40000, 0.06),
-        ]
-        simulated_builder = FrameBuilder(plant)
-        simulated = [self.frame(simulated_builder, time, 0.0) for time in (0, 10000, 20000, 30000, 40000)]
-        result = compare_trajectories(measured, simulated)
-        self.assertEqual(len(result.segments), 2)
-        self.assertEqual(result.invalid_samples, 1)
-        self.assertEqual(result.gaps, 1)
-        self.assertEqual(result.compared_samples, 4)
-        self.assertEqual([segment.samples for segment in result.segments], [2, 2])
-        self.assertAlmostEqual(result.segments[1].bias_rad, 0.05)
-        self.assertEqual([item.time_us for item in result.errors], [0, 10000, 30000, 40000])
-
-    def test_comparison_rejects_non_twin_frames_with_a_clear_error(self):
-        with self.assertRaises(ValueError):
-            compare_trajectories([None], [])
-        with self.assertRaises(ValueError):
-            compare_trajectories([], [None])
-
-    def test_errors_series_restarts_simulated_cursor_after_reset(self):
-        plant = make_plant()
-        measured_builder = FrameBuilder(plant)
-        measured = [
-            self.frame(measured_builder, 10000, 0.1),
-            self.frame(measured_builder, 20000, 0.2),
-            self.frame(measured_builder, 1000, 0.0),
-            self.frame(measured_builder, 2000, 0.01),
-        ]
-        simulated_builder = FrameBuilder(plant)
-        simulated = [self.frame(simulated_builder, time, 0.0) for time in (0, 1000, 2000, 10000, 20000)]
-        result = compare_trajectories(measured, simulated)
-        self.assertEqual(result.compared_samples, 4)
-        self.assertEqual(result.resets, 1)
-        self.assertEqual([item.time_us for item in result.errors], [10000, 20000, 1000, 2000])
-        self.assertAlmostEqual(result.errors[0].error_rad, 0.1)
-        self.assertAlmostEqual(result.errors[1].error_rad, 0.2)
-        self.assertAlmostEqual(result.errors[3].error_rad, 0.01)
-        self.assertEqual([item.simulated_time_us for item in result.errors], [10000, 20000, 1000, 2000])
 
 
 class TwinViewTests(unittest.TestCase):
@@ -741,7 +592,7 @@ class TwinViewTests(unittest.TestCase):
         parent = dpg.add_window(label="twin")
         view = TwinView(parent=parent, width=360, height=300)
         view.build()
-        frame = FrameBuilder(make_plant()).build(
+        frame = FrameBuilder(direction=1).build(
             time_us=1000,
             pendulum_angle_rad=0.1,
             wheel_angle_rad=0.2,
@@ -770,11 +621,11 @@ class TwinViewTests(unittest.TestCase):
             ],
         )
         values = {label: value.strip() for label, value in (line.split(": ", 1) for line in lines)}
-        self.assertEqual(values["θ"], "+0005.73°")
-        self.assertEqual(values["ω_h"], "+0000.300 rad/s")
-        self.assertEqual(values["ω_roda rel"], "-0002.000 rad/s")
-        self.assertEqual(values["τ_cmd"], "+0010.000 mN·m")
-        self.assertEqual(values["Iq"], "+0000.100 A")
+        self.assertEqual(values["θ"], "+5.73°")
+        self.assertEqual(values["ω_h"], "+0.300 rad/s")
+        self.assertEqual(values["ω_roda rel"], "-2.000 rad/s")
+        self.assertEqual(values["τ_cmd"], "+10.000 mN·m")
+        self.assertEqual(values["Iq"], "+0.100 A")
         # Origem, prosa e nota não entram no bloco de status.
         for token in ("fonte", "Nota:", "desconhecido", "vista espelhada", "sentido", "marcador", "qualidade"):
             with self.subTest(token=token):
@@ -786,7 +637,7 @@ class TwinViewTests(unittest.TestCase):
         parent = dpg.add_window(label="twin-reference")
         view = TwinView(parent=parent, width=360, height=300)
         view.build()
-        frame = FrameBuilder(make_plant()).build(
+        frame = FrameBuilder(direction=1).build(
             time_us=1000,
             pendulum_angle_rad=0.1,
             wheel_angle_rad=0.2,
@@ -835,7 +686,7 @@ class TwinViewTests(unittest.TestCase):
         parent = dpg.add_window(label="twin-mirror")
         view = TwinView(parent=parent, width=360, height=300)
         view.build()
-        frame = FrameBuilder(make_plant()).build(
+        frame = FrameBuilder(direction=1).build(
             time_us=1000, pendulum_angle_rad=0.3, wheel_angle_rad=0.2, reference_rad=0.2
         )
         view.update(frame, stops_rad=(-0.5, 0.5), stops_source="medido", lqr_limit_rad=0.4)
@@ -887,7 +738,7 @@ class TwinViewTests(unittest.TestCase):
         parent = dpg.add_window(label="twin-stable-width")
         view = TwinView(parent=parent, width=360, height=300)
         view.build()
-        positive = FrameBuilder(make_plant()).build(
+        positive = FrameBuilder(direction=1).build(
             time_us=1000,
             pendulum_angle_rad=0.123,
             wheel_angle_rad=0.2,
@@ -898,7 +749,7 @@ class TwinViewTests(unittest.TestCase):
             current_q_a=0.8,
             reference_rad=0.01,
         )
-        negative = FrameBuilder(make_plant()).build(
+        negative = FrameBuilder(direction=1).build(
             time_us=2000,
             pendulum_angle_rad=-0.4,
             wheel_angle_rad=-0.3,
@@ -950,7 +801,7 @@ class TwinViewTests(unittest.TestCase):
         parent = dpg.add_window(label="twin-status-width")
         view = TwinView(parent=parent, width=210, height=175)
         view.build()
-        frame = FrameBuilder(make_plant()).build(
+        frame = FrameBuilder(direction=1).build(
             time_us=1000,
             pendulum_angle_rad=-1.5,
             wheel_angle_rad=-2.5,
@@ -1031,7 +882,7 @@ class TwinViewTests(unittest.TestCase):
         parent = dpg.add_window(label="twin-out-of-course")
         view = TwinView(parent=parent, width=360, height=300)
         view.build()
-        builder = FrameBuilder(make_plant())
+        builder = FrameBuilder(direction=1)
         inside = builder.build(time_us=1000, pendulum_angle_rad=math.radians(46))
         view.update(inside)
         self.assertFalse(view.out_of_course)
@@ -1060,7 +911,7 @@ class TwinViewTests(unittest.TestCase):
         parent = dpg.add_window(label="twin-labels-210")
         view = TwinView(parent=parent, width=210, height=175)
         view.build()
-        frame = FrameBuilder(make_plant()).build(
+        frame = FrameBuilder(direction=1).build(
             time_us=1000, pendulum_angle_rad=0.1, wheel_angle_rad=0.2, reference_rad=0.01
         )
         available = view.width - 16
@@ -1098,7 +949,7 @@ class TwinViewTests(unittest.TestCase):
         parent = dpg.add_window(label="twin-unknown-reference")
         view = TwinView(parent=parent, width=360, height=300)
         view.build()
-        frame = FrameBuilder(make_plant()).build(time_us=1000, pendulum_angle_rad=0.1, wheel_angle_rad=0.2)
+        frame = FrameBuilder(direction=1).build(time_us=1000, pendulum_angle_rad=0.1, wheel_angle_rad=0.2)
         view.update(frame)
         self.assertIn("desconhecida", view.reference_text)
         self.assertIsNone(view.reference_endpoint)

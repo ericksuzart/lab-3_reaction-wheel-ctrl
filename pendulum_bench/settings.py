@@ -3,11 +3,14 @@
 import math
 from dataclasses import dataclass, fields
 
-from .protocol import COMMAND, SET_COMMAND, MSG_COMMAND, SNAPSHOT, frame_message
+from .protocol import (
+    CALIBRATION_COMMAND, COMMAND, SET_COMMAND, MSG_COMMAND, SNAPSHOT, frame_message,
+)
 
 
 ACTIONS = ("GET", "SET", "SAVE", "STATUS", "ENABLE", "DISABLE", "CALIBRATE", "HEARTBEAT",
-           "MEASURE_RL", "MEASURE_KV", "TEST_DRIVE", "ARM", "SPIN", "MOTOR", "BURST")
+           "MEASURE_RL", "MEASURE_KV", "TEST_DRIVE", "ARM", "SPIN", "MOTOR", "CALIBRATION",
+           "BURST")
 
 
 @dataclass(frozen=True)
@@ -70,9 +73,9 @@ WIRE_SETTINGS_FIELDS = tuple(name for name in SETTINGS_FIELDS if name != "read_m
                              and not name.endswith("_adc_correction_mv"))
 SETTING_LIMITS = {
     "balance_adaptation_enabled": (0, 1),
-    "balance_adaptation_time_ms": (5000, 120000),
-    "balance_max_offset_mdeg": (100, 5000),
-    "balance_max_rate_mdeg_s": (1, 200),
+    "balance_adaptation_time_ms": (1000, 120000),
+    "balance_max_offset_mdeg": (100, 45000),
+    "balance_max_rate_mdeg_s": (1, 3000),
     "motor_rate_cutoff_hz": (1, 1000),
     "pendulum_rate_cutoff_hz": (1, 1000),
     "motor_period_us": (1000, 1000000),
@@ -96,7 +99,7 @@ SETTING_LIMITS = {
     "filter_order": (1, 64),
     "motor_supply_mv": (12000, 24000),
     "pendulum_filter_cutoff_hz": (1, 1000),
-    "control_period_us": (250, 100000),
+    "control_period_us": (100, 100000),
     "sample_timeout_us": (2000, 200000),
     "sample_skew_us": (1000, 200000),
     "pendulum_limit_mdeg": (1000, 45000),
@@ -174,8 +177,8 @@ def validate_settings(settings):
                  for index, correction in enumerate((0, *corrections, 0))]
         if any(upper <= lower for lower, upper in zip(knots, knots[1:])):
             raise ValueError(f"{name}: tabela ADC deve ter tensões crescentes")
-    if settings.filter_type == 0 and settings.filter_order > 10:
-        raise ValueError("IIR: escolha uma ordem entre 1 e 10")
+    if settings.filter_type == 0 and settings.filter_order > 3:
+        raise ValueError("IIR: escolha uma ordem entre 1 e 3")
     if settings.filter_type == 1 and settings.filter_order < 2:
         raise ValueError("FIR: escolha uma ordem entre 2 e 64")
     if settings.filter_type == 2 and not 1 <= settings.filter_order <= 64:
@@ -194,10 +197,29 @@ def validate_settings(settings):
                 )
 
 
+def calibration_command(request_id, encoder, mode, action):
+    """Monta o comando de calibração do encoder para o firmware.
+
+    A ação é 0 (cancelar), 1 (iniciar) ou 2 (concluir a coleta atual). A
+    calibração só aplica os ajustes na RAM; gravar na NVS é exclusivamente o
+    comando SAVE do botão de gravação.
+    """
+    if type(request_id) is not int or not 0 <= request_id <= 0xFFFFFFFF:
+        raise ValueError("Identificador de pedido inválido")
+    if encoder not in (0, 1) or mode not in (0, 1):
+        raise ValueError("Encoder ou modo de calibração inválido")
+    if action not in (0, 1, 2):
+        raise ValueError("Ação da calibração inválida")
+    payload = CALIBRATION_COMMAND.pack(request_id, ACTIONS.index("CALIBRATION"), encoder, mode,
+                                       action)
+    return frame_message(MSG_COMMAND, payload)
+
+
 def settings_command(request_id, action, settings=None):
     if type(request_id) is not int or not 0 <= request_id <= 0xFFFFFFFF:
         raise ValueError("Identificador de pedido inválido")
-    if action not in ACTIONS or action in ("STATUS", "MOTOR") or (action == "SET") != (settings is not None):
+    if (action not in ACTIONS or action in ("STATUS", "MOTOR", "CALIBRATION")
+            or (action == "SET") != (settings is not None)):
         raise ValueError("Comando de configuração inválido")
     action_id = ACTIONS.index(action)
     if settings is None:

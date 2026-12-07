@@ -9,7 +9,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from pendulum_bench.lqr import calibrate_stops, design_settings, discretize, solve_lqr
+from pendulum_bench.lqr import (_plant_matrices, calibrate_stops, design_settings,
+                                discretize, solve_lqr)
 from pendulum_bench.gui import BenchWindow
 from pendulum_bench.settings import BenchSettings
 from pendulum_bench.lqr_calibration import START_LQR_CALIBRATION
@@ -47,9 +48,11 @@ class LqrTests(unittest.TestCase):
             executable = folder / "lqr_closed_loop"
             subprocess.run([
                 "g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
-                f"-I{folder}", f"-I{root / 'tests/fakes'}", f"-I{root / 'src'}",
+                f"-I{folder}", f"-I{root / 'tests/fakes'}", f"-I{root / 'src'}", f"-I{root / 'include'}",
                 str(root / "tests/test_lqr_closed_loop.cpp"),
-                str(root / "src/control/Controller.cpp"), str(root / "src/filters/low_pass_filter.cpp"),
+                str(root / "src/control/LqrController.cpp"), str(root / "src/filters/low_pass_filter.cpp"),
+                str(root / "src/config/bench_settings.cpp"),
+                str(root / "src/config/encoder_settings.cpp"),
                 "-o", str(executable),
             ], check=True, capture_output=True, text=True)
             result = subprocess.run([str(executable)], capture_output=True, text=True)
@@ -132,6 +135,33 @@ class LqrTests(unittest.TestCase):
             readings[101] = replacement
             with self.subTest(replacement=replacement), self.assertRaises(ValueError):
                 calibrate_stops(readings)
+
+class PlantMatrixTests(unittest.TestCase):
+    def test_matrices_use_identified_inertias_damping_and_direction(self):
+        pendulum_inertia, wheel_inertia = .005, .001
+        gravity_torque, damping = .3, .0004
+        inverse_sum = 1 / pendulum_inertia + 1 / wheel_inertia
+        for direction in (1, -1):
+            with self.subTest(direction=direction):
+                a, b = _plant_matrices(pendulum_inertia, wheel_inertia, gravity_torque,
+                                       damping, direction)
+                self.assertAlmostEqual(a[1][0], gravity_torque / pendulum_inertia)
+                self.assertAlmostEqual(a[1][2], direction * damping / pendulum_inertia)
+                self.assertAlmostEqual(a[2][0], -direction * gravity_torque / pendulum_inertia)
+                self.assertAlmostEqual(a[2][2], -inverse_sum * damping)
+                self.assertAlmostEqual(b[1], -direction / pendulum_inertia)
+                self.assertAlmostEqual(b[2], inverse_sum)
+
+    def test_invalid_plant_parameters_are_rejected(self):
+        valid = (.005, .001, .3, .0004, 1)
+        for index, value in enumerate((0, -1, float("nan"), -1)):
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                arguments = list(valid)
+                arguments[index] = value
+                _plant_matrices(*arguments)
+        with self.assertRaises(ValueError):
+            _plant_matrices(*valid[:4], 0)
+
 
 class CenterGuiTests(unittest.TestCase):
     def setUp(self):

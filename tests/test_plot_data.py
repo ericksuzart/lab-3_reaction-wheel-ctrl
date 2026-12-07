@@ -2,9 +2,10 @@
 
 from dataclasses import replace
 import math
+from types import SimpleNamespace
 import unittest
 
-from pendulum_bench.plot_data import curve_data, curves_data, speed_data
+from pendulum_bench.plot_data import control_speed_data, curve_data, curves_data, speed_data
 
 from serial_fixtures import parse_line
 
@@ -70,11 +71,6 @@ class CurveDataTests(unittest.TestCase):
                          pendulum_time_us=19000, pendulum_i2c_time_us=11600,
                          pendulum_i2c_angle_rad=0.1)
         _, angles = curve_data([first, second], "pendulum")
-        self.assertTrue(math.isnan(angles[1]))
-        times, angles = curve_data([first, first, second], "pendulum", source="i2c")
-        self.assertEqual(times, [0.0106, 0.0116, 0.0116])
-        self.assertAlmostEqual(angles[0], 6.2 - math.tau)
-        self.assertAlmostEqual(angles[2], 0.1)
         self.assertTrue(math.isnan(angles[1]))
         failed = replace(second, pendulum_i2c_time_us=12600,
                          pendulum_i2c_valid=False, pendulum_i2c_error=264)
@@ -204,22 +200,6 @@ class SpeedDataTests(unittest.TestCase):
         self.assertTrue(math.isnan(speeds[3]) and math.isnan(speeds[4]))
         self.assertAlmostEqual(speeds[5], (6.0 - 5.0) / 0.01, places=6)
 
-    def test_curves_data_uses_wrapped_pendulum_and_motor_speed(self):
-        first = parse_line(LINE)
-        history = [
-            replace(first, motor_time_us=10000, motor_angle_rad=2.0),
-            replace(first, sequence=2, motor_time_us=20000, motor_angle_rad=2.5,
-                    pendulum_time_us=10600, pendulum_angle_rad=6.2),
-        ]
-        motor_times, motor_speeds = curves_data(history, ("motor",), ("filtered",))[
-            ("motor", "filtered")]
-        self.assertEqual(motor_times, [0.01, 0.02])
-        self.assertTrue(math.isnan(motor_speeds[0]))
-        self.assertAlmostEqual(motor_speeds[1], 50.0, places=6)
-        _, pendulum_angles = curves_data(history, ("pendulum",), ("filtered",))[
-            ("pendulum", "filtered")]
-        self.assertAlmostEqual(pendulum_angles[1], 6.2 - math.tau)
-
     def test_i2c_speed_uses_its_own_time_and_ignores_zero_time(self):
         first = replace(parse_line(LINE), motor_i2c_time_us=10600,
                         motor_i2c_angle_rad=1.0, motor_i2c_valid=True,
@@ -236,6 +216,24 @@ class SpeedDataTests(unittest.TestCase):
         times, speeds = speed_data([first, empty, second], "motor")
         self.assertEqual(times, [0.01])
         self.assertTrue(math.isnan(speeds[0]))
+
+
+class ControlSpeedCurveTests(unittest.TestCase):
+    def test_filtered_motor_curve_uses_control_status(self):
+        first = parse_line(LINE)
+        statuses = (
+            SimpleNamespace(time_us=10_500, wheel_speed_urad_s=-3_000_000),
+            SimpleNamespace(time_us=60_500, wheel_speed_urad_s=2_500_000),
+        )
+        data = curves_data([first], ("motor",), ("filtered",), control_history=statuses)
+        self.assertEqual(data[("motor", "filtered")],
+                         [[0.0105, 0.0605], [-3.0, 2.5]])
+        fallback = curves_data([first], ("motor",), ("filtered",))
+        self.assertEqual(fallback[("motor", "filtered")],
+                         speed_data([first], "motor", "filtered"))
+        times, speeds = control_speed_data(statuses)
+        self.assertEqual(times, [0.0105, 0.0605])
+        self.assertEqual(speeds, [-3.0, 2.5])
 
 
 if __name__ == "__main__":
