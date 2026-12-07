@@ -23,22 +23,23 @@ rectangle "**Encoders AS5600**\nHaste e motor" as encoders
 
 package "ESP32" {
   rectangle "**Aquisição e filtros**\nADC / I2C · IIR / FIR" as acquisition #DCFCE7
-  rectangle "**Controle**\nEstado · LQR · equilíbrio adaptativo\nFOC · identificação\nTorque · velocidade · posição" as control #DCFCE7
+  rectangle "**Controle**\nCaptura do equilíbrio sem bancada\nLQR · equilíbrio adaptativo\nFOC · identificação\nTorque · velocidade · posição" as control #DCFCE7
   rectangle "**Comunicação**\nComandos e telemetria" as link #DCFCE7
   rectangle "**Memória NVS**\nAjustes e calibração" as nvs #DCFCE7
 }
 
 rectangle "**MKS + motor**\nAcionamento da roda" as motor
-rectangle "**pendulum_bench · PC**\nSessão serial · ajustes · CSV\nCalibração ADC · sintonia LQR\nGêmeo: ao vivo · reprodução" as bench #DCFCE7
+rectangle "**pendulum_bench · PC**\nSessão serial · ajustes · CSV\nCalibração ADC · sintonia LQR\nGêmeo: ao vivo · reprodução · simulação" as bench #DCFCE7
 
 encoders -right-> acquisition : ângulos
 acquisition -right-> control : amostras
 control -right-> motor : torque
 acquisition -down-> link : dados e diagnóstico
 control -down-> link : estado e resultados
-link -up..> control : ações e limites
+link -up..> control : comandos e heartbeat
 link -up..> acquisition : ajustes via controle
-link <-right-> bench : USB
-link <-down-> nvs : salvar / carregar
+link <-down-> bench : USB
+link -right-> nvs : gravação
+nvs -up..> control : ajustes e calibração no boot
 
 @enduml

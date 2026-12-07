@@ -16,16 +16,35 @@ skinparam classFontStyle bold
 skinparam classBackgroundColor white
 skinparam classBorderColor #647F90
 skinparam rectangleBorderColor #647F90
+skinparam noteBackgroundColor white
+skinparam noteBorderColor #647F90
 skinparam arrowColor #375366
 skinparam arrowFontSize 15
 skinparam nodesep 20
 skinparam ranksep 26
 
 package "ESP32 - Aquisição e controle" as firmware #F0F6FA {
-  rectangle "acquisition_task\nCPU 0 - prioridade 10\nUm timestamp por encoder" as acq #D6E9F5
-  rectangle "control_task\nCPU 1 - prioridade 10\nFOC a 100 ou 500 µs\nLQR configurável" as ctrl #D6E9F5
+  rectangle "acquisition_task\nCPU 0 - prioridade 10\nUm timestamp por encoder\nResolve ajustes e fases por canal" as acq #D6E9F5
+  rectangle "control_task\nCPU 1 - prioridade 10\nFOC a 100 ou 500 µs\nLQR no período configurado" as ctrl #D6E9F5
+  note right of ctrl
+    **Ativação do LQR**
+    Captura autônoma com a haste estável perto
+    do equilíbrio após o levantamento, com ou sem serial.
+    ENABLE pela bancada exige heartbeat válido.
+    Perda do heartbeat desarma a operação pela bancada.
+    As duas entradas usam a mesma habilitação de LQR e FOC.
+    DISABLE ou falha com LQR autônomo ativo
+    inibem nova captura até reiniciar.
+  end note
+  class EncoderAcquisition {
+    Prazos, amostras e ajustes por canal
+  }
+  class ControlLoop {
+    Comandos, proteções e ciclo de controle
+  }
   class AS5600_driver {
-    Motor e haste - ADC2 e I2C
+    Um canal - ADC2 e I2C
+    Ajustes e fases já resolvidos
   }
   class LowPassFilter {
     Filtragem angular
@@ -46,17 +65,22 @@ package "ESP32 - Aquisição e controle" as firmware #F0F6FA {
     PWM, correntes e ponte
   }
   acq -right-> ctrl : últimas amostras
-  acq ..> AS5600_driver
-  acq ..> EncoderCalibration
+  acq --> EncoderAcquisition : executa
+  EncoderAcquisition ..> AS5600_driver
+  EncoderAcquisition ..> EncoderCalibration
   AS5600_driver *-- LowPassFilter
-  ctrl ..> LqrController
-  ctrl ..> MotorController
+  ctrl --> ControlLoop : executa
+  ControlLoop *-- LqrController
+  ControlLoop *-- MotorController
   MotorController *-- MotorCalibration
   MotorController *-- MotorDriver
   MotorCalibration .right.> MotorDriver
-  rectangle "BURST - 2 kHz por 2 s\nPrazo absoluto de 500 µs\nSequência e timestamp\nFila para bench_link_task, sem espera" as burst #D6E9F5
-  LqrController -[hidden]down-> burst
-  ctrl --> burst
+  class BurstCapture {
+    BURST a 2 kHz por 2 s
+    Prazo absoluto, sequência e timestamp
+    Fila para o enlace, sem espera
+  }
+  ControlLoop *-- BurstCapture
 }
 
 package "ESP32 - Enlace serial" as enlace #F0F6FA {
@@ -65,18 +89,24 @@ package "ESP32 - Enlace serial" as enlace #F0F6FA {
     UART, comandos, telemetria e NVS
   }
   class BenchLinkStore {
-    Gravação temporária
+    Interface de gravação (NVS ou memória)
+  }
+  class FirmwareStorage {
+    Carrega ajustes e calibrações no boot
+    Atende gravações solicitadas pelo enlace
   }
   class SerialCommandParser {
     Valida e monta comandos
   }
   class NVSManager {
-    Gravação persistente
+    Ajustes, alinhamento e equilíbrio
+    Leitura no boot e gravação pela serial
   }
   link --> BenchLink : executa
   BenchLink ..> SerialCommandParser
   BenchLink ..> BenchLinkStore
-  BenchLinkStore ..> NVSManager
+  FirmwareStorage --> BenchLinkStore : implementa
+  FirmwareStorage *-- NVSManager
 }
 
 package "UART - 921600 baud - COBS + CRC16" as contrato #FFF7E8 {
@@ -97,7 +127,7 @@ package "PC - Operação" as bancada #EFF7F1 {
   }
   rectangle "Thread serial da sessão\nPedidos, ACK, heartbeat e LqrCalibration" as worker #D9EDDF
   rectangle "Estado da bancada\nBenchState e SampleRecord\nAjustes e estado por amostra" as state #FFFFFF
-  rectangle "Gêmeo digital\nTwinPanel - TwinLive - TwinReplay\nVisualização e reprodução de registros" as twin #FFFFFF
+  rectangle "Gêmeo digital\nTwinPanel - TwinLive - TwinReplay\nAo vivo, reprodução e simulação" as twin #FFFFFF
   rectangle "Análise dos dados\nDetecta lacunas pela sequência e pelo tempo\nCalcula a FFT de um trecho contínuo" as fft #FFFFFF
 
   gui --> BenchSession
@@ -107,7 +137,7 @@ package "PC - Operação" as bancada #EFF7F1 {
   worker --> fft : captura BURST
 }
 
-firmware <--> enlace
+firmware <--> enlace : comandos, heartbeat e telemetria
 enlace <--> contrato
 contrato <--> bancada
 @enduml
